@@ -76,6 +76,17 @@ export type RunStatus = 'queued' | 'running' | 'completed' | 'partial' | 'failed
 export type ChildStep = 'assigned' | 'invited' | 'accepting' | 'joined' | 'owner';
 export type ChildRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'replaced';
 
+export interface MotherWorkspaceSummary {
+  runId: string;
+  platformWorkspaceId: string;
+  name: string;
+  role: string;
+  seatUsed?: number | null;
+  seatLimit?: number | null;
+  ownerCount: number;
+  status: string;
+}
+
 export interface MotherAccountView {
   id: string;
   email: string;
@@ -86,6 +97,7 @@ export interface MotherAccountView {
   currentStep: MotherStep;
   workspaceCount: number;
   ownerChildrenCount: number;
+  workspaces: MotherWorkspaceSummary[];
   lastErrorCode?: string | null;
   lastErrorMsg?: string | null;
   createdAt: string;

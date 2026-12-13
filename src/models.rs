@@ -154,6 +154,20 @@ pub struct ActiveProxyLeaseView {
     pub expires_at: Option<String>,
 }
 
+/// 母号名下单个已发现空间的精简信息（直接展示在母号管理页）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MotherWorkspaceSummary {
+    pub run_id: String,
+    pub platform_workspace_id: String,
+    pub name: String,
+    pub role: String,
+    pub seat_used: Option<i64>,
+    pub seat_limit: Option<i64>,
+    pub owner_count: i64,
+    pub status: String,
+}
+
 /// 母号池视图（不暴露密码与 2FA 明文）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,6 +183,7 @@ pub struct MotherAccountView {
     pub current_step: String,
     pub workspace_count: i64,
     pub owner_children_count: i64,
+    pub workspaces: Vec<MotherWorkspaceSummary>,
     pub last_error_code: Option<String>,
     pub last_error_msg: Option<String>,
     pub created_at: String,

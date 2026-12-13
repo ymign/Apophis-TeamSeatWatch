@@ -97,7 +97,11 @@ export function MothersPage({
     const q = search.trim().toLowerCase();
     return allItems.filter((item) => {
       if (status && item.status !== status) return false;
-      if (q && !item.email.toLowerCase().includes(q)) return false;
+      if (q) {
+        const hitEmail = item.email.toLowerCase().includes(q);
+        const hitWs = (item.workspaces ?? []).some((w) => w.name.toLowerCase().includes(q));
+        if (!hitEmail && !hitWs) return false;
+      }
       return true;
     });
   }, [allItems, search, status]);
@@ -265,7 +269,7 @@ export function MothersPage({
         <Group justify="space-between" align="center" wrap="wrap" gap="sm">
           <Group gap={8} wrap="wrap">
             <TextInput
-              placeholder="搜索母号邮箱"
+              placeholder="搜索母号邮箱或空间名称"
               size="xs"
               w={260}
               leftSection={<Icon name="search" size={13} />}
@@ -333,7 +337,7 @@ export function MothersPage({
       <div className="tsw-table-card">
         <div className="tsw-table-scroll">
           {pageItems.length > 0 ? (
-            <Table highlightOnHover verticalSpacing={9} horizontalSpacing={14} miw={860}>
+            <Table highlightOnHover verticalSpacing={9} horizontalSpacing={14} miw={980}>
               <Table.Thead>
                 <Table.Tr>
                   <Table.Th w={42}>
@@ -346,10 +350,10 @@ export function MothersPage({
                   </Table.Th>
                   <Table.Th>母号邮箱</Table.Th>
                   <Table.Th w={110}>安全 / 会话</Table.Th>
-                  <Table.Th w={106}>状态</Table.Th>
+                  <Table.Th w={96}>状态</Table.Th>
+                  <Table.Th miw={220}>已发现空间与席位</Table.Th>
                   <Table.Th>5 步流水线进度</Table.Th>
-                  <Table.Th w={132}>空间 / 所有者</Table.Th>
-                  <Table.Th w={170} ta="right">
+                  <Table.Th w={210} ta="right">
                     操作
                   </Table.Th>
                 </Table.Tr>
@@ -403,24 +407,86 @@ export function MothersPage({
                         </span>
                       </Table.Td>
                       <Table.Td>
-                        <MotherStepBar step={m.currentStep} status={m.status} compact />
+                        {m.workspaces && m.workspaces.length > 0 ? (
+                          <Stack gap={4}>
+                            {m.workspaces.map((ws) => {
+                              const remaining =
+                                ws.seatLimit != null && ws.seatUsed != null
+                                  ? Math.max(0, ws.seatLimit - ws.seatUsed)
+                                  : null;
+                              return (
+                                <Group
+                                  key={ws.runId}
+                                  gap={6}
+                                  wrap="wrap"
+                                  style={{ cursor: 'pointer' }}
+                                  onClick={onJumpWorkbench}
+                                  title="点击前往流水线工作台查看该空间子号详情"
+                                >
+                                  <Text size="xs" fw={600}>
+                                    {ws.name}
+                                  </Text>
+                                  <Badge
+                                    size="xs"
+                                    color={ws.role === 'owner' ? 'bamboo' : 'gray'}
+                                    variant="light"
+                                  >
+                                    {ws.role === 'owner' ? 'Owner' : ws.role}
+                                  </Badge>
+                                  {ws.seatLimit != null ? (
+                                    <Text size="xs" ff="monospace" c="dimmed">
+                                      席位 {ws.seatUsed ?? 0}/{ws.seatLimit}
+                                      {remaining !== null ? (
+                                        <span
+                                          style={{
+                                            color: remaining > 0 ? 'var(--tsw-primary)' : 'var(--tsw-cinnabar)',
+                                            fontWeight: 600,
+                                          }}
+                                        >
+                                          {` (余 ${remaining})`}
+                                        </span>
+                                      ) : null}
+                                    </Text>
+                                  ) : null}
+                                  {ws.ownerCount > 0 ? (
+                                    <Badge size="xs" color="azure" variant="light">
+                                      已设 {ws.ownerCount} Owner
+                                    </Badge>
+                                  ) : null}
+                                </Group>
+                              );
+                            })}
+                          </Stack>
+                        ) : (
+                          <Text size="xs" c="dimmed">
+                            未发现空间（点击「发现」或「运行」）
+                          </Text>
+                        )}
                       </Table.Td>
                       <Table.Td>
-                        <Text size="xs" ff="monospace" style={{ whiteSpace: 'nowrap' }}>
-                          {m.workspaceCount} 空间 · {m.ownerChildrenCount} Owner
-                        </Text>
+                        <MotherStepBar step={m.currentStep} status={m.status} compact />
                       </Table.Td>
                       <Table.Td>
                         <Group gap={4} justify="flex-end" wrap="nowrap">
                           {m.status !== 'running' ? (
-                            <Button
-                              variant="light"
-                              size="compact-xs"
-                              loading={busy}
-                              onClick={() => void runSingleMother(m.id, 'full')}
-                            >
-                              {m.status === 'pending' ? '运行' : '续跑'}
-                            </Button>
+                            <>
+                              <Button
+                                variant="default"
+                                size="compact-xs"
+                                loading={busy}
+                                onClick={() => void runSingleMother(m.id, 'discover_only')}
+                              >
+                                发现
+                              </Button>
+                              <Button
+                                variant="light"
+                                size="compact-xs"
+                                loading={busy}
+                                onClick={() => void runSingleMother(m.id, 'full')}
+                              >
+                                {m.status === 'pending' ? '运行' : '续跑'}
+                              </Button>
+                            </>
                           ) : null}
                           <Button
                             variant="subtle"

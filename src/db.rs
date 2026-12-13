@@ -546,16 +546,61 @@ impl Database {
         .fetch_all(&self.pool)
         .await?;
 
+        let ws_rows = sqlx::query(
+            r#"
+            SELECT
+                r.id AS run_id, r.mother_id, r.platform_workspace_id, r.workspace_name,
+                r.mother_role, r.seat_used, r.seat_limit, r.status,
+                (SELECT COUNT(*) FROM workspace_run_children c WHERE c.run_id = r.id AND c.step = 'owner' AND c.status = 'succeeded') AS owner_count
+            FROM workspace_runs r
+            WHERE r.platform_workspace_id IS NOT NULL
+            ORDER BY r.created_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut ws_by_mother: HashMap<String, Vec<MotherWorkspaceSummary>> = HashMap::new();
+        for wr in ws_rows {
+            let mother_id: String = wr.get("mother_id");
+            let ws_id: String = wr.get("platform_workspace_id");
+            let ws_name: String = wr
+                .get::<Option<String>, _>("workspace_name")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| ws_id.clone());
+            let role: String = wr
+                .get::<Option<String>, _>("mother_role")
+                .unwrap_or_else(|| "unknown".into());
+            ws_by_mother
+                .entry(mother_id)
+                .or_default()
+                .push(MotherWorkspaceSummary {
+                    run_id: wr.get("run_id"),
+                    platform_workspace_id: ws_id,
+                    name: ws_name,
+                    role,
+                    seat_used: wr.get("seat_used"),
+                    seat_limit: wr.get("seat_limit"),
+                    owner_count: wr.get("owner_count"),
+                    status: wr.get("status"),
+                });
+        }
+
         let now = Utc::now();
         let search_lc = search.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
         let status_opt = status_filter.map(str::trim).filter(|s| !s.is_empty());
 
         let mut list = Vec::with_capacity(rows.len());
         for row in rows {
+            let id: String = row.get("id");
             let email: String = row.get("email");
             let status: String = row.get("status");
+            let workspaces = ws_by_mother.remove(&id).unwrap_or_default();
             if let Some(ref q) = search_lc {
-                if !email.contains(q) {
+                let hit_ws = workspaces
+                    .iter()
+                    .any(|w| w.name.to_ascii_lowercase().contains(q));
+                if !email.contains(q) && !hit_ws {
                     continue;
                 }
             }
@@ -571,7 +616,7 @@ impl Database {
                 .is_some_and(|dt| dt.with_timezone(&Utc) > now);
 
             list.push(MotherAccountView {
-                id: row.get("id"),
+                id,
                 email,
                 has_totp: row.get::<i64, _>("has_totp") != 0,
                 has_valid_session,
@@ -580,6 +625,7 @@ impl Database {
                 current_step: row.get("current_step"),
                 workspace_count: row.get("workspace_count"),
                 owner_children_count: row.get("owner_children_count"),
+                workspaces,
                 last_error_code: row.get("last_error_code"),
                 last_error_msg: row.get("last_error_msg"),
                 created_at: row.get("created_at"),
