@@ -1,0 +1,346 @@
+:root {
+  --tsw-bg: #f6f7fb;
+  --tsw-surface: #ffffff;
+  --tsw-surface-subtle: #fafbfe;
+  --tsw-border: #e6e8f0;
+  --tsw-text: #11131a;
+  --tsw-muted: #666c7e;
+  --tsw-indigo: #4c4eda;
+  --tsw-green: #059669;
+  --tsw-red: #dc2626;
+  --tsw-amber: #d97706;
+}
+
+:root[data-mantine-color-scheme='dark'] {
+  --tsw-bg: #111216;
+  --tsw-surface: #181a20;
+  --tsw-surface-subtle: #1e2028;
+  --tsw-border: #2b2e3a;
+  --tsw-text: #f3f4f8;
+  --tsw-muted: #9ba1b4;
+  --tsw-indigo: #7c83ff;
+  --tsw-green: #34d399;
+  --tsw-red: #f87171;
+  --tsw-amber: #fbbf24;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--tsw-bg);
+  color: var(--tsw-text);
+  font-family: 'DM Sans', 'Segoe UI', system-ui, sans-serif;
+}
+
+.tsw-gate {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.tsw-shell {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: 232px minmax(0, 1fr);
+  transition: grid-template-columns 180ms ease;
+}
+
+.tsw-shell[data-collapsed='true'] {
+  grid-template-columns: 72px minmax(0, 1fr);
+}
+
+.tsw-sidebar {
+  display: flex;
+  flex-direction: column;
+  background: var(--tsw-surface);
+  border-right: 1px solid var(--tsw-border);
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  padding: 16px 12px;
+  gap: 16px;
+}
+
+.tsw-sidebar-brand {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px;
+  overflow: hidden;
+}
+
+.tsw-shell[data-collapsed='true'] .tsw-sidebar-brand .brand-wordmark,
+.tsw-shell[data-collapsed='true'] .tsw-sidebar-brand .mantine-Badge-root {
+  display: none;
+}
+
+.tsw-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+}
+
+.tsw-sidebar-footer {
+  padding: 10px 8px 4px;
+  border-top: 1px solid var(--tsw-border);
+}
+
+.tsw-workspace {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.tsw-topbar {
+  height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 24px;
+  background: var(--tsw-surface);
+  border-bottom: 1px solid var(--tsw-border);
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+
+.tsw-main {
+  flex: 1;
+  padding: 24px;
+}
+
+.tsw-content {
+  max-width: 1440px;
+  margin: 0 auto;
+}
+
+.tsw-kpi-card {
+  background: var(--tsw-surface);
+  transition: border-color 140ms ease, transform 140ms ease;
+}
+
+.tsw-kpi-clickable {
+  cursor: pointer;
+}
+
+.tsw-kpi-clickable:hover {
+  border-color: var(--tsw-indigo);
+}
+
+.tsw-empty-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--tsw-indigo) 12%, transparent);
+  color: var(--tsw-indigo);
+}
+
+/* ====== 母号 + 子号双层流水线卡片 ====== */
+.tsw-run-card {
+  background: var(--tsw-surface);
+  border-bottom: 1px solid var(--tsw-border);
+}
+
+.tsw-run-card:last-child {
+  border-bottom: none;
+}
+
+.tsw-run-card[data-status='running'] {
+  background: color-mix(in srgb, var(--tsw-indigo) 3%, var(--tsw-surface));
+}
+
+.tsw-run-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+  flex-wrap: wrap;
+}
+
+.tsw-run-children {
+  background: var(--tsw-surface-subtle);
+  border-top: 1px dashed var(--tsw-border);
+  padding: 8px 16px 12px 44px;
+}
+
+/* ====== 双层步骤条组件（母号 5 步 + 子号 4 步） ====== */
+.tsw-stepper {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.tsw-step-item {
+  display: inline-flex;
+  align-items: center;
+}
+
+.tsw-step-line {
+  width: 14px;
+  height: 2px;
+  margin: 0 2px;
+  border-radius: 2px;
+  background: var(--tsw-border);
+}
+
+.tsw-step-line-done {
+  background: var(--tsw-green);
+}
+
+.tsw-step-line-active {
+  background: var(--tsw-indigo);
+}
+
+.tsw-step-line-error {
+  background: var(--tsw-red);
+}
+
+.tsw-step-line-warn {
+  background: var(--tsw-amber);
+}
+
+.tsw-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px 3px 5px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.tsw-stepper-compact .tsw-step-pill,
+.tsw-stepper-child .tsw-step-pill {
+  padding: 2px 7px 2px 4px;
+  font-size: 11px;
+}
+
+.tsw-step-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  display: inline-grid;
+  place-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  font-family: 'JetBrains Mono', monospace;
+}
+
+.tsw-stepper-child .tsw-step-dot {
+  width: 14px;
+  height: 14px;
+  font-size: 9px;
+}
+
+.tsw-step-idle {
+  color: var(--tsw-muted);
+  background: color-mix(in srgb, var(--tsw-border) 42%, transparent);
+}
+.tsw-step-idle .tsw-step-dot {
+  background: var(--tsw-border);
+  color: var(--tsw-muted);
+}
+
+.tsw-step-done {
+  color: var(--tsw-green);
+  background: color-mix(in srgb, var(--tsw-green) 11%, transparent);
+  border-color: color-mix(in srgb, var(--tsw-green) 28%, transparent);
+}
+.tsw-step-done .tsw-step-dot {
+  background: var(--tsw-green);
+  color: #ffffff;
+}
+
+.tsw-step-active {
+  color: var(--tsw-indigo);
+  background: color-mix(in srgb, var(--tsw-indigo) 12%, transparent);
+  border-color: color-mix(in srgb, var(--tsw-indigo) 45%, transparent);
+  animation: tsw-pulse 1.8s ease-in-out infinite;
+}
+.tsw-step-active .tsw-step-dot {
+  background: var(--tsw-indigo);
+  color: #ffffff;
+}
+
+.tsw-step-error {
+  color: var(--tsw-red);
+  background: color-mix(in srgb, var(--tsw-red) 11%, transparent);
+  border-color: color-mix(in srgb, var(--tsw-red) 35%, transparent);
+}
+.tsw-step-error .tsw-step-dot {
+  background: var(--tsw-red);
+  color: #ffffff;
+}
+
+.tsw-step-warn {
+  color: var(--tsw-amber);
+  background: color-mix(in srgb, var(--tsw-amber) 12%, transparent);
+  border-color: color-mix(in srgb, var(--tsw-amber) 35%, transparent);
+}
+.tsw-step-warn .tsw-step-dot {
+  background: var(--tsw-amber);
+  color: #ffffff;
+}
+
+@keyframes tsw-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--tsw-indigo) 28%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--tsw-indigo) 0%, transparent);
+  }
+}
+
+/* ====== 结构化日志抽屉 ====== */
+.tsw-log-entry {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--tsw-border);
+  border-left-width: 3px;
+  background: var(--tsw-surface-subtle);
+}
+
+.tsw-log-info {
+  border-left-color: var(--tsw-green);
+}
+
+.tsw-log-warn {
+  border-left-color: var(--tsw-amber);
+}
+
+.tsw-log-error {
+  border-left-color: var(--tsw-red);
+}
+
+@media (max-width: 860px) {
+  .tsw-shell {
+    grid-template-columns: 1fr;
+  }
+  .tsw-sidebar {
+    position: static;
+    height: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--tsw-border);
+  }
+  .tsw-nav {
+    flex-direction: row;
+    overflow-x: auto;
+  }
+  .tsw-run-children {
+    padding-left: 12px;
+  }
+}

@@ -1,0 +1,214 @@
+export type ProxyMode =
+  | 'direct'
+  | 'cliproxy'
+  | 'b2proxy'
+  | 'proxy1024'
+  | 'custom_template'
+  | 'static_list';
+
+export interface AppSettings {
+  defaultSeatsPerWorkspace: number;
+  motherConcurrency: number;
+  childConcurrency: number;
+  proxyMaxRetries: number;
+  remoteAuthEnabled: boolean;
+  remotePasswordSet: boolean;
+}
+
+export interface ProxyConfigView {
+  mode: ProxyMode;
+  label: string;
+  host: string;
+  port: number;
+  protocol: 'socks5h' | 'http' | 'https';
+  country: string;
+  state: string;
+  city: string;
+  sessionMinutes: number;
+  username: string;
+  passwordSet: boolean;
+  templateMasked: string;
+  templateSet: boolean;
+  staticCount: number;
+  updatedAt: string;
+}
+
+export interface SaveProxyConfigPayload {
+  mode: ProxyMode;
+  label?: string | undefined;
+  host?: string | undefined;
+  port?: number | undefined;
+  protocol?: string | undefined;
+  country?: string | undefined;
+  state?: string | undefined;
+  city?: string | undefined;
+  sessionMinutes?: number | undefined;
+  username?: string | undefined;
+  password?: string | undefined;
+  templateUrl?: string | undefined;
+  staticProxiesText?: string | undefined;
+}
+
+export interface ProxyTestResult {
+  ok: boolean;
+  mode: string;
+  sessionTag: string;
+  exitFingerprint?: string | null;
+  publicIpMasked?: string | null;
+  latencyMs: number;
+  message: string;
+}
+
+export interface ActiveProxyLeaseView {
+  leaseId: string;
+  ownerKind: 'mother' | 'child';
+  accountEmail: string;
+  runId?: string | null;
+  mode: string;
+  sessionTag: string;
+  exitFingerprint: string;
+  startedAt: string;
+  expiresAt?: string | null;
+}
+
+export type MotherStep = 'pending' | 'login' | 'discover' | 'invite' | 'accept' | 'grant_owner' | 'done';
+export type RunStatus = 'queued' | 'running' | 'completed' | 'partial' | 'failed' | 'skipped' | 'paused' | 'discovered';
+export type ChildStep = 'assigned' | 'invited' | 'accepting' | 'joined' | 'owner';
+export type ChildRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'replaced';
+
+export interface MotherAccountView {
+  id: string;
+  email: string;
+  hasTotp: boolean;
+  hasValidSession: boolean;
+  sessionExpiresAt?: string | null;
+  status: string;
+  currentStep: MotherStep;
+  workspaceCount: number;
+  ownerChildrenCount: number;
+  lastErrorCode?: string | null;
+  lastErrorMsg?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChildAccountView {
+  id: string;
+  email: string;
+  hasTotp: boolean;
+  hasValidSession: boolean;
+  poolStatus: 'idle' | 'assigned' | 'owner' | 'invalid';
+  runId?: string | null;
+  motherEmail?: string | null;
+  workspaceName?: string | null;
+  childStep?: ChildStep | null;
+  childRunStatus?: ChildRunStatus | null;
+  errorCode?: string | null;
+  errorMsg?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkspaceRunChildView {
+  id: string;
+  runId: string;
+  childId: string;
+  email: string;
+  hasTotp: boolean;
+  ordinal: number;
+  step: ChildStep;
+  status: ChildRunStatus;
+  platformMemberId?: string | null;
+  role: string;
+  activeProxyTag?: string | null;
+  errorCode?: string | null;
+  errorMsg?: string | null;
+  updatedAt: string;
+}
+
+export interface WorkspaceRunView {
+  id: string;
+  motherId: string;
+  motherEmail: string;
+  platformWorkspaceId?: string | null;
+  workspaceName?: string | null;
+  motherRole?: string | null;
+  seatLimit?: number | null;
+  seatUsed?: number | null;
+  targetCount: number;
+  runMode: 'full' | 'discover_only';
+  step: MotherStep;
+  status: RunStatus;
+  activeProxyTag?: string | null;
+  errorCode?: string | null;
+  errorMsg?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  updatedAt: string;
+  invitedCount: number;
+  joinedCount: number;
+  ownerCount: number;
+  failedCount: number;
+  children: WorkspaceRunChildView[];
+}
+
+export interface ExecutionLogView {
+  id: number;
+  runId?: string | null;
+  motherId?: string | null;
+  motherEmail?: string | null;
+  childId?: string | null;
+  childEmail?: string | null;
+  scope: 'mother' | 'child' | 'proxy' | 'system';
+  stage: string;
+  level: 'info' | 'warn' | 'error';
+  proxyTag?: string | null;
+  httpStatus?: number | null;
+  durationMs?: number | null;
+  diagnosticCode?: string | null;
+  message: string;
+  createdAt: string;
+}
+
+export interface DashboardStats {
+  totalMothers: number;
+  pendingMothers: number;
+  runningRuns: number;
+  completedRuns: number;
+  attentionRuns: number;
+  idleChildren: number;
+  ownerChildren: number;
+  totalChildren: number;
+  paused: boolean;
+  proxyMode: ProxyMode;
+  activeProxyCount: number;
+}
+
+export interface DashboardResponse {
+  stats: DashboardStats;
+  settings: AppSettings;
+  runs: WorkspaceRunView[];
+}
+
+export interface ImportRowOutcome {
+  line: number;
+  email: string;
+  hasTotp: boolean;
+  status: 'imported' | 'duplicate' | 'invalid';
+  reason?: string | null;
+}
+
+export interface ImportAccountsResult {
+  imported: number;
+  duplicate: number;
+  invalid: number;
+  withoutTotp: number;
+  importedIds: string[];
+  rows: ImportRowOutcome[];
+}
+
+export type SseEvent =
+  | { type: 'run_updated'; payload: { run_id: string } }
+  | { type: 'log_appended'; payload: ExecutionLogView }
+  | { type: 'stats_changed' }
+  | { type: 'proxy_changed' };

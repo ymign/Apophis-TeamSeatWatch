@@ -1,0 +1,340 @@
+use std::time::Duration;
+
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::models::StoredPersonalSession;
+use crate::protocol::{
+    AccountHttp, BROWSER_AUTH_UA, OFFICIAL_CHAT_BASE, ProtocolError,
+    workspace::{WorkspaceAccess, read_workspace_invites, read_workspace_members},
+};
+
+/// 步骤 3：母号发送普通席位邀请（先幂等检查是否已在成员/待接受列表，发送后再回读核对确认）。
+pub async fn send_workspace_invitation(
+    http: &AccountHttp,
+    access: &WorkspaceAccess,
+    child_email: &str,
+) -> Result<(u16, bool), ProtocolError> {
+    let email = child_email.trim().to_ascii_lowercase();
+
+    // 幂等检查：如果子号已经入群或已有待接受邀请，直接确认通过，不重复 POST
+    let members = read_workspace_members(http, access).await?;
+    if members
+        .iter()
+        .any(|m| m.status == "listed" && m.email.eq_ignore_ascii_case(&email))
+    {
+        return Ok((200, true));
+    }
+    let invites = read_workspace_invites(http, access).await?;
+    if invites.iter().any(|i| i.email.eq_ignore_ascii_case(&email)) {
+        return Ok((200, false));
+    }
+
+    let path = format!("/backend-api/accounts/{}/invites", access.workspace_id);
+    let url = format!("{OFFICIAL_CHAT_BASE}{path}");
+    let payload = serde_json::json!({
+        "email_addresses": [email],
+        "role": "standard-user",
+        "seat_type": "default",
+        "flow_id": Uuid::new_v4().to_string(),
+        "submission_id": Uuid::new_v4().to_string(),
+        "resend_emails": false
+    });
+
+    let resp = http
+        .client
+        .post(&url)
+        .header("Authorization", format!("Bearer {}", access.access_token))
+        .header("chatgpt-account-id", &access.workspace_id)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("User-Agent", BROWSER_AUTH_UA)
+        .header("Origin", OFFICIAL_CHAT_BASE)
+        .header("Referer", format!("{OFFICIAL_CHAT_BASE}/admin/members?tab=members"))
+        .header("Oai-Device-Id", &access.device_id)
+        .header("Oai-Session-Id", Uuid::new_v4().to_string())
+        .header("Oai-Client-Build-Number", "9432397")
+        .header(
+            "Oai-Client-Version",
+            "prod-1b777b39db92d7476d69bf3cd407f6b9a41f7410",
+        )
+        .header("Oai-Language", "zh-CN")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
+        .header("X-Oai-Is-Client-Observation", "null")
+        .header("X-Oai-Is-Pending-Updates", r#"{"v":3,"updates":[]}"#)
+        .header("X-OpenAI-Target-Path", &path)
+        .header(
+            "X-OpenAI-Target-Route",
+            "/backend-api/accounts/{account_id}/invites",
+        )
+        .body(payload.to_string())
+        .send()
+        .await
+        .map_err(|e| ProtocolError::Network {
+            detail: e.to_string(),
+        })?;
+
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let body = resp.text().await.map_err(|e| ProtocolError::Network {
+        detail: e.to_string(),
+    })?;
+
+    if AccountHttp::is_cf_challenge(status, &headers, &body) {
+        return Err(ProtocolError::CloudflareChallenge {
+            http_status: Some(status),
+        });
+    }
+    if status == 401 {
+        return Err(ProtocolError::SessionExpired);
+    }
+    if status == 429 {
+        return Err(ProtocolError::RateLimited);
+    }
+    if !(200..300).contains(&status) {
+        let up_code = upstream_error_code(&body);
+        if up_code == "workspace_subscription_delinquent" {
+            return Err(ProtocolError::SubscriptionDelinquent);
+        }
+        if up_code.contains("seat") || up_code.contains("limit") || up_code.contains("capacity") {
+            return Err(ProtocolError::SeatCapacityExceeded);
+        }
+        if status == 403 {
+            return Err(ProtocolError::PermissionDenied {
+                http_status: Some(status),
+                detail: "平台拒绝发送邀请，请核对母号权限".into(),
+            });
+        }
+        return Err(ProtocolError::Other {
+            code: "invitation_rejected",
+            http_status: Some(status),
+            message: format!("发送邀请被平台拒绝 (HTTP {status} {up_code})"),
+        });
+    }
+
+    // 回读核对确认邀请确实出现在待接受列表或成员列表（短暂重试应对读写延迟）
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+        }
+        if let Ok(inv) = read_workspace_invites(http, access).await {
+            if inv.iter().any(|i| i.email.eq_ignore_ascii_case(&email)) {
+                return Ok((status, false));
+            }
+        }
+        if let Ok(mems) = read_workspace_members(http, access).await {
+            if mems
+                .iter()
+                .any(|m| m.status == "listed" && m.email.eq_ignore_ascii_case(&email))
+            {
+                return Ok((status, true));
+            }
+        }
+    }
+
+    Err(ProtocolError::Other {
+        code: "invitation_unconfirmed",
+        http_status: Some(status),
+        message: "邀请请求已返回成功，但回读邀请列表未确认到该子号".into(),
+    })
+}
+
+/// 步骤 4：子号使用自身专属 Sticky 代理与 Personal Session，顺序调用
+/// `/invites/request` 与 `/invites/accept` 接受目标 Team 空间邀请。
+pub async fn accept_workspace_invitation(
+    http: &AccountHttp,
+    session: &StoredPersonalSession,
+    workspace_id: &str,
+) -> Result<(u16, u16), ProtocolError> {
+    http.seed_session_cookies(session);
+
+    // 4.1 发起加入申请 POST /backend-api/accounts/{workspace}/invites/request
+    let req_status = child_invite_stage(http, session, workspace_id, "/invites/request", false).await?;
+
+    // 4.2 注入 _accept_account_id Cookie 并发起接受 POST /backend-api/accounts/{workspace}/invites/accept
+    let acc_status = child_invite_stage(http, session, workspace_id, "/invites/accept", true).await?;
+
+    Ok((req_status, acc_status))
+}
+
+async fn child_invite_stage(
+    http: &AccountHttp,
+    session: &StoredPersonalSession,
+    workspace_id: &str,
+    suffix: &str,
+    set_accept_cookie: bool,
+) -> Result<u16, ProtocolError> {
+    if set_accept_cookie {
+        http.jar.add(
+            format!("_accept_account_id={workspace_id}; Path=/; Secure"),
+            "https://chatgpt.com/",
+        );
+    }
+
+    let path = format!("/backend-api/accounts/{workspace_id}{suffix}");
+    let url = format!("{OFFICIAL_CHAT_BASE}{path}");
+
+    let resp = http
+        .client
+        .post(&url)
+        .header("Accept", "*/*")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Authorization", format!("Bearer {}", session.access_token.trim()))
+        .header("Content-Type", "application/json")
+        .header("oai-device-id", session.device_id.trim())
+        .header("oai-language", "en-US")
+        .header("Origin", OFFICIAL_CHAT_BASE)
+        .header("Referer", format!("{OFFICIAL_CHAT_BASE}/"))
+        .header("X-Openai-Target-Path", &path)
+        .header(
+            "X-Openai-Target-Route",
+            format!("/backend-api/accounts/{{account_id}}{suffix}"),
+        )
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
+        .header("User-Agent", BROWSER_AUTH_UA)
+        .body("{}")
+        .send()
+        .await
+        .map_err(|e| ProtocolError::Network {
+            detail: e.to_string(),
+        })?;
+
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let body = resp.text().await.map_err(|e| ProtocolError::Network {
+        detail: e.to_string(),
+    })?;
+
+    if AccountHttp::is_cf_challenge(status, &headers, &body) {
+        return Err(ProtocolError::CloudflareChallenge {
+            http_status: Some(status),
+        });
+    }
+    if status == 401 {
+        return Err(ProtocolError::SessionExpired);
+    }
+    if status == 429 {
+        return Err(ProtocolError::RateLimited);
+    }
+    if !(200..300).contains(&status) {
+        let up_code = upstream_error_code(&body);
+        return Err(ProtocolError::Other {
+            code: "invitation_accept_rejected",
+            http_status: Some(status),
+            message: format!("子号执行 {suffix} 被平台拒绝 (HTTP {status} {up_code})"),
+        });
+    }
+
+    Ok(status)
+}
+
+/// 步骤 5：母号复用自身 Sticky 代理链路，为已入群子号授予 `account-owner` 所有者权限并回读确认。
+pub async fn grant_workspace_owner(
+    http: &AccountHttp,
+    access: &WorkspaceAccess,
+    member_id: &str,
+    child_email: &str,
+) -> Result<u16, ProtocolError> {
+    // 写前幂等检查：若已是 owner 则直接跳过 PATCH
+    let before = read_workspace_members(http, access).await?;
+    if let Some(m) = before.iter().find(|m| {
+        m.status == "listed"
+            && (m.member_id == member_id || m.email.eq_ignore_ascii_case(child_email))
+    }) {
+        if m.role == "owner" {
+            return Ok(200);
+        }
+    }
+
+    let path = format!("/backend-api/accounts/{}/users/{}", access.workspace_id, member_id);
+    let url = format!("{OFFICIAL_CHAT_BASE}{path}");
+    let payload = serde_json::json!({ "role": "account-owner" });
+
+    let resp = http
+        .client
+        .patch(&url)
+        .header("Authorization", format!("Bearer {}", access.access_token))
+        .header("ChatGPT-Account-ID", &access.workspace_id)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("Origin", OFFICIAL_CHAT_BASE)
+        .header("Referer", format!("{OFFICIAL_CHAT_BASE}/admin/members"))
+        .header("User-Agent", BROWSER_AUTH_UA)
+        .header("Oai-Device-Id", &access.device_id)
+        .body(payload.to_string())
+        .send()
+        .await
+        .map_err(|e| ProtocolError::Network {
+            detail: e.to_string(),
+        })?;
+
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let body = resp.text().await.map_err(|e| ProtocolError::Network {
+        detail: e.to_string(),
+    })?;
+
+    if AccountHttp::is_cf_challenge(status, &headers, &body) {
+        return Err(ProtocolError::CloudflareChallenge {
+            http_status: Some(status),
+        });
+    }
+    if status == 401 {
+        return Err(ProtocolError::SessionExpired);
+    }
+    if status == 403 {
+        return Err(ProtocolError::PermissionDenied {
+            http_status: Some(status),
+            detail: "平台拒绝授予所有者权限，请确认母号仍是该空间 Owner".into(),
+        });
+    }
+    if status == 429 {
+        return Err(ProtocolError::RateLimited);
+    }
+    if !(200..300).contains(&status) {
+        let up_code = upstream_error_code(&body);
+        return Err(ProtocolError::Other {
+            code: "owner_grant_rejected",
+            http_status: Some(status),
+            message: format!("授予所有者权限被拒 (HTTP {status} {up_code})"),
+        });
+    }
+
+    // 写后回读成员列表确认角色确实已变更为 owner（短间隔轮询最多 4 次）
+    for attempt in 0..4 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if let Ok(after) = read_workspace_members(http, access).await {
+            if after.iter().any(|m| {
+                m.status == "listed"
+                    && (m.member_id == member_id || m.email.eq_ignore_ascii_case(child_email))
+                    && m.role == "owner"
+            }) {
+                return Ok(status);
+            }
+        }
+    }
+
+    Err(ProtocolError::Other {
+        code: "owner_grant_unconfirmed",
+        http_status: Some(status),
+        message: "已发送设为所有者请求，但回读成员表尚未确认生效，可点击重试核对".into(),
+    })
+}
+
+fn upstream_error_code(body: &str) -> String {
+    let Ok(json) = serde_json::from_str::<Value>(body) else {
+        return String::new();
+    };
+    json.pointer("/error/code")
+        .or_else(|| json.get("detail").and_then(|d| d.get("code")))
+        .or_else(|| json.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}

@@ -1,0 +1,1736 @@
+use std::collections::HashSet;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+use futures::stream::{self, StreamExt};
+use tokio::sync::{Notify, broadcast};
+
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::models::{AccountMaterial, AppSettings, SseEvent, StoredPersonalSession, WorkspaceRunView};
+use crate::protocol::{
+    AccountHttp, ProtocolError,
+    actions::{accept_workspace_invitation, grant_workspace_owner, send_workspace_invitation},
+    login::{login_personal, verify_cached_session},
+    workspace::{
+        DiscoveredWorkspace, WorkspaceAccess, discover_workspaces, exchange_workspace_token,
+        read_workspace_members, read_workspace_snapshot,
+    },
+};
+use crate::proxy::{ProxyManager, StickyLease};
+
+/// 多母号并发流水线调度引擎：
+/// - 支持全局暂停 / 恢复、动态调整母号并发与单空间子号并发；
+/// - 严格执行「一账号一条按需 Sticky 代理走完」与「单子号隔离失败不阻塞同空间其余子号」；
+/// - 每个步骤实时写库并通过 SSE 推送前端刷新双层步骤条与结构化日志流。
+#[derive(Clone)]
+pub struct PipelineEngine {
+    db: Database,
+    proxy: ProxyManager,
+    events: broadcast::Sender<SseEvent>,
+    paused: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    active_runs: Arc<Mutex<HashSet<String>>>,
+}
+
+impl PipelineEngine {
+    pub fn new(db: Database, proxy: ProxyManager, events: broadcast::Sender<SseEvent>) -> Self {
+        Self {
+            db,
+            proxy,
+            events,
+            paused: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+            active_runs: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::Relaxed);
+        let _ = self.events.send(SseEvent::StatsChanged);
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::Relaxed);
+        self.notify.notify_one();
+        let _ = self.events.send(SseEvent::StatsChanged);
+    }
+
+    pub fn wake(&self) {
+        self.notify.notify_one();
+    }
+
+    /// 启动后台调度协程，按设置的母号并发数持续认领 queued 任务并派发独立异步流水线。
+    pub fn spawn_dispatcher(self) {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    _ = self.notify.notified() => {}
+                    _ = interval.tick() => {}
+                }
+                if self.is_paused() {
+                    continue;
+                }
+                if let Err(err) = self.dispatch_available().await {
+                    tracing::error!(error = %err, "pipeline dispatch error");
+                }
+            }
+        });
+    }
+
+    async fn dispatch_available(&self) -> AppResult<()> {
+        let settings = self.db.get_settings().await?;
+        let max_mothers = settings.mother_concurrency.max(1) as usize;
+
+        let active_count = self.active_runs.lock().unwrap().len();
+        if active_count >= max_mothers {
+            return Ok(());
+        }
+
+        let queued = self.db.list_runs(Some("queued"), None).await?;
+        let mut slots = max_mothers.saturating_sub(active_count);
+
+        for run in queued {
+            if slots == 0 || self.is_paused() {
+                break;
+            }
+            {
+                let mut active = self.active_runs.lock().unwrap();
+                if active.contains(&run.id) {
+                    continue;
+                }
+                active.insert(run.id.clone());
+            }
+            slots -= 1;
+
+            let engine = self.clone();
+            let run_id = run.id.clone();
+            tokio::spawn(async move {
+                engine.execute_run(&run_id).await;
+                engine.active_runs.lock().unwrap().remove(&run_id);
+                let _ = engine.events.send(SseEvent::RunUpdated { run_id });
+                let _ = engine.events.send(SseEvent::StatsChanged);
+                engine.notify.notify_one();
+            });
+        }
+
+        Ok(())
+    }
+
+    /// 触发单个流水线任务重试（从断点继续，已完成步骤自动幂等跳过）。
+    pub async fn retry_run(&self, run_id: &str) -> AppResult<WorkspaceRunView> {
+        let run = self.db.get_run_view(run_id).await?;
+        if run.status == "running" {
+            return Err(AppError::conflict("run_running", "该任务正在运行中"));
+        }
+        // 把任务下失败的子号重新置为 pending 便于重试
+        for child in &run.children {
+            if child.status == "failed" && child.step != "owner" {
+                self.db
+                    .update_run_child(
+                        run_id,
+                        &child.child_id,
+                        &child.step,
+                        "pending",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?;
+            }
+        }
+        self.db
+            .update_run_progress(run_id, &run.step, "queued", None, None, None, false)
+            .await?;
+        let _ = self.events.send(SseEvent::RunUpdated {
+            run_id: run_id.to_string(),
+        });
+        let _ = self.events.send(SseEvent::StatsChanged);
+        self.resume();
+        self.db.get_run_view(run_id).await
+    }
+
+    /// 针对单个失败子号重置并重新触发其所属空间流水线（其余已完成子号自动跳过）。
+    pub async fn retry_single_child(&self, run_id: &str, child_id: &str) -> AppResult<WorkspaceRunView> {
+        let run = self.db.get_run_view(run_id).await?;
+        if run.status == "running" {
+            return Err(AppError::conflict(
+                "run_running",
+                "所属空间任务正在运行中，请等待本轮结束后再单号重试",
+            ));
+        }
+        let target = run
+            .children
+            .iter()
+            .find(|c| c.child_id == child_id)
+            .ok_or_else(|| AppError::not_found("child_not_in_run", "该空间任务下不存在此子号"))?;
+
+        if target.step == "owner" {
+            return Err(AppError::conflict("already_owner", "该子号已是所有者，无需重试"));
+        }
+
+        // 若子号之前因为资料失效标为 invalid，改回 assigned 允许重登
+        self.db.update_child_pool_status(child_id, "assigned").await?;
+        self.db
+            .update_run_child(
+                run_id,
+                child_id,
+                &target.step,
+                "pending",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        self.db
+            .update_run_progress(run_id, &run.step, "queued", None, None, None, false)
+            .await?;
+
+        self.emit_log(
+            Some(run_id),
+            Some(&run.mother_id),
+            Some(run.mother_email.clone()),
+            Some(child_id),
+            Some(target.email.clone()),
+            "child",
+            "retry",
+            "info",
+            None,
+            None,
+            None,
+            None,
+            format!("已手动触发子号 {} 单号重试，流水线重新入队", target.email),
+        )
+        .await;
+
+        let _ = self.events.send(SseEvent::RunUpdated {
+            run_id: run_id.to_string(),
+        });
+        let _ = self.events.send(SseEvent::StatsChanged);
+        self.resume();
+        self.db.get_run_view(run_id).await
+    }
+
+    /// 核心母号全自动流水线执行器（保证母号全程仅绑定一条按需 Sticky 代理链路）。
+    async fn execute_run(&self, run_id: &str) {
+        let Ok(run) = self.db.get_run_view(run_id).await else {
+            return;
+        };
+        let Ok(settings) = self.db.get_settings().await else {
+            return;
+        };
+        let Ok(mother_material) = self.db.get_mother_material(&run.mother_id).await else {
+            return;
+        };
+
+        let mother_id = run.mother_id.clone();
+        let mother_email = run.mother_email.clone();
+
+        // ====== 步骤 1：母号登录（按需生成母号专属 Sticky IP，全程复用！） ======
+        let _ = self
+            .db
+            .update_mother_state(&mother_id, "running", "login", None, None)
+            .await;
+        let _ = self
+            .db
+            .update_run_progress(run_id, "login", "running", None, None, None, false)
+            .await;
+        self.broadcast_run(run_id);
+
+        let (mother_lease, mother_http, mother_session) = match self
+            .acquire_mother_authenticated_session(run_id, &mother_material, &settings)
+            .await
+        {
+            Ok(v) => v,
+            Err((code, msg)) => {
+                let _ = self
+                    .db
+                    .update_run_progress(run_id, "login", "failed", None, Some(&code), Some(&msg), true)
+                    .await;
+                let _ = self
+                    .db
+                    .update_mother_state(&mother_id, "failed", "login", Some(&code), Some(&msg))
+                    .await;
+                self.broadcast_run(run_id);
+                return;
+            }
+        };
+
+        let proxy_tag = mother_lease.display_tag.clone();
+
+        // ====== 步骤 2：发现空间 & 换取空间 Token & 核对 Owner 与剩余空位 ======
+        let _ = self
+            .db
+            .update_mother_state(&mother_id, "running", "discover", None, None)
+            .await;
+        let _ = self
+            .db
+            .update_run_progress(run_id, "discover", "running", Some(&proxy_tag), None, None, false)
+            .await;
+        self.broadcast_run(run_id);
+
+        let (workspace_id, workspace_name, access, snapshot) = match self
+            .resolve_target_workspace(
+                run_id,
+                &run,
+                &mother_material,
+                &mother_http,
+                &mother_session,
+                &proxy_tag,
+                &settings,
+            )
+            .await
+        {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                // 非 Owner / 无空间 / 满席（已在内部标记为 skipped）
+                self.sync_mother_aggregate_status(&mother_id).await;
+                self.broadcast_run(run_id);
+                return;
+            }
+            Err((code, msg)) => {
+                let _ = self
+                    .db
+                    .update_run_progress(
+                        run_id,
+                        "discover",
+                        "failed",
+                        None,
+                        Some(&code),
+                        Some(&msg),
+                        true,
+                    )
+                    .await;
+                self.sync_mother_aggregate_status(&mother_id).await;
+                self.broadcast_run(run_id);
+                return;
+            }
+        };
+
+        // 如果本次是「仅批量发现空间」模式，到此圆满结束
+        if run.run_mode == "discover_only" {
+            self.emit_log(
+                Some(run_id),
+                Some(&mother_id),
+                Some(mother_email.clone()),
+                None,
+                None,
+                "mother",
+                "discover",
+                "info",
+                Some(&proxy_tag),
+                Some(200),
+                None,
+                None,
+                format!(
+                    "仅发现模式完成：空间「{}」，总席位 {}，剩余可用空位 {}",
+                    workspace_name, snapshot.seat_limit, snapshot.remaining_default_seats
+                ),
+            )
+            .await;
+            let _ = self
+                .db
+                .update_run_progress(run_id, "discover", "discovered", None, None, None, true)
+                .await;
+            self.sync_mother_aggregate_status(&mother_id).await;
+            self.broadcast_run(run_id);
+            return;
+        }
+
+        // ====== 步骤 3：自动锁定空闲子号池 + 批量发送邀请（同一母号 Sticky IP） ======
+        let _ = self
+            .db
+            .update_mother_state(&mother_id, "running", "invite", None, None)
+            .await;
+        let _ = self
+            .db
+            .update_run_progress(run_id, "invite", "running", Some(&proxy_tag), None, None, false)
+            .await;
+        self.broadcast_run(run_id);
+
+        // 统计空间里已存在的非母号邮箱（供断点续跑优先认领我们自己的子号）
+        let mut existing_ws_emails: Vec<String> = snapshot
+            .members
+            .iter()
+            .filter(|m| m.status == "listed" && !m.email.eq_ignore_ascii_case(&mother_email))
+            .map(|m| m.email.clone())
+            .collect();
+        for inv in &snapshot.invites {
+            if !inv.email.eq_ignore_ascii_case(&mother_email) {
+                existing_ws_emails.push(inv.email.clone());
+            }
+        }
+
+        // 决定本空间目标子号数量：min(默认目标数, 当前已绑定 + 空间剩余空位 + 可认领我方存量)
+        let current_bound_count = self
+            .db
+            .list_run_children(run_id)
+            .await
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let desired_default = settings.default_seats_per_workspace.max(1) as usize;
+        let capacity_ceiling = current_bound_count
+            .saturating_add(snapshot.remaining_default_seats.max(0) as usize)
+            .max(current_bound_count);
+        let target_seats = desired_default.min(capacity_ceiling.max(existing_ws_emails.len().min(desired_default)));
+
+        let allocated = match self
+            .db
+            .allocate_children_for_run(run_id, target_seats, &existing_ws_emails)
+            .await
+        {
+            Ok(list) => list,
+            Err(err) => {
+                let msg = format!("从空闲子号池分配子号失败: {err}");
+                self.emit_log(
+                    Some(run_id),
+                    Some(&mother_id),
+                    Some(mother_email.clone()),
+                    None,
+                    None,
+                    "mother",
+                    "invite",
+                    "error",
+                    Some(&proxy_tag),
+                    None,
+                    None,
+                    Some("child_allocation_failed"),
+                    &msg,
+                )
+                .await;
+                let _ = self
+                    .db
+                    .update_run_progress(run_id, "invite", "failed", None, Some("child_allocation_failed"), Some(&msg), true)
+                    .await;
+                self.sync_mother_aggregate_status(&mother_id).await;
+                self.broadcast_run(run_id);
+                return;
+            }
+        };
+
+        if allocated.is_empty() {
+            let msg = "空闲子号池为空，无法为该空间分配子号，请先在「子号管理」导入子号".to_string();
+            self.emit_log(
+                Some(run_id),
+                Some(&mother_id),
+                Some(mother_email.clone()),
+                None,
+                None,
+                "mother",
+                "invite",
+                "warn",
+                Some(&proxy_tag),
+                None,
+                None,
+                Some("idle_pool_empty"),
+                &msg,
+            )
+            .await;
+            let _ = self
+                .db
+                .update_run_progress(run_id, "invite", "partial", None, Some("idle_pool_empty"), Some(&msg), true)
+                .await;
+            self.sync_mother_aggregate_status(&mother_id).await;
+            self.broadcast_run(run_id);
+            return;
+        }
+
+        // 更新实际目标子号数
+        let _ = self
+            .db
+            .update_run_workspace_info(
+                run_id,
+                &workspace_id,
+                &workspace_name,
+                "owner",
+                Some(snapshot.seat_limit),
+                Some(snapshot.seat_used),
+                allocated.len() as i64,
+            )
+            .await;
+
+        self.emit_log(
+            Some(run_id),
+            Some(&mother_id),
+            Some(mother_email.clone()),
+            None,
+            None,
+            "mother",
+            "invite",
+            "info",
+            Some(&proxy_tag),
+            None,
+            None,
+            None,
+            format!("已为空间「{}」锁定 {} 个子号，开始发送邀请", workspace_name, allocated.len()),
+        )
+        .await;
+        self.broadcast_run(run_id);
+
+        // 逐个校验状态并发出邀请（同空间顺序发送，避免并发写竞争）
+        for child in &allocated {
+            // 如果已经在快照里是成员，直接快进到 joined / owner
+            if let Some(member) = snapshot.find_member_by_email(&child.email) {
+                if member.role == "owner" {
+                    let _ = self
+                        .db
+                        .update_run_child(
+                            run_id,
+                            &child.child_id,
+                            "owner",
+                            "succeeded",
+                            Some(&member.member_id),
+                            Some("owner"),
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                    continue;
+                }
+                let _ = self
+                    .db
+                    .update_run_child(
+                        run_id,
+                        &child.child_id,
+                        "joined",
+                        "pending",
+                        Some(&member.member_id),
+                        Some(&member.role),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                continue;
+            }
+
+            if snapshot.has_pending_invite(&child.email) || child.step == "invited" {
+                let _ = self
+                    .db
+                    .update_run_child(
+                        run_id,
+                        &child.child_id,
+                        "invited",
+                        "pending",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                continue;
+            }
+
+            let started = Instant::now();
+            let _ = self
+                .db
+                .update_run_child(
+                    run_id,
+                    &child.child_id,
+                    "assigned",
+                    "running",
+                    None,
+                    None,
+                    Some(&proxy_tag),
+                    None,
+                    None,
+                )
+                .await;
+            self.broadcast_run(run_id);
+
+            match send_workspace_invitation(&mother_http, &access, &child.email).await {
+                Ok((http_status, already_member)) => {
+                    let next_step = if already_member { "joined" } else { "invited" };
+                    let _ = self
+                        .db
+                        .update_run_child(
+                            run_id,
+                            &child.child_id,
+                            next_step,
+                            "pending",
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                    self.emit_log(
+                        Some(run_id),
+                        Some(&mother_id),
+                        Some(mother_email.clone()),
+                        Some(&child.child_id),
+                        Some(child.email.clone()),
+                        "mother",
+                        "invite",
+                        "info",
+                        Some(&proxy_tag),
+                        Some(i64::from(http_status)),
+                        Some(started.elapsed().as_millis() as i64),
+                        None,
+                        format!("邀请子号 {} 已确认", child.email),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = self
+                        .db
+                        .update_run_child(
+                            run_id,
+                            &child.child_id,
+                            "assigned",
+                            "failed",
+                            None,
+                            None,
+                            None,
+                            Some(err.code()),
+                            Some(&msg),
+                        )
+                        .await;
+                    self.emit_log(
+                        Some(run_id),
+                        Some(&mother_id),
+                        Some(mother_email.clone()),
+                        Some(&child.child_id),
+                        Some(child.email.clone()),
+                        "mother",
+                        "invite",
+                        "error",
+                        Some(&proxy_tag),
+                        err.http_status(),
+                        Some(started.elapsed().as_millis() as i64),
+                        Some(err.code()),
+                        format!("邀请子号 {} 失败: {}", child.email, msg),
+                    )
+                    .await;
+                }
+            }
+            self.broadcast_run(run_id);
+        }
+
+        // ====== 步骤 4：子号各自独立 Sticky IP 并发登录并接受邀请 ======
+        let _ = self
+            .db
+            .update_mother_state(&mother_id, "running", "accept", None, None)
+            .await;
+        let _ = self
+            .db
+            .update_run_progress(run_id, "accept", "running", Some(&proxy_tag), None, None, false)
+            .await;
+        self.broadcast_run(run_id);
+
+        let children_after_invite = self.db.list_run_children(run_id).await.unwrap_or_default();
+        let to_accept: Vec<_> = children_after_invite
+            .into_iter()
+            .filter(|c| matches!(c.step.as_str(), "invited" | "accepting") && c.status != "failed")
+            .collect();
+
+        if !to_accept.is_empty() {
+            let child_conc = settings.child_concurrency.max(1) as usize;
+            stream::iter(to_accept)
+                .for_each_concurrent(child_conc, |child| {
+                    let engine = self.clone();
+                    let ws_id = workspace_id.clone();
+                    let r_id = run_id.to_string();
+                    let m_id = mother_id.clone();
+                    let m_email = mother_email.clone();
+                    let cfg = settings.clone();
+                    async move {
+                        engine
+                            .run_child_accept_flow(&r_id, &m_id, &m_email, &ws_id, &child.child_id, &child.email, &cfg)
+                            .await;
+                    }
+                })
+                .await;
+
+            // 母号用自己同一 Sticky IP 回读成员表，确认各子号的 platform_member_id 与入群事实
+            self.reconcile_joined_members(
+                run_id,
+                &mother_id,
+                &mother_email,
+                &mother_http,
+                &access,
+                &proxy_tag,
+            )
+            .await;
+        }
+
+        // ====== 步骤 5：母号复用同一 Sticky IP 为全部已入群子号授予所有者权限 ======
+        let _ = self
+            .db
+            .update_mother_state(&mother_id, "running", "grant_owner", None, None)
+            .await;
+        let _ = self
+            .db
+            .update_run_progress(
+                run_id,
+                "grant_owner",
+                "running",
+                Some(&proxy_tag),
+                None,
+                None,
+                false,
+            )
+            .await;
+        self.broadcast_run(run_id);
+
+        let children_for_owner = self.db.list_run_children(run_id).await.unwrap_or_default();
+        for child in &children_for_owner {
+            if child.step != "joined" || child.status == "failed" {
+                continue;
+            }
+            let Some(member_id) = child.platform_member_id.as_deref().filter(|s| !s.is_empty()) else {
+                let msg = "尚未从成员表核对到该子号的 Member ID，请重试同步".to_string();
+                let _ = self
+                    .db
+                    .update_run_child(
+                        run_id,
+                        &child.child_id,
+                        "joined",
+                        "failed",
+                        None,
+                        None,
+                        None,
+                        Some("member_id_missing"),
+                        Some(&msg),
+                    )
+                    .await;
+                continue;
+            };
+
+            let started = Instant::now();
+            let _ = self
+                .db
+                .update_run_child(
+                    run_id,
+                    &child.child_id,
+                    "joined",
+                    "running",
+                    Some(member_id),
+                    None,
+                    Some(&proxy_tag),
+                    None,
+                    None,
+                )
+                .await;
+            self.broadcast_run(run_id);
+
+            match grant_workspace_owner(&mother_http, &access, member_id, &child.email).await {
+                Ok(http_status) => {
+                    let _ = self
+                        .db
+                        .update_run_child(
+                            run_id,
+                            &child.child_id,
+                            "owner",
+                            "succeeded",
+                            Some(member_id),
+                            Some("owner"),
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                    self.emit_log(
+                        Some(run_id),
+                        Some(&mother_id),
+                        Some(mother_email.clone()),
+                        Some(&child.child_id),
+                        Some(child.email.clone()),
+                        "mother",
+                        "grant_owner",
+                        "info",
+                        Some(&proxy_tag),
+                        Some(i64::from(http_status)),
+                        Some(started.elapsed().as_millis() as i64),
+                        None,
+                        format!("子号 {} 已成功授予所有者权限（Owner 已回读确认）", child.email),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = self
+                        .db
+                        .update_run_child(
+                            run_id,
+                            &child.child_id,
+                            "joined",
+                            "failed",
+                            Some(member_id),
+                            None,
+                            None,
+                            Some(err.code()),
+                            Some(&msg),
+                        )
+                        .await;
+                    self.emit_log(
+                        Some(run_id),
+                        Some(&mother_id),
+                        Some(mother_email.clone()),
+                        Some(&child.child_id),
+                        Some(child.email.clone()),
+                        "mother",
+                        "grant_owner",
+                        "error",
+                        Some(&proxy_tag),
+                        err.http_status(),
+                        Some(started.elapsed().as_millis() as i64),
+                        Some(err.code()),
+                        format!("授予子号 {} 所有者权限失败: {}", child.email, msg),
+                    )
+                    .await;
+                }
+            }
+            self.broadcast_run(run_id);
+        }
+
+        // ====== 汇总最终状态并释放母号专属 Sticky IP（mother_lease 在函数返回时 Drop） ======
+        let final_children = self.db.list_run_children(run_id).await.unwrap_or_default();
+        let owner_cnt = final_children.iter().filter(|c| c.step == "owner").count();
+        let total_cnt = final_children.len();
+
+        let (final_step, final_status, final_code, final_msg) = if total_cnt > 0 && owner_cnt == total_cnt {
+            (
+                "done",
+                "completed",
+                None,
+                None,
+            )
+        } else if owner_cnt > 0 {
+            (
+                "grant_owner",
+                "partial",
+                Some("partial_children_completed"),
+                Some(format!("已完成 {owner_cnt}/{total_cnt} 个所有者，其余子号待处理")),
+            )
+        } else {
+            (
+                "grant_owner",
+                "failed",
+                Some("no_owner_completed"),
+                Some("本轮尚无子号成功设为所有者，请查看子号错误日志".to_string()),
+            )
+        };
+
+        let _ = self
+            .db
+            .update_run_progress(
+                run_id,
+                final_step,
+                final_status,
+                None,
+                final_code,
+                final_msg.as_deref(),
+                true,
+            )
+            .await;
+
+        self.emit_log(
+            Some(run_id),
+            Some(&mother_id),
+            Some(mother_email),
+            None,
+            None,
+            "mother",
+            "done",
+            if final_status == "completed" { "info" } else { "warn" },
+            Some(&proxy_tag),
+            None,
+            None,
+            final_code,
+            format!(
+                "空间「{}」本轮流水线结束：所有者 {}/{}（母号代理已释放）",
+                workspace_name, owner_cnt, total_cnt
+            ),
+        )
+        .await;
+
+        self.sync_mother_aggregate_status(&mother_id).await;
+        self.broadcast_run(run_id);
+    }
+
+    /// 获取已登录的母号会话与专属 Sticky 代理链路（遇 CF 盾 / 超时自动换全新 Sticky IP 重试）。
+    async fn acquire_mother_authenticated_session(
+        &self,
+        run_id: &str,
+        material: &AccountMaterial,
+        settings: &AppSettings,
+    ) -> Result<(StickyLease, AccountHttp, StoredPersonalSession), (String, String)> {
+        let max_attempts = (settings.proxy_max_retries.max(0) as usize) + 1;
+        let mut last_err = ("login_failed".to_string(), "母号登录失败".to_string());
+
+        for attempt in 1..=max_attempts {
+            let started = Instant::now();
+            let lease = match self
+                .proxy
+                .acquire_for_account("mother", &material.email, Some(run_id))
+                .await
+            {
+                Ok(l) => l,
+                Err(err) => {
+                    self.emit_log(
+                        Some(run_id),
+                        Some(&material.id),
+                        Some(material.email.clone()),
+                        None,
+                        None,
+                        "proxy",
+                        "login",
+                        "error",
+                        None,
+                        None,
+                        Some(started.elapsed().as_millis() as i64),
+                        Some("proxy_acquire_failed"),
+                        format!("按需生成母号代理失败 ({attempt}/{max_attempts}): {err}"),
+                    )
+                    .await;
+                    last_err = ("proxy_acquire_failed".into(), err);
+                    continue;
+                }
+            };
+
+            let proxy_tag = lease.display_tag.clone();
+            let _ = self
+                .db
+                .update_run_progress(run_id, "login", "running", Some(&proxy_tag), None, None, false)
+                .await;
+            self.broadcast_run(run_id);
+
+            let http = match AccountHttp::new(&lease) {
+                Ok(h) => h,
+                Err(err) => {
+                    last_err = (err.code().into(), err.to_string());
+                    continue;
+                }
+            };
+
+            // 1. 优先尝试复用未过期的缓存 Session
+            if let Ok(Some(cached)) = self.db.get_mother_session(&material.id).await {
+                match verify_cached_session(&http, &cached).await {
+                    Ok(valid) => {
+                        let _ = self.db.save_mother_session(&material.id, &valid).await;
+                        self.emit_log(
+                            Some(run_id),
+                            Some(&material.id),
+                            Some(material.email.clone()),
+                            None,
+                            None,
+                            "mother",
+                            "login",
+                            "info",
+                            Some(&proxy_tag),
+                            Some(200),
+                            Some(started.elapsed().as_millis() as i64),
+                            None,
+                            "已复用母号有效缓存 Session，保持单条 Sticky 代理进入发现空间",
+                        )
+                        .await;
+                        return Ok((lease, http, valid));
+                    }
+                    Err(err) if err.should_rotate_proxy() && attempt < max_attempts => {
+                        self.emit_log(
+                            Some(run_id),
+                            Some(&material.id),
+                            Some(material.email.clone()),
+                            None,
+                            None,
+                            "proxy",
+                            "login",
+                            "warn",
+                            Some(&proxy_tag),
+                            err.http_status(),
+                            Some(started.elapsed().as_millis() as i64),
+                            Some(err.code()),
+                            format!("验证母号缓存会话遇 {}，自动更换新 Sticky IP 重试 ({}/{})", err, attempt + 1, max_attempts),
+                        )
+                        .await;
+                        last_err = (err.code().into(), err.to_string());
+                        continue;
+                    }
+                    Err(_) => {
+                        let _ = self.db.clear_mother_session(&material.id).await;
+                    }
+                }
+            }
+
+            // 2. 纯协议执行母号登录
+            match login_personal(&http, material).await {
+                Ok(session) => {
+                    let _ = self.db.save_mother_session(&material.id, &session).await;
+                    self.emit_log(
+                        Some(run_id),
+                        Some(&material.id),
+                        Some(material.email.clone()),
+                        None,
+                        None,
+                        "mother",
+                        "login",
+                        "info",
+                        Some(&proxy_tag),
+                        Some(200),
+                        Some(started.elapsed().as_millis() as i64),
+                        None,
+                        "母号纯协议登录成功，已锁定此 Sticky 出口执行后续全链路",
+                    )
+                    .await;
+                    return Ok((lease, http, session));
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let will_retry = err.should_rotate_proxy() && attempt < max_attempts;
+                    self.emit_log(
+                        Some(run_id),
+                        Some(&material.id),
+                        Some(material.email.clone()),
+                        None,
+                        None,
+                        if err.should_rotate_proxy() { "proxy" } else { "mother" },
+                        "login",
+                        if will_retry { "warn" } else { "error" },
+                        Some(&proxy_tag),
+                        err.http_status(),
+                        Some(started.elapsed().as_millis() as i64),
+                        Some(err.code()),
+                        if will_retry {
+                            format!("母号登录遇风控/网络异常（{msg}），自动更换新 Sticky IP 重试 ({}/{max_attempts})", attempt + 1)
+                        } else {
+                            format!("母号登录失败: {msg}")
+                        },
+                    )
+                    .await;
+                    last_err = (err.code().into(), msg);
+                    if !will_retry {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Err(last_err)
+    }
+
+    /// 发现母号空间，筛选 Owner 空间；多空间时自动拆分独立兄弟任务，最终换取本任务目标空间的 WorkspaceAccess + 快照。
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_target_workspace(
+        &self,
+        run_id: &str,
+        run: &WorkspaceRunView,
+        material: &AccountMaterial,
+        http: &AccountHttp,
+        session: &StoredPersonalSession,
+        proxy_tag: &str,
+        settings: &AppSettings,
+    ) -> Result<Option<(String, String, WorkspaceAccess, crate::protocol::workspace::WorkspaceSnapshot)>, (String, String)> {
+        let started = Instant::now();
+
+        let (ws_id, ws_name) = if let (Some(existing_id), Some(existing_name)) = (
+            run.platform_workspace_id.as_deref(),
+            run.workspace_name.as_deref(),
+        ) {
+            (existing_id.to_string(), existing_name.to_string())
+        } else {
+            let discovered: Vec<DiscoveredWorkspace> = match discover_workspaces(http, session).await {
+                Ok(list) => list,
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.emit_log(
+                        Some(run_id),
+                        Some(&material.id),
+                        Some(material.email.clone()),
+                        None,
+                        None,
+                        "mother",
+                        "discover",
+                        "error",
+                        Some(proxy_tag),
+                        err.http_status(),
+                        Some(started.elapsed().as_millis() as i64),
+                        Some(err.code()),
+                        format!("发现空间失败: {msg}"),
+                    )
+                    .await;
+                    return Err((err.code().into(), msg));
+                }
+            };
+
+            if discovered.is_empty() {
+                let msg = "未发现任何 Team / Business 空间，已自动跳过".to_string();
+                self.emit_log(
+                    Some(run_id),
+                    Some(&material.id),
+                    Some(material.email.clone()),
+                    None,
+                    None,
+                    "mother",
+                    "discover",
+                    "warn",
+                    Some(proxy_tag),
+                    Some(200),
+                    Some(started.elapsed().as_millis() as i64),
+                    Some("no_workspace"),
+                    &msg,
+                )
+                .await;
+                let _ = self
+                    .db
+                    .update_run_progress(run_id, "discover", "skipped", None, Some("no_workspace"), Some(&msg), true)
+                    .await;
+                return Ok(None);
+            }
+
+            // 筛选出所有非明确非 Owner 的候选空间（unknown 角色在换取空间读取成员表后再二次精确核对）
+            let manageable: Vec<&DiscoveredWorkspace> = discovered
+                .iter()
+                .filter(|w| w.role == "owner" || w.role == "unknown")
+                .collect();
+
+            if manageable.is_empty() {
+                let first = &discovered[0];
+                let msg = format!(
+                    "母号在发现的 {} 个空间中均非所有者（如「{}」为 {}），已跳过",
+                    discovered.len(),
+                    first.name,
+                    first.role
+                );
+                let _ = self
+                    .db
+                    .update_run_workspace_info(
+                        run_id,
+                        &first.platform_id,
+                        &first.name,
+                        &first.role,
+                        None,
+                        None,
+                        0,
+                    )
+                    .await;
+                self.emit_log(
+                    Some(run_id),
+                    Some(&material.id),
+                    Some(material.email.clone()),
+                    None,
+                    None,
+                    "mother",
+                    "discover",
+                    "warn",
+                    Some(proxy_tag),
+                    Some(200),
+                    Some(started.elapsed().as_millis() as i64),
+                    Some("not_owner"),
+                    &msg,
+                )
+                .await;
+                let _ = self
+                    .db
+                    .update_run_progress(run_id, "discover", "skipped", None, Some("not_owner"), Some(&msg), true)
+                    .await;
+                return Ok(None);
+            }
+
+            // 若有多个可管理空间，自动为第 2 个及以后的空间拆分出独立流水线入队
+            for extra in manageable.iter().skip(1) {
+                let _ = self
+                    .db
+                    .create_sibling_workspace_run(
+                        &material.id,
+                        &extra.platform_id,
+                        &extra.name,
+                        &extra.role,
+                        settings.default_seats_per_workspace,
+                        &run.run_mode,
+                    )
+                    .await;
+            }
+            if manageable.len() > 1 {
+                self.notify.notify_one();
+            }
+
+            (manageable[0].platform_id.clone(), manageable[0].name.clone())
+        };
+
+        // 换取空间 Token 并读取实时成员、席位与邀请快照
+        let access = exchange_workspace_token(http, session, &ws_id)
+            .await
+            .map_err(|err| (err.code().to_string(), err.to_string()))?;
+
+        let snapshot = read_workspace_snapshot(http, &access)
+            .await
+            .map_err(|err| (err.code().to_string(), err.to_string()))?;
+
+        let confirmed_role = snapshot.member_role_for_email(&material.email);
+        let _ = self
+            .db
+            .update_run_workspace_info(
+                run_id,
+                &ws_id,
+                &ws_name,
+                &confirmed_role,
+                Some(snapshot.seat_limit),
+                Some(snapshot.seat_used),
+                settings
+                    .default_seats_per_workspace
+                    .min(snapshot.remaining_default_seats.max(0)),
+            )
+            .await;
+
+        if confirmed_role != "owner" {
+            let msg = format!(
+                "空间「{}」成员表核对母号角色为 {}（非所有者），无法授予子号所有者权限，已跳过",
+                ws_name, confirmed_role
+            );
+            self.emit_log(
+                Some(run_id),
+                Some(&material.id),
+                Some(material.email.clone()),
+                None,
+                None,
+                "mother",
+                "discover",
+                "warn",
+                Some(proxy_tag),
+                Some(200),
+                Some(started.elapsed().as_millis() as i64),
+                Some("not_owner"),
+                &msg,
+            )
+            .await;
+            let _ = self
+                .db
+                .update_run_progress(run_id, "discover", "skipped", None, Some("not_owner"), Some(&msg), true)
+                .await;
+            return Ok(None);
+        }
+
+        if !snapshot.subscription_active {
+            let msg = format!("空间「{}」订阅状态异常或欠费，已跳过", ws_name);
+            self.emit_log(
+                Some(run_id),
+                Some(&material.id),
+                Some(material.email.clone()),
+                None,
+                None,
+                "mother",
+                "discover",
+                "warn",
+                Some(proxy_tag),
+                Some(200),
+                Some(started.elapsed().as_millis() as i64),
+                Some("subscription_inactive"),
+                &msg,
+            )
+            .await;
+            let _ = self
+                .db
+                .update_run_progress(
+                    run_id,
+                    "discover",
+                    "skipped",
+                    None,
+                    Some("subscription_inactive"),
+                    Some(&msg),
+                    true,
+                )
+                .await;
+            return Ok(None);
+        }
+
+        let existing_bound = self.db.list_run_children(run_id).await.unwrap_or_default();
+        if snapshot.remaining_default_seats <= 0 && existing_bound.is_empty() && snapshot.invites.is_empty() {
+            let msg = format!(
+                "空间「{}」已满席（已占 {}/{}），无剩余空位可邀请，已跳过",
+                ws_name, snapshot.seat_used, snapshot.seat_limit
+            );
+            self.emit_log(
+                Some(run_id),
+                Some(&material.id),
+                Some(material.email.clone()),
+                None,
+                None,
+                "mother",
+                "discover",
+                "warn",
+                Some(proxy_tag),
+                Some(200),
+                Some(started.elapsed().as_millis() as i64),
+                Some("workspace_full"),
+                &msg,
+            )
+            .await;
+            let _ = self
+                .db
+                .update_run_progress(run_id, "discover", "skipped", None, Some("workspace_full"), Some(&msg), true)
+                .await;
+            return Ok(None);
+        }
+
+        self.emit_log(
+            Some(run_id),
+            Some(&material.id),
+            Some(material.email.clone()),
+            None,
+            None,
+            "mother",
+            "discover",
+            "info",
+            Some(proxy_tag),
+            Some(200),
+            Some(started.elapsed().as_millis() as i64),
+            None,
+            format!(
+                "发现空间「{}」（母号=Owner），席位 {}/{}，待接受 {}，剩余可分配空位 {}",
+                ws_name,
+                snapshot.seat_used,
+                snapshot.seat_limit,
+                snapshot.pending_invites_default,
+                snapshot.remaining_default_seats
+            ),
+        )
+        .await;
+
+        Ok(Some((ws_id, ws_name, access, snapshot)))
+    }
+
+    /// 单个子号入群子流程（独立按需 Sticky IP，登录 + /invites/request + /invites/accept，失败仅隔离此子号）。
+    #[allow(clippy::too_many_arguments)]
+    async fn run_child_accept_flow(
+        &self,
+        run_id: &str,
+        mother_id: &str,
+        mother_email: &str,
+        workspace_id: &str,
+        child_id: &str,
+        child_email: &str,
+        settings: &AppSettings,
+    ) {
+        let Ok(material) = self.db.get_child_material(child_id).await else {
+            return;
+        };
+
+        let max_attempts = (settings.proxy_max_retries.max(0) as usize) + 1;
+        let mut last_err = ("accept_failed".to_string(), "子号接受邀请失败".to_string());
+
+        for attempt in 1..=max_attempts {
+            let started = Instant::now();
+            let lease = match self
+                .proxy
+                .acquire_for_account("child", child_email, Some(run_id))
+                .await
+            {
+                Ok(l) => l,
+                Err(err) => {
+                    self.emit_log(
+                        Some(run_id),
+                        Some(mother_id),
+                        Some(mother_email.to_string()),
+                        Some(child_id),
+                        Some(child_email.to_string()),
+                        "proxy",
+                        "accept",
+                        "error",
+                        None,
+                        None,
+                        Some(started.elapsed().as_millis() as i64),
+                        Some("proxy_acquire_failed"),
+                        format!("子号 {} 按需生成独立代理失败 ({attempt}/{max_attempts}): {err}", child_email),
+                    )
+                    .await;
+                    last_err = ("proxy_acquire_failed".into(), err);
+                    continue;
+                }
+            };
+
+            let proxy_tag = lease.display_tag.clone();
+            let _ = self
+                .db
+                .update_run_child(
+                    run_id,
+                    child_id,
+                    "accepting",
+                    "running",
+                    None,
+                    None,
+                    Some(&proxy_tag),
+                    None,
+                    None,
+                )
+                .await;
+            self.broadcast_run(run_id);
+
+            let http = match AccountHttp::new(&lease) {
+                Ok(h) => h,
+                Err(err) => {
+                    last_err = (err.code().into(), err.to_string());
+                    continue;
+                }
+            };
+
+            // 1. 尝试复用子号缓存 Session 或纯协议登录
+            let mut session = None;
+            if let Ok(Some(cached)) = self.db.get_child_session(child_id).await {
+                match verify_cached_session(&http, &cached).await {
+                    Ok(valid) => {
+                        let _ = self.db.save_child_session(child_id, &valid).await;
+                        session = Some(valid);
+                    }
+                    Err(err) if err.should_rotate_proxy() && attempt < max_attempts => {
+                        self.emit_log(
+                            Some(run_id),
+                            Some(mother_id),
+                            Some(mother_email.to_string()),
+                            Some(child_id),
+                            Some(child_email.to_string()),
+                            "proxy",
+                            "accept",
+                            "warn",
+                            Some(&proxy_tag),
+                            err.http_status(),
+                            Some(started.elapsed().as_millis() as i64),
+                            Some(err.code()),
+                            format!("子号 {} 验证会话遇风控/网络异常，换新 Sticky IP 重试 ({}/{max_attempts})", child_email, attempt + 1),
+                        )
+                        .await;
+                        last_err = (err.code().into(), err.to_string());
+                        continue;
+                    }
+                    Err(_) => {
+                        let _ = self.db.clear_child_session(child_id).await;
+                    }
+                }
+            }
+
+            let personal_session = match session {
+                Some(s) => s,
+                None => match login_personal(&http, &material).await {
+                    Ok(s) => {
+                        let _ = self.db.save_child_session(child_id, &s).await;
+                        s
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let will_retry = err.should_rotate_proxy() && attempt < max_attempts;
+                        if matches!(
+                            err,
+                            ProtocolError::InvalidCredentials { .. }
+                                | ProtocolError::NeedsTotp
+                                | ProtocolError::PhoneVerificationRequired
+                        ) {
+                            let _ = self.db.update_child_pool_status(child_id, "invalid").await;
+                        }
+                        self.emit_log(
+                            Some(run_id),
+                            Some(mother_id),
+                            Some(mother_email.to_string()),
+                            Some(child_id),
+                            Some(child_email.to_string()),
+                            if err.should_rotate_proxy() { "proxy" } else { "child" },
+                            "accept",
+                            if will_retry { "warn" } else { "error" },
+                            Some(&proxy_tag),
+                            err.http_status(),
+                            Some(started.elapsed().as_millis() as i64),
+                            Some(err.code()),
+                            if will_retry {
+                                format!("子号 {} 登录遇 {msg}，更换独立 Sticky IP 重试 ({}/{max_attempts})", child_email, attempt + 1)
+                            } else {
+                                format!("子号 {} 登录失败: {msg}", child_email)
+                            },
+                        )
+                        .await;
+                        last_err = (err.code().into(), msg);
+                        if will_retry {
+                            continue;
+                        }
+                        break;
+                    }
+                },
+            };
+
+            // 2. 用子号同一条 Sticky IP 执行 /invites/request + /invites/accept
+            match accept_workspace_invitation(&http, &personal_session, workspace_id).await {
+                Ok((req_code, acc_code)) => {
+                    self.emit_log(
+                        Some(run_id),
+                        Some(mother_id),
+                        Some(mother_email.to_string()),
+                        Some(child_id),
+                        Some(child_email.to_string()),
+                        "child",
+                        "accept",
+                        "info",
+                        Some(&proxy_tag),
+                        Some(i64::from(acc_code)),
+                        Some(started.elapsed().as_millis() as i64),
+                        None,
+                        format!(
+                            "子号 {} 已完成申请(HTTP {})并接受邀请(HTTP {})，等待母号成员表核对",
+                            child_email, req_code, acc_code
+                        ),
+                    )
+                    .await;
+                    let _ = self
+                        .db
+                        .update_run_child(
+                            run_id,
+                            child_id,
+                            "accepting",
+                            "pending",
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                    self.broadcast_run(run_id);
+                    return;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let will_retry = err.should_rotate_proxy() && attempt < max_attempts;
+                    self.emit_log(
+                        Some(run_id),
+                        Some(mother_id),
+                        Some(mother_email.to_string()),
+                        Some(child_id),
+                        Some(child_email.to_string()),
+                        "child",
+                        "accept",
+                        if will_retry { "warn" } else { "error" },
+                        Some(&proxy_tag),
+                        err.http_status(),
+                        Some(started.elapsed().as_millis() as i64),
+                        Some(err.code()),
+                        format!("子号 {} 接受邀请异常: {msg}", child_email),
+                    )
+                    .await;
+                    last_err = (err.code().into(), msg);
+                    if !will_retry {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let _ = self
+            .db
+            .update_run_child(
+                run_id,
+                child_id,
+                "accepting",
+                "failed",
+                None,
+                None,
+                None,
+                Some(&last_err.0),
+                Some(&last_err.1),
+            )
+            .await;
+        self.broadcast_run(run_id);
+    }
+
+    /// 母号复用自己 Sticky 代理回读成员列表，为所有刚刚接受邀请的子号确认入群并记录 platform_member_id。
+    async fn reconcile_joined_members(
+        &self,
+        run_id: &str,
+        mother_id: &str,
+        mother_email: &str,
+        http: &AccountHttp,
+        access: &WorkspaceAccess,
+        proxy_tag: &str,
+    ) {
+        for attempt in 0..4 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            let Ok(members) = read_workspace_members(http, access).await else {
+                continue;
+            };
+            let current_children = self.db.list_run_children(run_id).await.unwrap_or_default();
+            let mut still_waiting = 0usize;
+
+            for child in &current_children {
+                if child.step == "owner" || child.status == "failed" {
+                    continue;
+                }
+                if let Some(m) = members
+                    .iter()
+                    .find(|m| m.status == "listed" && m.email.eq_ignore_ascii_case(&child.email))
+                {
+                    let (step, status) = if m.role == "owner" {
+                        ("owner", "succeeded")
+                    } else {
+                        ("joined", "pending")
+                    };
+                    let _ = self
+                        .db
+                        .update_run_child(
+                            run_id,
+                            &child.child_id,
+                            step,
+                            status,
+                            Some(&m.member_id),
+                            Some(&m.role),
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                } else if child.step == "accepting" {
+                    still_waiting += 1;
+                }
+            }
+
+            self.broadcast_run(run_id);
+            if still_waiting == 0 {
+                break;
+            }
+        }
+
+        // 多次核对后仍未出现在成员表里的 accepting 子号，明确标记为未确认方便单点重试
+        let after = self.db.list_run_children(run_id).await.unwrap_or_default();
+        for child in &after {
+            if child.step == "accepting" && child.status != "failed" {
+                let msg = "已发送接受邀请，但母号多次回读成员表仍未查到该成员，可稍后单号重试".to_string();
+                let _ = self
+                    .db
+                    .update_run_child(
+                        run_id,
+                        &child.child_id,
+                        "accepting",
+                        "failed",
+                        None,
+                        None,
+                        None,
+                        Some("join_unconfirmed"),
+                        Some(&msg),
+                    )
+                    .await;
+                self.emit_log(
+                    Some(run_id),
+                    Some(mother_id),
+                    Some(mother_email.to_string()),
+                    Some(&child.child_id),
+                    Some(child.email.clone()),
+                    "mother",
+                    "accept",
+                    "warn",
+                    Some(proxy_tag),
+                    None,
+                    None,
+                    Some("join_unconfirmed"),
+                    &msg,
+                )
+                .await;
+            }
+        }
+        self.broadcast_run(run_id);
+    }
+
+    async fn sync_mother_aggregate_status(&self, mother_id: &str) {
+        let all_runs = self.db.list_runs(None, None).await.unwrap_or_default();
+        let mine: Vec<_> = all_runs.into_iter().filter(|r| r.mother_id == mother_id).collect();
+        if mine.is_empty() {
+            return;
+        }
+
+        let (status, step, err_code, err_msg) = if mine.iter().any(|r| r.status == "running" || r.status == "queued") {
+            let active = mine.iter().find(|r| r.status == "running").unwrap_or(&mine[0]);
+            ("running", active.step.as_str(), None, None)
+        } else if mine.iter().all(|r| r.status == "completed") {
+            ("completed", "done", None, None)
+        } else if mine.iter().all(|r| r.status == "discovered") {
+            ("discovered", "discover", None, None)
+        } else if mine.iter().all(|r| r.status == "skipped") {
+            (
+                "skipped",
+                "discover",
+                mine[0].error_code.as_deref(),
+                mine[0].error_msg.as_deref(),
+            )
+        } else if mine.iter().any(|r| r.status == "completed" || r.status == "partial") {
+            let issue = mine.iter().find(|r| r.error_msg.is_some()).unwrap_or(&mine[0]);
+            (
+                "partial",
+                issue.step.as_str(),
+                issue.error_code.as_deref(),
+                issue.error_msg.as_deref(),
+            )
+        } else {
+            let first = &mine[0];
+            (
+                "failed",
+                first.step.as_str(),
+                first.error_code.as_deref(),
+                first.error_msg.as_deref(),
+            )
+        };
+
+        let _ = self
+            .db
+            .update_mother_state(mother_id, status, step, err_code, err_msg)
+            .await;
+    }
+
+    fn broadcast_run(&self, run_id: &str) {
+        let _ = self.events.send(SseEvent::RunUpdated {
+            run_id: run_id.to_string(),
+        });
+        let _ = self.events.send(SseEvent::StatsChanged);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn emit_log(
+        &self,
+        run_id: Option<&str>,
+        mother_id: Option<&str>,
+        mother_email: Option<String>,
+        child_id: Option<&str>,
+        child_email: Option<String>,
+        scope: &str,
+        stage: &str,
+        level: &str,
+        proxy_tag: Option<&str>,
+        http_status: Option<i64>,
+        duration_ms: Option<i64>,
+        diagnostic_code: Option<&str>,
+        message: impl Into<String>,
+    ) {
+        if let Ok(entry) = self
+            .db
+            .append_log(
+                run_id,
+                mother_id,
+                mother_email,
+                child_id,
+                child_email,
+                scope,
+                stage,
+                level,
+                proxy_tag,
+                http_status,
+                duration_ms,
+                diagnostic_code,
+                message,
+            )
+            .await
+        {
+            let _ = self.events.send(SseEvent::LogAppended(entry));
+        }
+    }
+}

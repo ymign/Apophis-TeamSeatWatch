@@ -1,132 +1,35 @@
-<p align="center">
-  <picture>
-    <source media="(max-width: 640px) and (prefers-reduced-motion: reduce)" srcset="docs/assets/readme/hero-mobile-zh.png?v=883d7ca5e9">
-    <source media="(max-width: 640px)" srcset="docs/assets/readme/hero-mobile-zh.gif?v=4affebf3b4">
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/readme/hero-zh.png?v=4da4bac82b">
-    <img src="docs/assets/readme/hero-zh.gif?v=c6ae642fa1" width="100%" alt="Apophis TeamSeatWatch：把 Team 管理变成清晰的日常。账号准备、空间席位、批次接入与卡密交付。">
-  </picture>
-</p>
+# Apophis-TeamSeatWatch 2.0
 
-<h1 align="center">Apophis TeamSeatWatch</h1>
+面向 ChatGPT Team 空间批量运营的 **Rust 纯协议全自动所有者编排工作台**。
 
-<p align="center">
-  面向临期 ChatGPT Team 的公益开源管理工作台。<br>
-  账号、席位与交付，在一处清晰掌握。
-</p>
+彻底告别 Docker、PostgreSQL、无头浏览器预检和繁琐的手工向导：**单文件可执行程序 + 内嵌 SQLite WAL + Windows 双击 `start.bat` 直达工作台**。
 
-<p align="center">
-  简体中文 · <a href="README.en.md">English</a>
-</p>
+## 核心能力
 
-<p align="center">
-  <a href="#preview">产品预览</a> &nbsp; / &nbsp;
-  <a href="#workflow">使用流程</a> &nbsp; / &nbsp;
-  <a href="#start">快速开始</a> &nbsp; / &nbsp;
-  <a href="#community">社区</a>
-</p>
+- **全自动多母号并发流水线**：导入母号池与子号池后一键启动，系统后台并发推进完整闭环：
+  `登录母号 → 发现空间 & 检查 Owner 权限与空位 → 自动锁定空闲子号（默认 4 个）→ 发送邀请 → 子号并发登录接受邀请 → 母号授予所有者并回读确认`
+- **双层可视化步骤条 + 实时结构化日志**：
+  - 每个母号/空间行自带 **5 步水平步骤条**（登录 / 发现 / 邀请 / 入群 / 所有者）
+  - 展开即可看到旗下每个子号独立的 **4 步微步骤条**（分配 / 邀请 / 入群 / 所有者）
+  - 右侧滑出实时日志时间线（SSE 实时推送），清晰记录阶段、代理出口指纹、HTTP 状态、耗时与错误诊断
+- **100% 纯协议（零浏览器依赖）**：基于 Rust `wreq` Chrome BoringSSL TLS/HTTP2 指纹引擎，内存占用极低、并发速度快；账号导入兼容 `----` / `---` / `|` / Tab 分隔符，同时支持「邮箱+密码+2FA」与「邮箱+密码（无 2FA）」
+- **按需 Sticky 代理防风控链路**：
+  - 支持 CLIProxy / B2Proxy / 1024Proxy / 自定义动态模板（`{session}` / `{minutes}`）/ 静态代理列表 / 直连模式
+  - **一账号一条独立 Sticky 代理走完全链路**：母号全程同一出口 IP；每个子号各自按需现生成独立出口 IP，1 秒级轻量 IP-Echo 测通并排重并发活跃 IP，彻底杜绝多号同 IP 关联与节点池卡死
+  - 登录阶段触发 Cloudflare 盾或网络超时自动更换全新 Sticky Session 重试
+- **单子号隔离容错与丰富导出**：单个子号异常绝不阻塞同空间其他子号，支持「单号重试」「修正资料」「一键从空闲池换号补位」；完成后支持一键导出已成所有者子号 TXT、按空间汇总 CSV 及失败清单
 
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-4C4EDA?style=flat-square" alt="Apache 2.0 License"></a>
-</p>
+## 快速启动（Windows）
 
----
+双击项目根目录下的 **`start.bat`** 即可自动启动本地服务并在浏览器打开工作台（默认 `http://127.0.0.1:18443`）。
 
-<p align="center"><strong>独家赞助商</strong></p>
+- 本地数据（加密主密钥与 SQLite 数据库）默认存放在 `./data/` 目录。
+- 所有账号密码、2FA 密钥、Session Cookie 与代理凭据均采用 **AES-256-GCM** 加密落盘。
+- 如需重新编译前后端单文件，可执行：`start.bat --rebuild`。
 
-<a href="https://www.apophis.uk/">
-  <picture>
-    <source media="(max-width: 640px)" srcset="docs/assets/readme/apophiscode-light-mobile-zh.png?v=620bab4857">
-    <img src="docs/assets/readme/apophiscode-light-zh.png?v=c2d9116048" width="100%" alt="ApophisCode 独家赞助：Claude Fable 5.1 满血 Max 1.4x；Claude Opus 5 Kiro 0.25x；GPT-6 Astra 0.1x。新用户进群绑定账号领额度，每日签到再领。赞助商 QQ 群 425421707。点击访问官网。">
-  </picture>
-</a>
+## 4 页纯净工作台
 
-<p align="center">
-  <sub>活动文案由赞助商提供，模型、倍率与赠额活动以官网及赞助群实时信息为准。</sub>
-</p>
-
-<a id="preview"></a>
-
-## 产品预览
-
-从账号准备到卡密交付，在同一个工作台查看名单、处理进度与交付结果。
-
-<a href="docs/assets/account-management.png">
-  <picture>
-    <source media="(max-width: 640px)" srcset="docs/assets/readme/product-mobile-zh.png?v=6bf5d7fee2">
-    <img src="docs/assets/readme/product-zh.png?v=077b7a8285" width="100%" alt="真实账号管理界面，使用虚构示例账号：查看状态、筛选账号、选中批量处理及执行行内操作。点击查看原图。">
-  </picture>
-</a>
-
-<p align="center"><sub>截图使用虚构示例数据。应用界面目前以中文为主；README 与部署指南提供中英文。</sub></p>
-
-- **账号与批次**：导入、筛选、检查账号状态，将待用账号整理成明确批次。
-- **空间与接入**：查看订阅、成员与席位，按本轮名单完成邀请、授权登录和卡密生成。
-- **交付与跟进**：复制或导出卡密，查询兑换与找回记录，核对后确认轮转。
-
-<a id="workflow"></a>
-
-## 使用流程
-
-<picture>
-    <source media="(max-width: 640px)" srcset="docs/assets/readme/workflow-mobile-zh.png?v=b215771bc6">
-    <img src="docs/assets/readme/workflow-zh.png?v=d0827d7e0d" width="100%" alt="产品架构与业务流程：管理员准备账号、核对空间席位、邀请和登录，生成一卡一号的卡密；用户通过独立入口兑换与找回；管理者查询记录并人工确认轮转，再准备下一批。">
-  </picture>
-
-1. **准备**：导入并检查账号，整理待用批次。
-2. **接入**：选定空间与名单，完成邀请和授权登录。
-3. **交付**：生成、复制或导出卡密，由用户在兑换入口领取。
-4. **跟进**：查看兑换与找回记录，轮转前核对范围并确认。
-
-> **一卡一号，多卡分别记录。** 401 找回继续使用原账号、原空间；轮转保留人工确认与既有交付保护。
-
-<a id="start"></a>
-
-## 快速开始
-
-准备一台 **Linux x86_64** 主机，安装 Docker Engine（含 Compose）、Python 3 和 OpenSSL。执行：
-
-```bash
-git clone https://github.com/xft0202/Apophis-TeamSeatWatch.git
-cd Apophis-TeamSeatWatch
-python3 deploy/manage.py start
-```
-
-首次启动会自动构建应用、准备配置，并引导你设置管理员密码。看到 **“已就绪 / Ready”** 后，按提示信任本机证书，然后打开：
-
-- **管理工作台**：`https://localhost:18443/owner/`<br>
-  使用 `owner` 与刚设置的密码登录。
-- **用户兑换入口**：`https://localhost:18444/redeem/`<br>
-  用于卡密兑换与 401 找回。
-
-**[查看部署与首次使用指南 →](docs/deployment.md)**<br>
-以上为部署主机的本机入口，远程访问、兑换域名与日常维护方法见指南。
-
-<a id="community"></a>
-
-## 交流与反馈
-
-<p>
-<picture>
-    <source media="(max-width: 640px)" srcset="docs/assets/readme/community-exchange-mobile-zh.png?v=d2404a50ba">
-    <img src="docs/assets/readme/community-exchange-zh.png?v=91a147685d" width="100%" alt="项目 QQ 交流群：1129084117。交流使用心得，分享日常管理经验；在 QQ 内搜索群号加入。">
-  </picture>
-</p>
-
-<p>
-<a href="https://github.com/xft0202/Apophis-TeamSeatWatch/issues">
-  <picture>
-    <source media="(max-width: 640px)" srcset="docs/assets/readme/community-feedback-mobile-zh.png?v=123a87ec51">
-    <img src="docs/assets/readme/community-feedback-zh.png?v=e962352973" width="100%" alt="问题与建议。记录遇到的问题，提出期待的改进。点击前往 GitHub Issues。">
-  </picture>
-</a>
-</p>
-
-<sub>附图请隐藏账号凭据等敏感信息。</sub>
-
----
-
-<p align="center">
-  <strong>Apophis TeamSeatWatch</strong><br>
-  <sub>公益开源 · 自托管 · 欢迎参与改进</sub><br>
-  <sub><a href="LICENSE">Apache License 2.0</a> · <a href="NOTICE">NOTICE</a> · 由 <a href="https://www.apophis.uk/">ApophisCode</a> 独家赞助</sub>
-</p>
+1. **流水线工作台**：多母号并发调度主控、双层步骤条、一键全自动运行 / 仅批量发现 / 暂停恢复 / 结果导出 / 实时日志抽屉
+2. **母号管理**：批量导入（支持导入后直接入队）、修正资料、按状态筛选、批量启动或仅发现
+3. **子号管理**：全局空闲/占用/所有者子号池、归属母号与 4 步步骤条、按状态导出
+4. **代理与设置**：按需动态 Sticky 代理来源配置、1 秒测通、实时活跃代理链路监控、并发与安全参数
