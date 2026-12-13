@@ -1,13 +1,10 @@
 import {
   ActionIcon,
   Alert,
-  Badge,
   Box,
   Button,
   Group,
   MantineProvider,
-  NavLink,
-  Paper,
   PasswordInput,
   Stack,
   Text,
@@ -54,13 +51,13 @@ function ThemeToggle() {
   const { toggleColorScheme } = useMantineColorScheme();
   const scheme = useComputedColorScheme('light');
   return (
-    <Tooltip label={scheme === 'dark' ? '切换浅色模式' : '切换深色模式'}>
+    <Tooltip label={scheme === 'dark' ? '切换宣纸昼间模式' : '切换松烟墨玉夜间模式'} withArrow>
       <ActionIcon
         variant="subtle"
         color="gray"
         size={34}
         onClick={() => toggleColorScheme()}
-        aria-label="切换主题"
+        aria-label="切换昼夜模式"
       >
         <Icon name={scheme === 'dark' ? 'sun' : 'moon'} size={17} />
       </ActionIcon>
@@ -90,42 +87,49 @@ function RemotePasswordGate({ onUnlocked }: { onUnlocked: () => void }) {
   }
 
   return (
-    <Box className="tsw-gate">
-      <Paper withBorder p="xl" radius={14} w={360}>
-        <Stack gap="md">
-          <BrandIdentity />
-          <div>
-            <Title order={3}>输入远程访问密码</Title>
-            <Text size="xs" c="dimmed" mt={4}>
-              当前工作台已启用远程访问密码保护
-            </Text>
+    <>
+      <div className="tsw-atmosphere" aria-hidden="true" />
+      <div className="tsw-paper-grain" aria-hidden="true" />
+      <Box className="tsw-gate">
+        <div className="tsw-bezel" style={{ width: '100%', maxWidth: 396 }}>
+          <div className="tsw-bezel-core" style={{ padding: 28 }}>
+            <Stack gap="md">
+              <BrandIdentity />
+              <div>
+                <Title order={3} className="tsw-serif-title">
+                  远程访问验证
+                </Title>
+                <Text size="xs" c="dimmed" mt={4}>
+                  当前工作台已启用远程访问密码保护，请输入密码解锁
+                </Text>
+              </div>
+              {err ? (
+                <Alert color="red" variant="light">
+                  {err}
+                </Alert>
+              ) : null}
+              <PasswordInput
+                label="访问密码"
+                placeholder="请输入访问密码"
+                value={pw}
+                onChange={(e) => setPw(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void unlock();
+                }}
+              />
+              <Button loading={loading} fullWidth onClick={() => void unlock()}>
+                解锁进入工作台
+              </Button>
+            </Stack>
           </div>
-          {err ? (
-            <Alert color="red" variant="light">
-              {err}
-            </Alert>
-          ) : null}
-          <PasswordInput
-            label="访问密码"
-            placeholder="请输入密码"
-            value={pw}
-            onChange={(e) => setPw(e.currentTarget.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') void unlock();
-            }}
-          />
-          <Button loading={loading} fullWidth onClick={() => void unlock()}>
-            解锁进入工作台
-          </Button>
-        </Stack>
-      </Paper>
-    </Box>
+        </div>
+      </Box>
+    </>
   );
 }
 
 function WorkbenchShell() {
   const [page, setPage] = useState<PageId>(readPageFromHash);
-  const [collapsed, setCollapsed] = useState(false);
   const [locked, setLocked] = useState(false);
 
   const [dashboard, setDashboard] = useState<DashboardResponse | null>(null);
@@ -221,87 +225,65 @@ function WorkbenchShell() {
     return <RemotePasswordGate onUnlocked={() => void loadDashboard()} />;
   }
 
-  const activeTitle = NAV_ITEMS.find((i) => i.id === page)?.label ?? '流水线工作台';
   const runningCount = dashboard?.stats.runningRuns ?? 0;
 
   return (
-    <div className="tsw-shell" data-collapsed={collapsed || undefined}>
-      {/* 精简 4 项左侧边栏 */}
-      <aside className="tsw-sidebar">
-        <div className="tsw-sidebar-brand">
-          <BrandIdentity />
-          {!collapsed ? (
-            <Badge size="xs" color="indigo" variant="light" style={{ flexShrink: 0 }}>
-              v2.0
-            </Badge>
-          ) : null}
-        </div>
+    <>
+      {/* 宣纸青岚晨雾 + 细颗粒纸感背景层 */}
+      <div className="tsw-atmosphere" aria-hidden="true" />
+      <div className="tsw-paper-grain" aria-hidden="true" />
 
-        <nav className="tsw-nav" aria-label="主导航">
-          {NAV_ITEMS.map((item) => (
-            <NavLink
-              key={item.id}
-              active={page === item.id}
-              label={collapsed ? undefined : item.label}
-              leftSection={<Icon name={item.icon} size={17} />}
-              rightSection={
-                !collapsed && item.id === 'workbench' && runningCount > 0 ? (
-                  <Badge size="xs" color="indigo" variant="filled">
-                    {runningCount}
-                  </Badge>
-                ) : undefined
-              }
-              onClick={() => navigate(item.id)}
-            />
-          ))}
-        </nav>
+      <div className="tsw-app-frame">
+        {/* 顶部悬浮云廊浮岛导航：释放 100% 横向视野，四页一眼直达 */}
+        <header className="tsw-header-wrap">
+          <div className="tsw-floating-nav">
+            <div className="tsw-floating-nav-core">
+              <Group gap={10} wrap="nowrap">
+                <BrandIdentity />
+                <span className="tsw-version-seal">v2.0</span>
+              </Group>
 
-        <div className="tsw-sidebar-footer">
-          {!collapsed ? (
-            <Text size="xs" c="dimmed">
-              纯协议零浏览器 · 本地 SQLite
-            </Text>
-          ) : null}
-        </div>
-      </aside>
+              <nav className="tsw-nav-pills" aria-label="主导航">
+                {NAV_ITEMS.map((item) => {
+                  const active = page === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="tsw-nav-pill"
+                      data-active={active || undefined}
+                      aria-current={active ? 'page' : undefined}
+                      onClick={() => navigate(item.id)}
+                    >
+                      <Icon name={item.icon} size={15} />
+                      <span>{item.label}</span>
+                      {item.id === 'workbench' && runningCount > 0 ? (
+                        <span className="tsw-nav-dot" title={`${runningCount} 条空间流水线运行中`}>
+                          {runningCount}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </nav>
 
-      {/* 主内容区 */}
-      <div className="tsw-workspace">
-        <header className="tsw-topbar">
-          <Group gap={10}>
-            <ActionIcon
-              variant="subtle"
-              color="gray"
-              size={34}
-              aria-label="切换侧边栏"
-              onClick={() => setCollapsed((v) => !v)}
-            >
-              <Icon name="sidebar" size={17} />
-            </ActionIcon>
-            <Text size="sm" fw={600}>
-              {activeTitle}
-            </Text>
-            {runningCount > 0 ? (
-              <Badge size="xs" color="indigo" variant="dot">
-                {runningCount} 条空间流水线运行中
-              </Badge>
-            ) : null}
-          </Group>
-
-          <Group gap={8}>
-            <Button
-              variant="subtle"
-              color="gray"
-              size="xs"
-              leftSection={<Icon name="logs" size={15} />}
-              onClick={() => setLogTarget({ title: '全局实时执行日志' })}
-            >
-              全局日志
-            </Button>
-            <ThemeToggle />
-          </Group>
+              <div className="tsw-header-tools">
+                <Button
+                  variant="subtle"
+                  color="gray"
+                  size="xs"
+                  leftSection={<Icon name="logs" size={14} />}
+                  onClick={() => setLogTarget({ title: '全局实时执行日志' })}
+                >
+                  执行日志
+                </Button>
+                <ThemeToggle />
+              </div>
+            </div>
+          </div>
         </header>
 
+        {/* 疏朗宽幅主画卷 */}
         <main className="tsw-main">
           <div className="tsw-content">
             {importToast ? (
@@ -316,80 +298,82 @@ function WorkbenchShell() {
               </Alert>
             ) : null}
 
-            {page === 'workbench' ? (
-              <PipelineWorkbenchPage
-                dashboard={dashboard}
-                loading={dashLoading}
-                statusFilter={runStatusFilter}
-                search={runSearch}
-                onStatusFilterChange={setRunStatusFilter}
-                onSearchChange={setRunSearch}
-                onRefresh={() => void loadDashboard()}
-                onOpenLogs={setLogTarget}
-                onEditMaterial={setEditTarget}
-                onOpenImport={setImportKind}
-                onNavigateProxy={() => navigate('proxy')}
-              />
-            ) : null}
+            <div key={page} className="tsw-page-enter">
+              {page === 'workbench' ? (
+                <PipelineWorkbenchPage
+                  dashboard={dashboard}
+                  loading={dashLoading}
+                  statusFilter={runStatusFilter}
+                  search={runSearch}
+                  onStatusFilterChange={setRunStatusFilter}
+                  onSearchChange={setRunSearch}
+                  onRefresh={() => void loadDashboard()}
+                  onOpenLogs={setLogTarget}
+                  onEditMaterial={setEditTarget}
+                  onOpenImport={setImportKind}
+                  onNavigateProxy={() => navigate('proxy')}
+                />
+              ) : null}
 
-            {page === 'mothers' ? (
-              <MothersPage
-                revision={dataRevision}
-                onOpenImport={() => setImportKind('mother')}
-                onOpenLogs={setLogTarget}
-                onEditMaterial={setEditTarget}
-                onJumpWorkbench={() => navigate('workbench')}
-              />
-            ) : null}
+              {page === 'mothers' ? (
+                <MothersPage
+                  revision={dataRevision}
+                  onOpenImport={() => setImportKind('mother')}
+                  onOpenLogs={setLogTarget}
+                  onEditMaterial={setEditTarget}
+                  onJumpWorkbench={() => navigate('workbench')}
+                />
+              ) : null}
 
-            {page === 'children' ? (
-              <ChildrenPage
-                revision={dataRevision}
-                onOpenImport={() => setImportKind('child')}
-                onOpenLogs={setLogTarget}
-                onEditMaterial={setEditTarget}
-              />
-            ) : null}
+              {page === 'children' ? (
+                <ChildrenPage
+                  revision={dataRevision}
+                  onOpenImport={() => setImportKind('child')}
+                  onOpenLogs={setLogTarget}
+                  onEditMaterial={setEditTarget}
+                />
+              ) : null}
 
-            {page === 'proxy' ? (
-              <ProxySettingsPage
-                proxyRevision={proxyRevision}
-                onChanged={() => void loadDashboard()}
-              />
-            ) : null}
+              {page === 'proxy' ? (
+                <ProxySettingsPage
+                  proxyRevision={proxyRevision}
+                  onChanged={() => void loadDashboard()}
+                />
+              ) : null}
+            </div>
           </div>
         </main>
+
+        {/* 全局共享模态框与右侧实时日志抽屉 */}
+        <ImportModal
+          kind={importKind ?? 'mother'}
+          opened={importKind !== null}
+          onClose={() => setImportKind(null)}
+          onImported={(res) => handleImported(importKind ?? 'mother', res)}
+        />
+
+        <EditMaterialModal
+          target={editTarget}
+          onClose={() => setEditTarget(null)}
+          onSaved={() => {
+            void loadDashboard();
+            setDataRevision((v) => v + 1);
+          }}
+        />
+
+        <LogDrawer
+          target={logTarget}
+          liveLogs={liveLogs}
+          onClose={() => setLogTarget(null)}
+        />
       </div>
-
-      {/* 全局共享模态框与右侧实时日志抽屉 */}
-      <ImportModal
-        kind={importKind ?? 'mother'}
-        opened={importKind !== null}
-        onClose={() => setImportKind(null)}
-        onImported={(res) => handleImported(importKind ?? 'mother', res)}
-      />
-
-      <EditMaterialModal
-        target={editTarget}
-        onClose={() => setEditTarget(null)}
-        onSaved={() => {
-          void loadDashboard();
-          setDataRevision((v) => v + 1);
-        }}
-      />
-
-      <LogDrawer
-        target={logTarget}
-        liveLogs={liveLogs}
-        onClose={() => setLogTarget(null)}
-      />
-    </div>
+    </>
   );
 }
 
 export default function App() {
   return (
-    <MantineProvider theme={appTheme} defaultColorScheme="auto">
+    <MantineProvider theme={appTheme} defaultColorScheme="light">
       <WorkbenchShell />
     </MantineProvider>
   );

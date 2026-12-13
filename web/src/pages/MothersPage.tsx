@@ -4,7 +4,6 @@ import {
   Button,
   Checkbox,
   Group,
-  Paper,
   Select,
   Stack,
   Table,
@@ -14,6 +13,7 @@ import {
 } from '@mantine/core';
 import { useEffect, useState } from 'react';
 import { api, downloadFile } from '../api';
+import { InkLandscapeMotif } from '../components/ChineseMotif';
 import type { EditMaterialTarget } from '../components/EditMaterialModal';
 import { Icon } from '../components/Icons';
 import type { LogTarget } from '../components/LogDrawer';
@@ -22,12 +22,12 @@ import type { MotherAccountView } from '../types';
 
 const STATUS_BADGE: Record<string, { label: string; color: string }> = {
   pending: { label: '待运行', color: 'gray' },
-  running: { label: '执行中', color: 'indigo' },
-  discovered: { label: '已发现空间', color: 'cyan' },
-  completed: { label: '已完成', color: 'green' },
-  partial: { label: '部分完成', color: 'yellow' },
-  failed: { label: '失败', color: 'red' },
-  skipped: { label: '已跳过', color: 'orange' },
+  running: { label: '执行中', color: 'celadon' },
+  discovered: { label: '已发现空间', color: 'jade' },
+  completed: { label: '已完成', color: 'bamboo' },
+  partial: { label: '部分完成', color: 'amber' },
+  failed: { label: '失败', color: 'cinnabar' },
+  skipped: { label: '已跳过', color: 'amber' },
 };
 
 export function MothersPage({
@@ -134,31 +134,41 @@ export function MothersPage({
   }
 
   return (
-    <Stack gap={20}>
-      <Group justify="space-between" align="center" wrap="wrap">
-        <div>
-          <Title order={2} size="h3">
-            母号管理
-          </Title>
-          <Text size="sm" c="dimmed">
-            集中管理 Team 母号池，支持批量导入、修正资料、批量启动或仅发现空间
-          </Text>
+    <Stack gap={18}>
+      {/* 卷首画幅 */}
+      <div className="tsw-bezel">
+        <div className="tsw-hero-banner">
+          <InkLandscapeMotif />
+          <Group justify="space-between" align="center" wrap="wrap" gap="md" style={{ position: 'relative', zIndex: 1 }}>
+            <Stack gap={6}>
+              <span className="tsw-eyebrow" style={{ width: 'fit-content' }}>
+                <span className="tsw-eyebrow-dot" />
+                母号池 · 批量编排
+              </span>
+              <Title order={2} className="tsw-serif-title" style={{ fontSize: 24 }}>
+                母号管理
+              </Title>
+              <Text size="sm" c="dimmed">
+                集中管理 Team 母号池，支持批量导入、修正资料、批量启动或仅发现空间
+              </Text>
+            </Stack>
+            <Group gap={10}>
+              <Button
+                variant="default"
+                size="sm"
+                leftSection={<Icon name="download" size={14} />}
+                loading={busy}
+                onClick={() => void exportSelected()}
+              >
+                {selected.size ? `导出已选 (${selected.size})` : '导出全部母号'}
+              </Button>
+              <Button size="sm" leftSection={<Icon name="upload" size={14} />} onClick={onOpenImport}>
+                导入母号
+              </Button>
+            </Group>
+          </Group>
         </div>
-        <Group gap={8}>
-          <Button
-            variant="default"
-            size="sm"
-            leftSection={<Icon name="download" size={15} />}
-            loading={busy}
-            onClick={() => void exportSelected()}
-          >
-            {selected.size ? `导出已选 (${selected.size})` : '导出全部母号'}
-          </Button>
-          <Button size="sm" leftSection={<Icon name="upload" size={15} />} onClick={onOpenImport}>
-            导入母号
-          </Button>
-        </Group>
-      </Group>
+      </div>
 
       {notice ? (
         <Alert color={notice.tone} variant="light" withCloseButton onClose={() => setNotice(null)}>
@@ -166,7 +176,8 @@ export function MothersPage({
         </Alert>
       ) : null}
 
-      <Paper withBorder radius={12} style={{ overflow: 'hidden' }}>
+      <div className="tsw-bezel">
+        <div className="tsw-bezel-core">
         <Group p="md" justify="space-between" wrap="wrap" gap="sm" style={{ borderBottom: '1px solid var(--tsw-border)' }}>
           <Group gap="sm">
             <TextInput
@@ -240,7 +251,7 @@ export function MothersPage({
                 <Table.Th w={110}>凭据 / 会话</Table.Th>
                 <Table.Th w={100}>状态</Table.Th>
                 <Table.Th>当前步骤条</Table.Th>
-                <Table.Th w={110}>空间 / 所有者</Table.Th>
+                <Table.Th w={140}>空间 / 所有者</Table.Th>
                 <Table.Th w={150} ta="right">
                   操作
                 </Table.Th>
@@ -336,7 +347,8 @@ export function MothersPage({
             {loading ? '正在加载母号列表...' : '暂无母号，请点击右上角「导入母号」'}
           </Text>
         )}
-      </Paper>
+        </div>
+      </div>
     </Stack>
   );
 }

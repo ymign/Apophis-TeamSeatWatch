@@ -5,7 +5,6 @@ import {
   Checkbox,
   Group,
   Menu,
-  Paper,
   Select,
   Stack,
   Table,
@@ -15,6 +14,7 @@ import {
 } from '@mantine/core';
 import { useEffect, useState } from 'react';
 import { api, downloadFile } from '../api';
+import { InkLandscapeMotif } from '../components/ChineseMotif';
 import type { EditMaterialTarget } from '../components/EditMaterialModal';
 import { Icon } from '../components/Icons';
 import type { LogTarget } from '../components/LogDrawer';
@@ -22,10 +22,10 @@ import { ChildStepBar } from '../components/StepProgress';
 import type { ChildAccountView } from '../types';
 
 const POOL_BADGE: Record<string, { label: string; color: string }> = {
-  idle: { label: '空闲可用', color: 'indigo' },
-  assigned: { label: '已分配执行中', color: 'cyan' },
-  owner: { label: '已成所有者', color: 'green' },
-  invalid: { label: '资料异常', color: 'red' },
+  idle: { label: '空闲可用', color: 'jade' },
+  assigned: { label: '已分配执行中', color: 'celadon' },
+  owner: { label: '已成所有者', color: 'bamboo' },
+  invalid: { label: '资料异常', color: 'cinnabar' },
 };
 
 export function ChildrenPage({
@@ -85,50 +85,60 @@ export function ChildrenPage({
   }
 
   return (
-    <Stack gap={20}>
-      <Group justify="space-between" align="center" wrap="wrap">
-        <div>
-          <Title order={2} size="h3">
-            子号管理
-          </Title>
-          <Text size="sm" c="dimmed">
-            全局子号池，流水线会自动从未分配空闲子号中按顺序锁定（默认每空间 4 个）并追踪每个子号的步骤条
-          </Text>
-        </div>
-        <Group gap={8}>
-          <Menu shadow="md" width={220}>
-            <Menu.Target>
-              <Button variant="default" size="sm" leftSection={<Icon name="download" size={15} />}>
-                导出子号
+    <Stack gap={18}>
+      {/* 卷首画幅 */}
+      <div className="tsw-bezel">
+        <div className="tsw-hero-banner">
+          <InkLandscapeMotif />
+          <Group justify="space-between" align="center" wrap="wrap" gap="md" style={{ position: 'relative', zIndex: 1 }}>
+            <Stack gap={6}>
+              <span className="tsw-eyebrow" style={{ width: 'fit-content' }}>
+                <span className="tsw-eyebrow-dot" />
+                子号池 · 自动锁定与补位
+              </span>
+              <Title order={2} className="tsw-serif-title" style={{ fontSize: 24 }}>
+                子号管理
+              </Title>
+              <Text size="sm" c="dimmed">
+                全局子号池，流水线自动从未分配空闲子号中按序锁定（默认每空间 4 个）并实时追踪 4 步进度
+              </Text>
+            </Stack>
+            <Group gap={10}>
+              <Menu shadow="md" width={220}>
+                <Menu.Target>
+                  <Button variant="default" size="sm" leftSection={<Icon name="download" size={14} />}>
+                    导出子号
+                  </Button>
+                </Menu.Target>
+                <Menu.Dropdown>
+                  <Menu.Item
+                    onClick={() =>
+                      void downloadFile('/exports/owner-children.txt', 'owner-children.txt')
+                    }
+                  >
+                    仅导出已成所有者子号 (TXT)
+                  </Menu.Item>
+                  <Menu.Item
+                    onClick={() => void downloadFile('/exports/all-children.txt', 'all-children.txt')}
+                  >
+                    导出全部子号资料 (TXT)
+                  </Menu.Item>
+                  <Menu.Item
+                    onClick={() =>
+                      void downloadFile('/exports/failed-accounts.txt', 'failed-accounts.txt')
+                    }
+                  >
+                    导出异常失败清单 (TXT)
+                  </Menu.Item>
+                </Menu.Dropdown>
+              </Menu>
+              <Button size="sm" leftSection={<Icon name="upload" size={14} />} onClick={onOpenImport}>
+                导入子号
               </Button>
-            </Menu.Target>
-            <Menu.Dropdown>
-              <Menu.Item
-                onClick={() =>
-                  void downloadFile('/exports/owner-children.txt', 'owner-children.txt')
-                }
-              >
-                仅导出已成所有者子号 (TXT)
-              </Menu.Item>
-              <Menu.Item
-                onClick={() => void downloadFile('/exports/all-children.txt', 'all-children.txt')}
-              >
-                导出全部子号资料 (TXT)
-              </Menu.Item>
-              <Menu.Item
-                onClick={() =>
-                  void downloadFile('/exports/failed-accounts.txt', 'failed-accounts.txt')
-                }
-              >
-                导出异常失败清单 (TXT)
-              </Menu.Item>
-            </Menu.Dropdown>
-          </Menu>
-          <Button size="sm" leftSection={<Icon name="upload" size={15} />} onClick={onOpenImport}>
-            导入子号
-          </Button>
-        </Group>
-      </Group>
+            </Group>
+          </Group>
+        </div>
+      </div>
 
       {notice ? (
         <Alert color={notice.tone} variant="light" withCloseButton onClose={() => setNotice(null)}>
@@ -136,7 +146,8 @@ export function ChildrenPage({
         </Alert>
       ) : null}
 
-      <Paper withBorder radius={12} style={{ overflow: 'hidden' }}>
+      <div className="tsw-bezel">
+        <div className="tsw-bezel-core">
         <Group p="md" justify="space-between" wrap="wrap" gap="sm" style={{ borderBottom: '1px solid var(--tsw-border)' }}>
           <Group gap="sm">
             <TextInput
@@ -307,7 +318,8 @@ export function ChildrenPage({
             {loading ? '正在加载子号池...' : '子号池为空，请点击右上角「导入子号」'}
           </Text>
         )}
-      </Paper>
+        </div>
+      </div>
     </Stack>
   );
 }

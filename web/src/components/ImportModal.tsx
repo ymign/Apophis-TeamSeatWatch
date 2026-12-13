@@ -188,7 +188,7 @@ export function ImportModal({
                 可导入 {validCount}
               </Badge>
               {noTotpCount > 0 ? (
-                <Badge color="indigo" variant="light">
+                <Badge color="jade" variant="light">
                   无 2FA {noTotpCount}
                 </Badge>
               ) : null}

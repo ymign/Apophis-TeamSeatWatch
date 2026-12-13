@@ -5,7 +5,6 @@ import {
   Divider,
   Group,
   NumberInput,
-  Paper,
   PasswordInput,
   Select,
   SimpleGrid,
@@ -19,6 +18,7 @@ import {
 } from '@mantine/core';
 import { useEffect, useState } from 'react';
 import { api } from '../api';
+import { InkLandscapeMotif } from '../components/ChineseMotif';
 import { Icon } from '../components/Icons';
 import type {
   ActiveProxyLeaseView,
@@ -237,14 +237,24 @@ export function ProxySettingsPage({
   const isSupplier = mode === 'cliproxy' || mode === 'b2proxy' || mode === 'proxy1024';
 
   return (
-    <Stack gap={20}>
-      <div>
-        <Title order={2} size="h3">
-          代理与系统设置
-        </Title>
-        <Text size="sm" c="dimmed">
-          采用「一账号一条按需 Sticky 代理走完全链路」架构：用时实时生成、1 秒轻量测通排重、跑完自动释放
-        </Text>
+    <Stack gap={18}>
+      {/* 卷首画幅 */}
+      <div className="tsw-bezel">
+        <div className="tsw-hero-banner">
+          <InkLandscapeMotif />
+          <Stack gap={6} style={{ position: 'relative', zIndex: 1 }}>
+            <span className="tsw-eyebrow" style={{ width: 'fit-content' }}>
+              <span className="tsw-eyebrow-dot" />
+              按需 Sticky 护航 · 并发与安全
+            </span>
+            <Title order={2} className="tsw-serif-title" style={{ fontSize: 24 }}>
+              代理与系统设置
+            </Title>
+            <Text size="sm" c="dimmed">
+              一账号一条按需 Sticky 代理走完全链路：用时实时生成、1 秒轻量测通排重、跑完自动释放
+            </Text>
+          </Stack>
+        </div>
       </div>
 
       {notice ? (
@@ -255,17 +265,18 @@ export function ProxySettingsPage({
 
       <SimpleGrid cols={{ base: 1, lg: 2 }} spacing="lg">
         {/* 卡片 A：按需代理来源配置 */}
-        <Paper withBorder p="lg" radius={12}>
-          <Stack gap="md">
-            <Group justify="space-between">
-              <Group gap={8}>
-                <Icon name="proxy" size={18} />
-                <Text fw={600}>按需代理来源配置</Text>
+        <div className="tsw-bezel">
+          <div className="tsw-bezel-core" style={{ padding: 22, height: '100%' }}>
+            <Stack gap="md">
+              <Group justify="space-between">
+                <Group gap={8}>
+                  <Icon name="proxy" size={18} style={{ color: 'var(--tsw-jade)' }} />
+                  <Text fw={600}>按需代理来源配置</Text>
+                </Group>
+                <Badge color={mode === 'direct' ? 'gray' : 'jade'} variant="light">
+                  {savedProxy?.mode === 'direct' ? '当前直连' : `当前：${savedProxy?.label ?? mode}`}
+                </Badge>
               </Group>
-              <Badge color={mode === 'direct' ? 'gray' : 'indigo'} variant="light">
-                {savedProxy?.mode === 'direct' ? '当前直连' : `当前：${savedProxy?.label ?? mode}`}
-              </Badge>
-            </Group>
 
             <Select
               label="代理模式"
@@ -420,21 +431,23 @@ export function ProxySettingsPage({
                 保存代理配置
               </Button>
             </Group>
-          </Stack>
-        </Paper>
+            </Stack>
+          </div>
+        </div>
 
         {/* 卡片 B：并发与运行参数 */}
-        <Paper withBorder p="lg" radius={12}>
-          <Stack gap="md">
-            <Group gap={8}>
-              <Icon name="shield" size={18} />
-              <Text fw={600}>流水线并发与安全参数</Text>
-            </Group>
+        <div className="tsw-bezel">
+          <div className="tsw-bezel-core" style={{ padding: 22, height: '100%' }}>
+            <Stack gap="md" h="100%">
+              <Group gap={8}>
+                <Icon name="shield" size={18} style={{ color: 'var(--tsw-jade)' }} />
+                <Text fw={600}>流水线并发与安全参数</Text>
+              </Group>
 
             <SimpleGrid cols={2} spacing="sm">
               <NumberInput
                 label="每空间目标子号数"
-                description="发现 Owner 空间后默认分配并邀请的子号数"
+                description="发现 Owner 空间后默认邀请子号数"
                 min={1}
                 max={20}
                 allowDecimal={false}
@@ -452,7 +465,7 @@ export function ProxySettingsPage({
               />
               <NumberInput
                 label="单空间子号并发数"
-                description="同空间内并发登录并接受邀请的子号数"
+                description="同空间内并发入群的子号数量"
                 min={1}
                 max={10}
                 allowDecimal={false}
@@ -460,8 +473,8 @@ export function ProxySettingsPage({
                 onChange={(v) => setChildConc(Number(v) || 4)}
               />
               <NumberInput
-                label="遇盾/超时自动换 IP 重试次数"
-                description="登录触发 CF 验证盾或超时时自动换新 Sticky Session"
+                label="遇盾/超时换 IP 重试"
+                description="遇验证盾或超时自动换新 Sticky"
                 min={0}
                 max={10}
                 allowDecimal={false}
@@ -499,72 +512,72 @@ export function ProxySettingsPage({
                 保存运行参数
               </Button>
             </Group>
-          </Stack>
-        </Paper>
+            </Stack>
+          </div>
+        </div>
       </SimpleGrid>
 
       {/* 卡片 C：实时活跃 Sticky 代理链路监控 */}
-      <Paper withBorder radius={12} style={{ overflow: 'hidden' }}>
-        <Group p="md" justify="space-between" style={{ borderBottom: '1px solid var(--tsw-border)' }}>
-          <Group gap={8}>
-            <Text fw={600} size="sm">
-              实时活跃代理链路监控
+      <div className="tsw-bezel">
+        <div className="tsw-bezel-core">
+          <Group p="md" justify="space-between" style={{ borderBottom: '1px solid var(--tsw-border)' }}>
+            <Group gap={8}>
+              <Text fw={600} size="sm">
+                实时活跃代理链路监控
+              </Text>
+              <Badge size="sm" color={activeLeases.length ? 'jade' : 'gray'} variant="light">
+                当前使用中 {activeLeases.length} 条
+              </Badge>
+            </Group>
+            <Text size="xs" c="dimmed">
+              仅展示此刻正在执行任务的账号链路，结束后自动释放不留僵尸节点
             </Text>
-            <Badge size="sm" color={activeLeases.length ? 'indigo' : 'gray'} variant="light">
-              当前使用中 {activeLeases.length} 条
-            </Badge>
           </Group>
-          <Text size="xs" c="dimmed">
-            仅展示此刻正在执行任务的账号链路，结束后自动释放不留僵尸节点
-          </Text>
-        </Group>
 
-        <Table.ScrollContainer minWidth={720}>
-          <Table fz="xs" verticalSpacing={10} horizontalSpacing={14}>
-            <Table.Thead>
-              <Table.Tr>
-                <Table.Th w={80}>角色</Table.Th>
-                <Table.Th>绑定账号</Table.Th>
-                <Table.Th>Sticky 会话</Table.Th>
-                <Table.Th>脱敏出口指纹</Table.Th>
-                <Table.Th>已持续时长</Table.Th>
-              </Table.Tr>
-            </Table.Thead>
-            <Table.Tbody>
-              {activeLeases.map((lease) => (
-                <Table.Tr key={lease.leaseId}>
-                  <Table.Td>
-                    <Badge
-                      size="xs"
-                      color={lease.ownerKind === 'mother' ? 'indigo' : 'cyan'}
-                      variant="light"
-                    >
-                      {lease.ownerKind === 'mother' ? '母号链路' : '子号链路'}
-                    </Badge>
-                  </Table.Td>
-                  <Table.Td ff="monospace" fw={600}>
-                    {lease.accountEmail}
-                  </Table.Td>
-                  <Table.Td ff="monospace">{lease.sessionTag}</Table.Td>
-                  <Table.Td ff="monospace">{lease.exitFingerprint}</Table.Td>
-                  <Table.Td ff="monospace" c="dimmed">
-                    {elapsedSec(lease.startedAt)}
-                  </Table.Td>
-                </Table.Tr>
-              ))}
-              {!activeLeases.length ? (
-                <Table.Tr>
-                  <Table.Td colSpan={5}>
-                    <Text ta="center" py="lg" c="dimmed" size="xs">
-                      当前空闲，暂无活跃代理链路（启动流水线时将按需秒级生成）
-                    </Text>
-                  </Table.Td>
-                </Table.Tr>
-              ) : null}
-            </Table.Tbody>
-          </Table>
-        </Table.ScrollContainer>
-      </Paper>
+          {activeLeases.length > 0 ? (
+            <Table.ScrollContainer minWidth={700}>
+              <Table fz="xs" verticalSpacing={10} horizontalSpacing={14}>
+                <Table.Thead>
+                  <Table.Tr>
+                    <Table.Th w={96}>角色</Table.Th>
+                    <Table.Th>绑定账号</Table.Th>
+                    <Table.Th>Sticky 会话</Table.Th>
+                    <Table.Th>脱敏出口指纹</Table.Th>
+                    <Table.Th>已持续时长</Table.Th>
+                  </Table.Tr>
+                </Table.Thead>
+                <Table.Tbody>
+                  {activeLeases.map((lease) => (
+                    <Table.Tr key={lease.leaseId}>
+                      <Table.Td>
+                        <Badge
+                          size="xs"
+                          color={lease.ownerKind === 'mother' ? 'jade' : 'celadon'}
+                          variant="light"
+                        >
+                          {lease.ownerKind === 'mother' ? '母号链路' : '子号链路'}
+                        </Badge>
+                      </Table.Td>
+                      <Table.Td ff="monospace" fw={600}>
+                        {lease.accountEmail}
+                      </Table.Td>
+                      <Table.Td ff="monospace">{lease.sessionTag}</Table.Td>
+                      <Table.Td ff="monospace">{lease.exitFingerprint}</Table.Td>
+                      <Table.Td ff="monospace" c="dimmed">
+                        {elapsedSec(lease.startedAt)}
+                      </Table.Td>
+                    </Table.Tr>
+                  ))}
+                </Table.Tbody>
+              </Table>
+            </Table.ScrollContainer>
+          ) : (
+            <Text ta="center" py="lg" c="dimmed" size="xs">
+              当前空闲，暂无活跃代理链路（启动流水线时将按需秒级生成）
+            </Text>
+          )}
+        </div>
+      </div>
     </Stack>
   );
 }

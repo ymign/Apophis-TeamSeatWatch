@@ -12,9 +12,9 @@ export interface LogTarget {
 }
 
 const SCOPE_LABELS: Record<string, { label: string; color: string }> = {
-  mother: { label: '母号', color: 'indigo' },
-  child: { label: '子号', color: 'cyan' },
-  proxy: { label: '代理', color: 'violet' },
+  mother: { label: '母号', color: 'jade' },
+  child: { label: '子号', color: 'celadon' },
+  proxy: { label: '代理', color: 'amber' },
   system: { label: '系统', color: 'gray' },
 };
 
@@ -153,7 +153,7 @@ export function LogDrawer({
               {merged.map((entry) => {
                 const scopeInfo = SCOPE_LABELS[entry.scope] ?? { label: '系统', color: 'gray' };
                 const levelColor =
-                  entry.level === 'error' ? 'red' : entry.level === 'warn' ? 'yellow' : 'green';
+                  entry.level === 'error' ? 'cinnabar' : entry.level === 'warn' ? 'amber' : 'bamboo';
                 return (
                   <div key={entry.id} className={`tsw-log-entry tsw-log-${entry.level}`}>
                     <Group justify="space-between" gap={8} mb={4} wrap="wrap">
