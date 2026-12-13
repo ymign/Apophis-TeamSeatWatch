@@ -44,6 +44,7 @@ const SUPPLIER_PRESETS: Record<string, { host: string; port: number; label: stri
 
 const COUNTRY_OPTIONS = [
   { value: 'US', label: '美国 · US' },
+  { value: 'RAND', label: '随机国家 · RAND' },
   { value: 'GB', label: '英国 · GB' },
   { value: 'CA', label: '加拿大 · CA' },
   { value: 'JP', label: '日本 · JP' },
@@ -177,26 +178,36 @@ export function ProxySettingsPage({
       const saved = await api.saveProxyConfig({
         mode,
         label,
-        host,
+        host: host.trim(),
         port,
         protocol,
         country,
-        state: stateRegion,
-        city,
+        state: stateRegion.trim(),
+        city: city.trim(),
         sessionMinutes,
-        username: username || undefined,
-        password: password || undefined,
-        templateUrl: templateUrl || undefined,
+        username: username.trim() || undefined,
+        password: password.trim() || undefined,
+        templateUrl: templateUrl.trim() || undefined,
         staticProxiesText: staticProxiesText || undefined,
       });
       setSavedProxy(saved);
       setPassword('');
       setTemplateUrl('');
-      setNotice({
-        tone: 'bamboo',
-        text: '代理配置已保存。后续执行母号与子号链路时将按需生成独立 Sticky IP，无需维护静态池。',
-      });
       onChanged();
+      // 保存后立刻自动执行一次 1 秒测通，马上反馈连通与出口状态
+      const testRes = await api.testProxy();
+      setTestResult(testRes);
+      if (testRes.ok) {
+        setNotice({
+          tone: 'bamboo',
+          text: `代理配置已保存并测通（出口 ${testRes.publicIpMasked ?? '已就绪'}，耗时 ${testRes.latencyMs}ms）`,
+        });
+      } else {
+        setNotice({
+          tone: 'cinnabar',
+          text: `配置已保存，但自动测通未通过：${testRes.message}`,
+        });
+      }
     } catch (err) {
       setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '保存代理配置失败' });
     } finally {
@@ -299,6 +310,7 @@ export function ProxySettingsPage({
                     <TextInput
                       label="代理用户名"
                       size="xs"
+                      autoComplete="off"
                       placeholder="供应商账号"
                       value={username}
                       onChange={(e) => setUsername(e.currentTarget.value)}
@@ -306,6 +318,7 @@ export function ProxySettingsPage({
                     <PasswordInput
                       label="代理密码"
                       size="xs"
+                      autoComplete="new-password"
                       placeholder={savedProxy?.passwordSet ? '已加密保存（留空不变）' : '输入密码'}
                       value={password}
                       onChange={(e) => setPassword(e.currentTarget.value)}
@@ -316,6 +329,7 @@ export function ProxySettingsPage({
                     <TextInput
                       label="网关地址"
                       size="xs"
+                      placeholder="如 us.arxlabs.io"
                       value={host}
                       onChange={(e) => setHost(e.currentTarget.value)}
                     />
@@ -445,7 +459,7 @@ export function ProxySettingsPage({
                   disabled={busy !== null}
                   onClick={() => void saveProxy()}
                 >
-                  保存代理配置
+                  保存并测通
                 </Button>
               </Group>
             </Stack>

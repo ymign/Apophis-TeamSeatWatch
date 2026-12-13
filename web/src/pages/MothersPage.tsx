@@ -147,6 +147,44 @@ export function MothersPage({
     }
   }
 
+  async function runSingleMother(motherId: string, mode: 'full' | 'discover_only' = 'full') {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await api.startPipeline({
+        scope: 'selected',
+        mode,
+        motherIds: [motherId],
+      });
+      if (res.queuedCount === 0) {
+        setNotice({ tone: 'cinnabar', text: '该母号当前已在运行或排队队列中' });
+      } else {
+        onJumpWorkbench();
+      }
+    } catch (err) {
+      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '启动失败' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runAllPending() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await api.startPipeline({ scope: 'all_pending', mode: 'full' });
+      if (res.queuedCount === 0) {
+        setNotice({ tone: 'cinnabar', text: '当前没有可启动的母号（或均已在运行/已完成）' });
+      } else {
+        onJumpWorkbench();
+      }
+    } catch (err) {
+      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '启动失败' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function batchDelete() {
     if (!selected.size) return;
     setBusy(true);
@@ -207,8 +245,17 @@ export function MothersPage({
           >
             {selected.size ? `导出已选 (${selected.size})` : '导出母号'}
           </Button>
-          <Button size="xs" leftSection={<Icon name="upload" size={13} />} onClick={onOpenImport}>
+          <Button variant="default" size="xs" leftSection={<Icon name="upload" size={13} />} onClick={onOpenImport}>
             导入母号
+          </Button>
+          <Button
+            size="xs"
+            leftSection={<Icon name="play" size={12} />}
+            loading={busy}
+            disabled={allItems.length === 0}
+            onClick={() => void runAllPending()}
+          >
+            一键运行全部
           </Button>
         </Group>
       </div>
@@ -302,7 +349,7 @@ export function MothersPage({
                   <Table.Th w={106}>状态</Table.Th>
                   <Table.Th>5 步流水线进度</Table.Th>
                   <Table.Th w={132}>空间 / 所有者</Table.Th>
-                  <Table.Th w={120} ta="right">
+                  <Table.Th w={170} ta="right">
                     操作
                   </Table.Th>
                 </Table.Tr>
@@ -365,6 +412,16 @@ export function MothersPage({
                       </Table.Td>
                       <Table.Td>
                         <Group gap={4} justify="flex-end" wrap="nowrap">
+                          {m.status !== 'running' ? (
+                            <Button
+                              variant="light"
+                              size="compact-xs"
+                              loading={busy}
+                              onClick={() => void runSingleMother(m.id, 'full')}
+                            >
+                              {m.status === 'pending' ? '运行' : '续跑'}
+                            </Button>
+                          ) : null}
                           <Button
                             variant="subtle"
                             size="compact-xs"

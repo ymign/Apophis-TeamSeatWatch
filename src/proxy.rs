@@ -243,7 +243,7 @@ impl ProxyManager {
                         secret.username = u.to_string();
                     }
                 }
-                if let Some(p) = req.password.as_deref() {
+                if let Some(p) = req.password.as_deref().map(str::trim) {
                     if !p.is_empty() {
                         secret.password = p.to_string();
                     }
@@ -254,10 +254,16 @@ impl ProxyManager {
                         "请填写代理用户名与密码",
                     ));
                 }
-                if country.len() != 2 || !country.chars().all(|c| c.is_ascii_uppercase()) {
+                let country_valid = country == "RAND"
+                    || (country.len() >= 2
+                        && country.len() <= 32
+                        && country
+                            .chars()
+                            .all(|c| c.is_ascii_uppercase() || c == '_'));
+                if !country_valid {
                     return Err(AppError::bad_request(
                         "invalid_country",
-                        "国家代码必须为 2 位大写字母（例如 US）",
+                        "国家代码需为 RAND 或 2 位大写字母（支持下划线多选如 US_DE）",
                     ));
                 }
             }
@@ -459,6 +465,13 @@ impl ProxyManager {
                     if is_static {
                         self.state.lock().unwrap().active_static_urls.remove(&proxy_url);
                     }
+                    // 若是明确的代理认证失败（密码/白名单被拒），立即中止无需盲目重抽 5 次干等
+                    if err.contains("认证") || err.contains("HTTP 407") {
+                        return Err(format!(
+                            "{}（当前网关 {}:{}）",
+                            err, public.host, public.port
+                        ));
+                    }
                     last_err = err;
                     continue;
                 }
@@ -585,8 +598,10 @@ fn generate_candidate_url(
             if public.mode == "b2proxy" {
                 user.push_str("-zone-custom");
             }
-            user.push_str("-region-");
-            user.push_str(&public.country);
+            if !public.country.is_empty() && !public.country.eq_ignore_ascii_case("RAND") {
+                user.push_str("-region-");
+                user.push_str(&public.country);
+            }
             if !public.state.is_empty() {
                 user.push_str("-st-");
                 user.push_str(&public.state);
@@ -713,15 +728,36 @@ async fn probe_public_ip(proxy_url: Option<&str>) -> Result<String, String> {
                 last_err = format!("探测端点返回 HTTP {code}");
             }
             Err(err) => {
-                let msg = err.to_string();
-                if msg.to_ascii_lowercase().contains("auth") {
-                    return Err("代理认证失败，请核对用户名与密码".into());
+                let detail = format_error_chain(&err);
+                let lower = detail.to_ascii_lowercase();
+                if lower.contains("auth")
+                    || lower.contains("username")
+                    || lower.contains("password")
+                    || lower.contains("not acceptable")
+                {
+                    return Err(format!(
+                        "代理认证被拒绝，请检查用户名/密码（注意不要有多余空格）及后台 IP 白名单: {detail}"
+                    ));
                 }
-                last_err = format!("连接代理失败: {msg}");
+                last_err = format!("连接代理失败: {detail}");
             }
         }
     }
     Err(last_err)
+}
+
+/// 展开完整错误原因链，将底层 SOCKS5 / TLS / TCP 报错清晰透出给日志与前端。
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    while let Some(src) = current {
+        let s = src.to_string();
+        if !parts.last().is_some_and(|prev| prev.contains(&s)) {
+            parts.push(s);
+        }
+        current = src.source();
+    }
+    parts.join(" -> ")
 }
 
 fn mask_ip(ip: &str) -> String {

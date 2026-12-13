@@ -1205,9 +1205,9 @@ impl Database {
                 continue;
             }
 
-            // 如果之前存在未完成（paused/failed/partial）或仅发现完成的任务，直接复用到 queued 以便断点续跑
+            // 如果之前存在未完成（paused/failed/partial/skipped）或仅发现完成的任务，直接复用到 queued 以便断点续跑
             let resumable = sqlx::query(
-                "SELECT id FROM workspace_runs WHERE mother_id = ? AND status IN ('paused', 'failed', 'partial', 'discovered') ORDER BY created_at ASC",
+                "SELECT id FROM workspace_runs WHERE mother_id = ? AND status IN ('paused', 'failed', 'partial', 'discovered', 'skipped') ORDER BY created_at ASC",
             )
             .bind(mother_id)
             .fetch_all(&mut *tx)
@@ -1250,10 +1250,10 @@ impl Database {
         Ok(created_or_requeued)
     }
 
-    /// 获取所有尚未跑完（pending/failed/partial/discovered）的母号 ID。
+    /// 获取所有尚未跑完（pending/failed/partial/discovered/skipped）的母号 ID。
     pub async fn list_pending_mother_ids(&self) -> AppResult<Vec<String>> {
         let rows = sqlx::query(
-            "SELECT id FROM mother_accounts WHERE status IN ('pending', 'failed', 'partial', 'discovered') ORDER BY created_at ASC",
+            "SELECT id FROM mother_accounts WHERE status IN ('pending', 'failed', 'partial', 'discovered', 'skipped') ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
         .await?;

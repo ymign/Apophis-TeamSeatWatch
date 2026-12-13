@@ -950,7 +950,10 @@ impl PipelineEngine {
                         format!("按需生成母号代理失败 ({attempt}/{max_attempts}): {err}"),
                     )
                     .await;
-                    last_err = ("proxy_acquire_failed".into(), err);
+                    last_err = ("proxy_acquire_failed".into(), err.clone());
+                    if err.contains("认证") || err.contains("HTTP 407") {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -1416,7 +1419,10 @@ impl PipelineEngine {
                         format!("子号 {} 按需生成独立代理失败 ({attempt}/{max_attempts}): {err}", child_email),
                     )
                     .await;
-                    last_err = ("proxy_acquire_failed".into(), err);
+                    last_err = ("proxy_acquire_failed".into(), err.clone());
+                    if err.contains("认证") || err.contains("HTTP 407") {
+                        break;
+                    }
                     continue;
                 }
             };
