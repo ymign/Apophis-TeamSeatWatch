@@ -11,7 +11,7 @@ import {
   Text,
   Textarea,
 } from '@mantine/core';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import type { ImportAccountsResult } from '../types';
 import { Icon } from './Icons';
@@ -43,15 +43,25 @@ function previewLines(text: string): PreviewRow[] {
 
     const email = (parts[0] ?? '').toLowerCase();
     const password = parts[1] ?? '';
-    const totp = (parts[2] ?? '').replace(/[\s=-]/g, '');
+    const totp = (parts[2] ?? '').replace(/[\s=-]/g, '').toUpperCase();
 
-    if (parts.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !password) {
+    if (parts.length < 2 || parts.length > 4 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !password) {
       rows.push({
         line: idx + 1,
         email: email || '—',
         hasTotp: false,
         valid: false,
         reason: '格式无效（需 邮箱----密码 或 邮箱----密码----2FA）',
+      });
+      return;
+    }
+    if (totp && (totp.length < 8 || !/^[A-Z2-7]+$/.test(totp))) {
+      rows.push({
+        line: idx + 1,
+        email,
+        hasTotp: false,
+        valid: false,
+        reason: '2FA 密钥不是合法 Base32 格式',
       });
       return;
     }
@@ -92,6 +102,19 @@ export function ImportModal({
   const [autoStart, setAutoStart] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+
+  // 切换母号/子号导入目标时清空未提交文本，防止把母号误导入子号池
+  useEffect(() => {
+    setText('');
+    setFile(null);
+    setError('');
+  }, [kind]);
+
+  useEffect(() => {
+    if (opened) {
+      setError('');
+    }
+  }, [opened]);
 
   const preview = useMemo(() => previewLines(text), [text]);
   const validCount = preview.filter((r) => r.valid).length;

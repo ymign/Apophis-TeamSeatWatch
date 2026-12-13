@@ -16,7 +16,7 @@ import {
   TextInput,
 } from '@mantine/core';
 import { useEffect, useMemo, useState } from 'react';
-import { api } from '../api';
+import { api, setSavedRemotePassword } from '../api';
 import { Icon } from '../components/Icons';
 import { PaginationFooter } from '../components/PaginationFooter';
 import type {
@@ -230,6 +230,12 @@ export function ProxySettingsPage({
         remoteAuthEnabled: remoteAuth,
         remotePassword: remotePassword || undefined,
       });
+      // 若刚刚设置了新远程密码或关闭了远程密码，同步更新本会话凭据避免把自己踢回解锁页
+      if (!saved.remoteAuthEnabled) {
+        setSavedRemotePassword('');
+      } else if (remotePassword.trim()) {
+        setSavedRemotePassword(remotePassword.trim());
+      }
       setSettings(saved);
       setRemotePassword('');
       setNotice({ tone: 'bamboo', text: '并发与安全参数已保存并实时生效' });

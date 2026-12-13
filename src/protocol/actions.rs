@@ -10,24 +10,25 @@ use crate::protocol::{
 };
 
 /// 步骤 3：母号发送普通席位邀请（先幂等检查是否已在成员/待接受列表，发送后再回读核对确认）。
+/// 返回 `(http_status, Option<existing_member_id>)`：若子号已在空间中直接返回其 `member_id`。
 pub async fn send_workspace_invitation(
     http: &AccountHttp,
     access: &WorkspaceAccess,
     child_email: &str,
-) -> Result<(u16, bool), ProtocolError> {
+) -> Result<(u16, Option<String>), ProtocolError> {
     let email = child_email.trim().to_ascii_lowercase();
 
     // 幂等检查：如果子号已经入群或已有待接受邀请，直接确认通过，不重复 POST
     let members = read_workspace_members(http, access).await?;
-    if members
+    if let Some(m) = members
         .iter()
-        .any(|m| m.status == "listed" && m.email.eq_ignore_ascii_case(&email))
+        .find(|m| m.status == "listed" && m.email.eq_ignore_ascii_case(&email))
     {
-        return Ok((200, true));
+        return Ok((200, Some(m.member_id.clone())));
     }
     let invites = read_workspace_invites(http, access).await?;
     if invites.iter().any(|i| i.email.eq_ignore_ascii_case(&email)) {
-        return Ok((200, false));
+        return Ok((200, None));
     }
 
     let path = format!("/backend-api/accounts/{}/invites", access.workspace_id);
@@ -121,15 +122,15 @@ pub async fn send_workspace_invitation(
         }
         if let Ok(inv) = read_workspace_invites(http, access).await {
             if inv.iter().any(|i| i.email.eq_ignore_ascii_case(&email)) {
-                return Ok((status, false));
+                return Ok((status, None));
             }
         }
         if let Ok(mems) = read_workspace_members(http, access).await {
-            if mems
+            if let Some(m) = mems
                 .iter()
-                .any(|m| m.status == "listed" && m.email.eq_ignore_ascii_case(&email))
+                .find(|m| m.status == "listed" && m.email.eq_ignore_ascii_case(&email))
             {
-                return Ok((status, true));
+                return Ok((status, Some(m.member_id.clone())));
             }
         }
     }

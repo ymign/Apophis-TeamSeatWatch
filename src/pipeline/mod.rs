@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -33,7 +33,25 @@ pub struct PipelineEngine {
     events: broadcast::Sender<SseEvent>,
     paused: Arc<AtomicBool>,
     notify: Arc<Notify>,
-    active_runs: Arc<Mutex<HashSet<String>>>,
+    /// 正在执行的任务槽位映射：`run_id -> mother_id`（同时阻止同一母号多空间并发触发双 IP 风控）。
+    active_runs: Arc<Mutex<HashMap<String, String>>>,
+}
+
+/// RAII 并发槽位守卫：即使异步任务异常退出或 panic，也会自动归还槽位并通知调度器派发下一任务。
+struct RunSlotGuard {
+    engine: PipelineEngine,
+    run_id: String,
+}
+
+impl Drop for RunSlotGuard {
+    fn drop(&mut self) {
+        self.engine.active_runs.lock().unwrap().remove(&self.run_id);
+        let _ = self.engine.events.send(SseEvent::RunUpdated {
+            run_id: self.run_id.clone(),
+        });
+        let _ = self.engine.events.send(SseEvent::StatsChanged);
+        self.engine.notify.notify_one();
+    }
 }
 
 impl PipelineEngine {
@@ -44,7 +62,7 @@ impl PipelineEngine {
             events,
             paused: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
-            active_runs: Arc::new(Mutex::new(HashSet::new())),
+            active_runs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -104,21 +122,22 @@ impl PipelineEngine {
             }
             {
                 let mut active = self.active_runs.lock().unwrap();
-                if active.contains(&run.id) {
+                // 同一 run 或同一母号的兄弟空间正在执行时，串行排队避免同母号双 IP 并发风控
+                if active.contains_key(&run.id) || active.values().any(|mid| mid == &run.mother_id) {
                     continue;
                 }
-                active.insert(run.id.clone());
+                active.insert(run.id.clone(), run.mother_id.clone());
             }
             slots -= 1;
 
             let engine = self.clone();
             let run_id = run.id.clone();
             tokio::spawn(async move {
+                let _slot_guard = RunSlotGuard {
+                    engine: engine.clone(),
+                    run_id: run_id.clone(),
+                };
                 engine.execute_run(&run_id).await;
-                engine.active_runs.lock().unwrap().remove(&run_id);
-                let _ = engine.events.send(SseEvent::RunUpdated { run_id });
-                let _ = engine.events.send(SseEvent::StatsChanged);
-                engine.notify.notify_one();
             });
         }
 
@@ -148,6 +167,10 @@ impl PipelineEngine {
                     )
                     .await?;
             }
+        }
+        // 若原任务是「仅发现空间」模式，点击继续跑完整流程时自动升级为 full 模式
+        if run.status == "discovered" || run.run_mode == "discover_only" {
+            self.db.set_run_mode(run_id, "full").await?;
         }
         self.db
             .update_run_progress(run_id, &run.step, "queued", None, None, None, false)
@@ -194,6 +217,10 @@ impl PipelineEngine {
                 None,
             )
             .await?;
+        // 若原任务是「仅发现空间」模式，点击继续跑完整流程时自动升级为 full 模式
+        if run.status == "discovered" || run.run_mode == "discover_only" {
+            self.db.set_run_mode(run_id, "full").await?;
+        }
         self.db
             .update_run_progress(run_id, &run.step, "queued", None, None, None, false)
             .await?;
@@ -373,18 +400,23 @@ impl PipelineEngine {
             }
         }
 
-        // 决定本空间目标子号数量：min(默认目标数, 当前已绑定 + 空间剩余空位 + 可认领我方存量)
+        // 精确计算本空间目标子号数：仅把真正属于我方子号池的可认领邮箱计入名额，绝不把外部陌生人算作我方配额
         let current_bound_count = self
             .db
             .list_run_children(run_id)
             .await
             .map(|v| v.len())
             .unwrap_or(0);
+        let claimable_own_count = self
+            .db
+            .count_claimable_pool_children(run_id, &existing_ws_emails)
+            .await
+            .unwrap_or(0);
         let desired_default = settings.default_seats_per_workspace.max(1) as usize;
         let capacity_ceiling = current_bound_count
-            .saturating_add(snapshot.remaining_default_seats.max(0) as usize)
-            .max(current_bound_count);
-        let target_seats = desired_default.min(capacity_ceiling.max(existing_ws_emails.len().min(desired_default)));
+            .saturating_add(claimable_own_count)
+            .saturating_add(snapshot.remaining_default_seats.max(0) as usize);
+        let target_seats = desired_default.min(capacity_ceiling);
 
         let allocated = match self
             .db
@@ -553,8 +585,8 @@ impl PipelineEngine {
             self.broadcast_run(run_id);
 
             match send_workspace_invitation(&mother_http, &access, &child.email).await {
-                Ok((http_status, already_member)) => {
-                    let next_step = if already_member { "joined" } else { "invited" };
+                Ok((http_status, existing_member_id)) => {
+                    let next_step = if existing_member_id.is_some() { "joined" } else { "invited" };
                     let _ = self
                         .db
                         .update_run_child(
@@ -562,7 +594,7 @@ impl PipelineEngine {
                             &child.child_id,
                             next_step,
                             "pending",
-                            None,
+                            existing_member_id.as_deref(),
                             None,
                             None,
                             None,
@@ -689,7 +721,25 @@ impl PipelineEngine {
             .await;
         self.broadcast_run(run_id);
 
-        let children_for_owner = self.db.list_run_children(run_id).await.unwrap_or_default();
+        let mut children_for_owner = self.db.list_run_children(run_id).await.unwrap_or_default();
+        // 兜底核对：若有已入群但缺少 platform_member_id 的子号，先补拉一次成员表
+        let needs_member_id = children_for_owner.iter().any(|c| {
+            c.step == "joined"
+                && c.status != "failed"
+                && c.platform_member_id.as_deref().unwrap_or("").is_empty()
+        });
+        if needs_member_id {
+            self.reconcile_joined_members(
+                run_id,
+                &mother_id,
+                &mother_email,
+                &mother_http,
+                &access,
+                &proxy_tag,
+            )
+            .await;
+            children_for_owner = self.db.list_run_children(run_id).await.unwrap_or_default();
+        }
         for child in &children_for_owner {
             if child.step != "joined" || child.status == "failed" {
                 continue;
@@ -1251,7 +1301,23 @@ impl PipelineEngine {
         }
 
         let existing_bound = self.db.list_run_children(run_id).await.unwrap_or_default();
-        if snapshot.remaining_default_seats <= 0 && existing_bound.is_empty() && snapshot.invites.is_empty() {
+        let mut ws_non_mother_emails: Vec<String> = snapshot
+            .members
+            .iter()
+            .filter(|m| m.status == "listed" && !m.email.eq_ignore_ascii_case(&material.email))
+            .map(|m| m.email.clone())
+            .collect();
+        for inv in &snapshot.invites {
+            if !inv.email.eq_ignore_ascii_case(&material.email) {
+                ws_non_mother_emails.push(inv.email.clone());
+            }
+        }
+        let claimable_own = self
+            .db
+            .count_claimable_pool_children(run_id, &ws_non_mother_emails)
+            .await
+            .unwrap_or(0);
+        if snapshot.remaining_default_seats <= 0 && existing_bound.is_empty() && claimable_own == 0 {
             let msg = format!(
                 "空间「{}」已满席（已占 {}/{}），无剩余空位可邀请，已跳过",
                 ws_name, snapshot.seat_used, snapshot.seat_limit
@@ -1382,11 +1448,13 @@ impl PipelineEngine {
 
             // 1. 尝试复用子号缓存 Session 或纯协议登录
             let mut session = None;
+            let mut used_cached_session = false;
             if let Ok(Some(cached)) = self.db.get_child_session(child_id).await {
                 match verify_cached_session(&http, &cached).await {
                     Ok(valid) => {
                         let _ = self.db.save_child_session(child_id, &valid).await;
                         session = Some(valid);
+                        used_cached_session = true;
                     }
                     Err(err) if err.should_rotate_proxy() && attempt < max_attempts => {
                         self.emit_log(
@@ -1499,6 +1567,57 @@ impl PipelineEngine {
                         .await;
                     self.broadcast_run(run_id);
                     return;
+                }
+                Err(ProtocolError::SessionExpired) if used_cached_session => {
+                    // 缓存会话刚失效：当场清空缓存并用同一 Sticky IP 重新登录再试
+                    let _ = self.db.clear_child_session(child_id).await;
+                    if let Ok(fresh) = login_personal(&http, &material).await {
+                        let _ = self.db.save_child_session(child_id, &fresh).await;
+                        if let Ok((req_code, acc_code)) =
+                            accept_workspace_invitation(&http, &fresh, workspace_id).await
+                        {
+                            self.emit_log(
+                                Some(run_id),
+                                Some(mother_id),
+                                Some(mother_email.to_string()),
+                                Some(child_id),
+                                Some(child_email.to_string()),
+                                "child",
+                                "accept",
+                                "info",
+                                Some(&proxy_tag),
+                                Some(i64::from(acc_code)),
+                                Some(started.elapsed().as_millis() as i64),
+                                None,
+                                format!(
+                                    "子号 {} 重登刷新会话后已完成申请(HTTP {})并接受邀请(HTTP {})",
+                                    child_email, req_code, acc_code
+                                ),
+                            )
+                            .await;
+                            let _ = self
+                                .db
+                                .update_run_child(
+                                    run_id,
+                                    child_id,
+                                    "accepting",
+                                    "pending",
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await;
+                            self.broadcast_run(run_id);
+                            return;
+                        }
+                    }
+                    last_err = (
+                        "session_expired".into(),
+                        "子号会话失效，重新登录后接受邀请仍未通过".into(),
+                    );
+                    break;
                 }
                 Err(err) => {
                     let msg = err.to_string();
@@ -1643,43 +1762,41 @@ impl PipelineEngine {
     }
 
     async fn sync_mother_aggregate_status(&self, mother_id: &str) {
-        let all_runs = self.db.list_runs(None, None).await.unwrap_or_default();
-        let mine: Vec<_> = all_runs.into_iter().filter(|r| r.mother_id == mother_id).collect();
+        let mine = self
+            .db
+            .list_mother_run_summaries(mother_id)
+            .await
+            .unwrap_or_default();
         if mine.is_empty() {
             return;
         }
 
-        let (status, step, err_code, err_msg) = if mine.iter().any(|r| r.status == "running" || r.status == "queued") {
-            let active = mine.iter().find(|r| r.status == "running").unwrap_or(&mine[0]);
-            ("running", active.step.as_str(), None, None)
-        } else if mine.iter().all(|r| r.status == "completed") {
-            ("completed", "done", None, None)
-        } else if mine.iter().all(|r| r.status == "discovered") {
-            ("discovered", "discover", None, None)
-        } else if mine.iter().all(|r| r.status == "skipped") {
-            (
-                "skipped",
-                "discover",
-                mine[0].error_code.as_deref(),
-                mine[0].error_msg.as_deref(),
-            )
-        } else if mine.iter().any(|r| r.status == "completed" || r.status == "partial") {
-            let issue = mine.iter().find(|r| r.error_msg.is_some()).unwrap_or(&mine[0]);
-            (
-                "partial",
-                issue.step.as_str(),
-                issue.error_code.as_deref(),
-                issue.error_msg.as_deref(),
-            )
-        } else {
-            let first = &mine[0];
-            (
-                "failed",
-                first.step.as_str(),
-                first.error_code.as_deref(),
-                first.error_msg.as_deref(),
-            )
-        };
+        let (status, step, err_code, err_msg) =
+            if mine.iter().any(|(st, _, _, _)| st == "running" || st == "queued") {
+                let active = mine
+                    .iter()
+                    .find(|(st, _, _, _)| st == "running")
+                    .unwrap_or(&mine[0]);
+                ("running", active.1.as_str(), None, None)
+            } else if mine.iter().all(|(st, _, _, _)| st == "completed") {
+                ("completed", "done", None, None)
+            } else if mine.iter().all(|(st, _, _, _)| st == "discovered") {
+                ("discovered", "discover", None, None)
+            } else if mine.iter().all(|(st, _, _, _)| st == "skipped") {
+                ("skipped", "discover", mine[0].2.as_deref(), mine[0].3.as_deref())
+            } else if mine
+                .iter()
+                .any(|(st, _, _, _)| st == "completed" || st == "partial")
+            {
+                let issue = mine
+                    .iter()
+                    .find(|(_, _, _, msg)| msg.is_some())
+                    .unwrap_or(&mine[0]);
+                ("partial", issue.1.as_str(), issue.2.as_deref(), issue.3.as_deref())
+            } else {
+                let first = &mine[0];
+                ("failed", first.1.as_str(), first.2.as_deref(), first.3.as_deref())
+            };
 
         let _ = self
             .db

@@ -33,7 +33,10 @@ struct ActiveLeaseRecord {
     run_id: Option<String>,
     mode: String,
     session_tag: String,
+    /// 供监控展示的脱敏短指纹（如 `exit#a1b2c3d4`）
     exit_fingerprint: String,
+    /// 原始 16 位指纹（与 `active_fingerprints` 集合键完全一致，确保 Drop 时准确移除）
+    raw_fingerprint: String,
     static_url: Option<String>,
     started_at: String,
     expires_at: Option<String>,
@@ -150,8 +153,8 @@ impl ProxyManager {
     fn release(&self, lease_id: &str) {
         let mut guard = self.state.lock().unwrap();
         if let Some(removed) = guard.leases.remove(lease_id) {
-            if !removed.exit_fingerprint.is_empty() && removed.mode != "direct" {
-                guard.active_fingerprints.remove(&removed.exit_fingerprint);
+            if !removed.raw_fingerprint.is_empty() && removed.mode != "direct" {
+                guard.active_fingerprints.remove(&removed.raw_fingerprint);
             }
             if let Some(static_url) = removed.static_url {
                 guard.active_static_urls.remove(&static_url);
@@ -404,6 +407,7 @@ impl ProxyManager {
                 mode: "direct".to_string(),
                 session_tag: "direct".to_string(),
                 exit_fingerprint: "local-direct".to_string(),
+                raw_fingerprint: String::new(),
                 static_url: None,
                 started_at: now_iso(),
                 expires_at: None,
@@ -488,6 +492,7 @@ impl ProxyManager {
                             mode: public.mode.clone(),
                             session_tag: session_tag.clone(),
                             exit_fingerprint: short_fp.clone(),
+                            raw_fingerprint: fp.clone(),
                             static_url: if is_static { Some(proxy_url.clone()) } else { None },
                             started_at: now_iso(),
                             expires_at: expires_dt.map(|d| d.to_rfc3339()),
@@ -669,8 +674,8 @@ fn validate_proxy_url(raw: &str) -> AppResult<()> {
 async fn probe_public_ip(proxy_url: Option<&str>) -> Result<String, String> {
     let mut builder = Client::builder()
         .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(8));
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(5));
 
     match proxy_url {
         Some(raw) => {
@@ -782,5 +787,41 @@ mod tests {
             url,
             "socks5h://user-sid-abc12345-t-90:secret@proxy.example.com:8000"
         );
+    }
+
+    #[tokio::test]
+    async fn release_clears_raw_fingerprint_from_active_set() {
+        let vault = Vault::from_bytes([5u8; 32]);
+        let db = Database::connect_memory(vault.clone()).await;
+        let (tx, _) = broadcast::channel::<SseEvent>(16);
+        let mgr = ProxyManager::new(db, vault.clone(), tx);
+
+        let fp = vault.exit_fingerprint("203.0.113.99");
+        let short_fp = format!("exit#{}", &fp[..8]);
+        {
+            let mut guard = mgr.state.lock().unwrap();
+            guard.active_fingerprints.insert(fp.clone());
+            guard.leases.insert(
+                "lease-1".into(),
+                ActiveLeaseRecord {
+                    lease_id: "lease-1".into(),
+                    owner_kind: "mother".into(),
+                    account_email: "m@example.com".into(),
+                    run_id: None,
+                    mode: "cliproxy".into(),
+                    session_tag: "sid:1234".into(),
+                    exit_fingerprint: short_fp,
+                    raw_fingerprint: fp.clone(),
+                    static_url: None,
+                    started_at: now_iso(),
+                    expires_at: None,
+                },
+            );
+        }
+
+        assert!(mgr.state.lock().unwrap().active_fingerprints.contains(&fp));
+        mgr.release("lease-1");
+        assert!(!mgr.state.lock().unwrap().active_fingerprints.contains(&fp));
+        assert_eq!(mgr.active_count(), 0);
     }
 }

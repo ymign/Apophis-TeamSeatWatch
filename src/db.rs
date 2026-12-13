@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::crypto::{Vault, hash_remote_password, normalize_totp_secret};
@@ -131,11 +133,13 @@ pub fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
 
-/// 数据库访问层封装（内嵌 SQLite WAL + 加密存储）。
+/// 数据库访问层封装（内嵌 SQLite WAL + 加密存储 + 串行化分配锁防多母号抢号竞态）。
 #[derive(Clone)]
 pub struct Database {
     pub pool: SqlitePool,
     pub vault: Vault,
+    /// 串行化子号池分配/替换/入队事务，彻底消除 SQLite DEFERRED 升级写锁死锁与跨母号抢同一子号竞态。
+    alloc_lock: Arc<Mutex<()>>,
 }
 
 impl Database {
@@ -160,7 +164,11 @@ impl Database {
             .await
             .map_err(|e| format!("连接 SQLite 失败: {e}"))?;
 
-        let db = Self { pool, vault };
+        let db = Self {
+            pool,
+            vault,
+            alloc_lock: Arc::new(Mutex::new(())),
+        };
         db.init_schema().await?;
         db.recover_interrupted_runs().await?;
         Ok(db)
@@ -176,7 +184,11 @@ impl Database {
             .connect_with(opts)
             .await
             .unwrap();
-        let db = Self { pool, vault };
+        let db = Self {
+            pool,
+            vault,
+            alloc_lock: Arc::new(Mutex::new(())),
+        };
         db.init_schema().await.unwrap();
         db
     }
@@ -306,10 +318,13 @@ impl Database {
             ));
         }
 
-        let current_hash: Option<String> =
-            sqlx::query_scalar("SELECT remote_password_hash FROM app_settings WHERE id = 1")
-                .fetch_one(&self.pool)
-                .await?;
+        let current_row = sqlx::query(
+            "SELECT remote_auth_enabled, remote_password_hash FROM app_settings WHERE id = 1",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let current_enabled = current_row.get::<i64, _>("remote_auth_enabled") != 0;
+        let current_hash: Option<String> = current_row.get("remote_password_hash");
 
         let new_hash = match req.remote_password.as_deref().map(str::trim) {
             Some(pw) if !pw.is_empty() => {
@@ -324,7 +339,8 @@ impl Database {
             _ => current_hash,
         };
 
-        let enabled = req.remote_auth_enabled.unwrap_or(false);
+        // 若未显式传入 remote_auth_enabled，保持当前开关状态不被误关
+        let enabled = req.remote_auth_enabled.unwrap_or(current_enabled);
         if enabled && new_hash.is_none() {
             return Err(AppError::bad_request(
                 "password_required",
@@ -522,7 +538,7 @@ impl Database {
                 m.id, m.email, m.has_totp, m.session_expires_at, m.status, m.current_step,
                 m.last_error_code, m.last_error_msg, m.created_at, m.updated_at,
                 (SELECT COUNT(*) FROM workspace_runs r WHERE r.mother_id = m.id AND r.platform_workspace_id IS NOT NULL) AS workspace_count,
-                (SELECT COUNT(*) FROM workspace_run_children c JOIN workspace_runs r ON r.id = c.run_id WHERE r.mother_id = m.id AND c.step = 'owner') AS owner_children_count
+                (SELECT COUNT(*) FROM workspace_run_children c JOIN workspace_runs r ON r.id = c.run_id WHERE r.mother_id = m.id AND c.step = 'owner' AND c.status = 'succeeded') AS owner_children_count
             FROM mother_accounts m
             ORDER BY m.created_at DESC
             "#,
@@ -737,6 +753,25 @@ impl Database {
     }
 
     pub async fn delete_mothers(&self, ids: &[String]) -> AppResult<usize> {
+        let _guard = self.alloc_lock.lock().await;
+        let mut tx = self.pool.begin().await?;
+        // 拒绝删除正在运行中的母号，避免运行中流水线写库撞外键错误
+        for id in ids {
+            let running: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM workspace_runs WHERE mother_id = ? AND status = 'running'",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if running > 0 {
+                return Err(AppError::conflict(
+                    "mother_running",
+                    "包含正在执行流水线的母号，请先等待当前任务结束后再删除",
+                ));
+            }
+        }
+
+        let now = now_iso();
         let mut deleted = 0usize;
         for id in ids {
             // 先把关联在未完成任务里的子号释放回空闲池（已成 owner 的子号保留 owner 状态）
@@ -746,21 +781,22 @@ impl Database {
                 WHERE pool_status = 'assigned' AND id IN (
                     SELECT c.child_id FROM workspace_run_children c
                     JOIN workspace_runs r ON r.id = c.run_id
-                    WHERE r.mother_id = ? AND c.step != 'owner'
+                    WHERE r.mother_id = ? AND c.step != 'owner' AND c.status != 'replaced'
                 )
                 "#,
             )
-            .bind(now_iso())
+            .bind(&now)
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
 
             let res = sqlx::query("DELETE FROM mother_accounts WHERE id = ?")
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
             deleted += res.rows_affected() as usize;
         }
+        tx.commit().await?;
         Ok(deleted)
     }
 
@@ -1048,7 +1084,7 @@ impl Database {
 
         if req.clear_totp {
             sqlx::query(
-                "UPDATE child_accounts SET totp_enc = NULL, has_totp = 0, session_enc = NULL, session_expires_at = NULL, updated_at = ? WHERE id = ?",
+                "UPDATE child_accounts SET totp_enc = NULL, has_totp = 0, session_enc = NULL, session_expires_at = NULL, pool_status = CASE WHEN pool_status = 'invalid' THEN 'idle' ELSE pool_status END, updated_at = ? WHERE id = ?",
             )
             .bind(&now)
             .bind(child_id)
@@ -1073,15 +1109,74 @@ impl Database {
     }
 
     pub async fn delete_children(&self, ids: &[String]) -> AppResult<usize> {
+        let _guard = self.alloc_lock.lock().await;
+        let mut tx = self.pool.begin().await?;
+        for id in ids {
+            let active: i64 = sqlx::query_scalar(
+                r#"
+                SELECT COUNT(*) FROM workspace_run_children rc
+                JOIN workspace_runs r ON r.id = rc.run_id
+                WHERE rc.child_id = ? AND rc.status != 'replaced' AND r.status = 'running'
+                "#,
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if active > 0 {
+                return Err(AppError::conflict(
+                    "child_running",
+                    "包含正在运行空间中的子号，请等待当前任务结束后再删除",
+                ));
+            }
+        }
         let mut deleted = 0usize;
         for id in ids {
             let res = sqlx::query("DELETE FROM child_accounts WHERE id = ?")
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
             deleted += res.rows_affected() as usize;
         }
+        tx.commit().await?;
         Ok(deleted)
+    }
+
+    /// 统计空间里已出现的邮箱中，有多少真正属于我方子号池且可被本 run 认领（不含外部陌生人或已被其他活跃 run 占用的子号）。
+    pub async fn count_claimable_pool_children(
+        &self,
+        run_id: &str,
+        workspace_emails: &[String],
+    ) -> AppResult<usize> {
+        let mut unique_emails = HashSet::new();
+        for raw in workspace_emails {
+            let e = raw.trim().to_ascii_lowercase();
+            if !e.is_empty() {
+                unique_emails.insert(e);
+            }
+        }
+        let mut count = 0usize;
+        for email in unique_emails {
+            let candidate: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM child_accounts WHERE email = ? AND pool_status IN ('idle', 'assigned')",
+            )
+            .bind(&email)
+            .fetch_optional(&self.pool)
+            .await?;
+            let Some(child_id) = candidate else {
+                continue;
+            };
+            let already_or_occupied: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM workspace_run_children WHERE child_id = ? AND (run_id = ? OR status != 'replaced')",
+            )
+            .bind(&child_id)
+            .bind(run_id)
+            .fetch_one(&self.pool)
+            .await?;
+            if already_or_occupied == 0 {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     // ==================== Workspace Runs & Atomic Child Pool Allocation ====================
@@ -1093,6 +1188,7 @@ impl Database {
         run_mode: &str,
         default_seats: i64,
     ) -> AppResult<Vec<String>> {
+        let _guard = self.alloc_lock.lock().await;
         let now = now_iso();
         let mut created_or_requeued = Vec::new();
         let mut tx = self.pool.begin().await?;
@@ -1164,36 +1260,42 @@ impl Database {
         Ok(rows.into_iter().map(|r| r.get("id")).collect())
     }
 
-    /// 原子性地从空闲子号池中为指定 run 分配最多 `needed` 个子号（先认领空间内已存在的我方子号邮箱，再从 idle 池按顺序抽号）。
+    /// 原子性地从空闲子号池中为指定 run 分配最多 `target_count` 个子号（先认领空间内已存在的我方子号邮箱，再从 idle 池按顺序抽号）。
     pub async fn allocate_children_for_run(
         &self,
         run_id: &str,
         target_count: usize,
         existing_workspace_emails: &[String],
     ) -> AppResult<Vec<WorkspaceRunChildView>> {
+        let _guard = self.alloc_lock.lock().await;
         let mut tx = self.pool.begin().await?;
         let now = now_iso();
 
-        // 1. 读取当前 run 已经绑定的非 replaced 子号
-        let existing_bound = sqlx::query(
-            "SELECT child_id, ordinal FROM workspace_run_children WHERE run_id = ? AND status != 'replaced' ORDER BY ordinal ASC",
+        // 1. 读取当前 run 历史全部关联子号（包含 replaced，防止撞 UNIQUE(run_id, child_id)）
+        let all_run_children = sqlx::query(
+            "SELECT child_id, ordinal, status FROM workspace_run_children WHERE run_id = ? ORDER BY ordinal ASC",
         )
         .bind(run_id)
         .fetch_all(&mut *tx)
         .await?;
 
-        let mut bound_ids: HashSet<String> = existing_bound
-            .iter()
-            .map(|r| r.get::<String, _>("child_id"))
-            .collect();
-        let mut next_ordinal = existing_bound
-            .iter()
-            .map(|r| r.get::<i64, _>("ordinal"))
-            .max()
-            .unwrap_or(0)
-            + 1;
-
-        let mut current_count = bound_ids.len();
+        let mut all_seen_in_run: HashSet<String> = HashSet::new();
+        let mut active_bound_count = 0usize;
+        let mut max_ordinal = 0i64;
+        for r in &all_run_children {
+            let cid: String = r.get("child_id");
+            let ord: i64 = r.get("ordinal");
+            let st: String = r.get("status");
+            all_seen_in_run.insert(cid);
+            if ord > max_ordinal {
+                max_ordinal = ord;
+            }
+            if st != "replaced" {
+                active_bound_count += 1;
+            }
+        }
+        let mut next_ordinal = max_ordinal + 1;
+        let mut current_count = active_bound_count;
 
         // 2. 断点续跑认领：若该空间里已有我们子号库里的邮箱（待接受邀请或已入群），优先认领入本 run
         for raw_email in existing_workspace_emails {
@@ -1210,7 +1312,7 @@ impl Database {
 
             if let Some(row) = candidate {
                 let child_id: String = row.get("id");
-                if bound_ids.contains(&child_id) {
+                if all_seen_in_run.contains(&child_id) {
                     continue;
                 }
                 // 确保该子号没有被别的活跃 run 占用
@@ -1245,34 +1347,44 @@ impl Database {
                 .execute(&mut *tx)
                 .await?;
 
-                bound_ids.insert(child_id);
+                all_seen_in_run.insert(child_id);
                 next_ordinal += 1;
                 current_count += 1;
             }
         }
 
-        // 3. 剩余名额从全局 idle 子号池按导入顺序原子锁定
+        // 3. 剩余名额从全局 idle 子号池按导入顺序原子锁定（排除本 run 历史已绑定/已替换的子号，且校验 rows_affected）
         if current_count < target_count {
             let need = (target_count - current_count) as i64;
             let idle_rows = sqlx::query(
-                "SELECT id FROM child_accounts WHERE pool_status = 'idle' ORDER BY created_at ASC LIMIT ?",
+                r#"
+                SELECT id FROM child_accounts
+                WHERE pool_status = 'idle'
+                  AND id NOT IN (SELECT child_id FROM workspace_run_children WHERE run_id = ?)
+                ORDER BY created_at ASC
+                LIMIT ?
+                "#,
             )
+            .bind(run_id)
             .bind(need)
             .fetch_all(&mut *tx)
             .await?;
 
             for row in idle_rows {
                 let child_id: String = row.get("id");
-                if bound_ids.contains(&child_id) {
+                if all_seen_in_run.contains(&child_id) {
                     continue;
                 }
-                sqlx::query(
+                let claimed = sqlx::query(
                     "UPDATE child_accounts SET pool_status = 'assigned', updated_at = ? WHERE id = ? AND pool_status = 'idle'",
                 )
                 .bind(&now)
                 .bind(&child_id)
                 .execute(&mut *tx)
                 .await?;
+                if claimed.rows_affected() != 1 {
+                    continue;
+                }
 
                 sqlx::query(
                     "INSERT INTO workspace_run_children (id, run_id, child_id, ordinal, step, status, role, created_at, updated_at) VALUES (?, ?, ?, ?, 'assigned', 'pending', 'unknown', ?, ?)",
@@ -1286,7 +1398,7 @@ impl Database {
                 .execute(&mut *tx)
                 .await?;
 
-                bound_ids.insert(child_id);
+                all_seen_in_run.insert(child_id);
                 next_ordinal += 1;
             }
         }
@@ -1301,6 +1413,7 @@ impl Database {
         run_id: &str,
         failed_child_id: &str,
     ) -> AppResult<WorkspaceRunChildView> {
+        let _guard = self.alloc_lock.lock().await;
         let mut tx = self.pool.begin().await?;
         let now = now_iso();
 
@@ -1322,8 +1435,15 @@ impl Database {
         }
 
         let next_idle = sqlx::query(
-            "SELECT id, email, has_totp FROM child_accounts WHERE pool_status = 'idle' ORDER BY created_at ASC LIMIT 1",
+            r#"
+            SELECT id, email, has_totp FROM child_accounts
+            WHERE pool_status = 'idle'
+              AND id NOT IN (SELECT child_id FROM workspace_run_children WHERE run_id = ?)
+            ORDER BY created_at ASC
+            LIMIT 1
+            "#,
         )
+        .bind(run_id)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| AppError::conflict("no_idle_child", "空闲子号池已空，请先导入新子号"))?;
@@ -1588,6 +1708,41 @@ impl Database {
         Ok(id)
     }
 
+    /// 将指定 run 的执行模式升级为 `full`（用于「仅已发现空间」后点击「继续跑完整流程」）。
+    pub async fn set_run_mode(&self, run_id: &str, run_mode: &str) -> AppResult<()> {
+        sqlx::query("UPDATE workspace_runs SET run_mode = ?, updated_at = ? WHERE id = ?")
+            .bind(run_mode)
+            .bind(now_iso())
+            .bind(run_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// 轻量查询单个母号名下全部空间 run 摘要（避免全表扫与 LIMIT 截断）。
+    pub async fn list_mother_run_summaries(
+        &self,
+        mother_id: &str,
+    ) -> AppResult<Vec<(String, String, Option<String>, Option<String>)>> {
+        let rows = sqlx::query(
+            "SELECT status, step, error_code, error_msg FROM workspace_runs WHERE mother_id = ? ORDER BY updated_at DESC",
+        )
+        .bind(mother_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get("status"),
+                    r.get("step"),
+                    r.get("error_code"),
+                    r.get("error_msg"),
+                )
+            })
+            .collect())
+    }
+
     pub async fn get_run_view(&self, run_id: &str) -> AppResult<WorkspaceRunView> {
         let mut runs = self.list_runs_internal(Some(run_id), None, None).await?;
         runs.pop()
@@ -1638,7 +1793,6 @@ impl Database {
                         ELSE 7
                     END,
                     r.updated_at DESC
-                LIMIT 200
                 "#,
             )
             .fetch_all(&self.pool)
@@ -2143,5 +2297,64 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replaced.email, "c5@example.com");
+    }
+
+    #[tokio::test]
+    async fn concurrent_mother_allocations_never_share_same_child_and_settings_preserve_auth() {
+        let vault = Vault::from_bytes([13u8; 32]);
+        let db = Database::connect_memory(vault).await;
+
+        let m = db
+            .import_mothers("m1@ex.com----p1\nm2@ex.com----p2")
+            .await
+            .unwrap();
+        let _ = db
+            .import_children(
+                "c1@ex.com----p1\nc2@ex.com----p2\nc3@ex.com----p3\nc4@ex.com----p4\nc5@ex.com----p5\nc6@ex.com----p6",
+            )
+            .await
+            .unwrap();
+
+        let runs = db.enqueue_mother_runs(&m.imported_ids, "full", 4).await.unwrap();
+        assert_eq!(runs.len(), 2);
+
+        let (a, b) = tokio::join!(
+            db.allocate_children_for_run(&runs[0], 4, &[]),
+            db.allocate_children_for_run(&runs[1], 4, &[])
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        let set_a: HashSet<_> = a.iter().map(|c| c.child_id.clone()).collect();
+        let set_b: HashSet<_> = b.iter().map(|c| c.child_id.clone()).collect();
+        assert!(set_a.is_disjoint(&set_b), "two mothers must never receive the same child");
+        assert_eq!(set_a.len() + set_b.len(), 6);
+
+        // 启用远程密码后，再传 remote_auth_enabled: None 更新并发数，不应误关闭远程密码保护
+        let enabled = db
+            .update_settings(UpdateSettingsRequest {
+                default_seats_per_workspace: 4,
+                mother_concurrency: 3,
+                child_concurrency: 4,
+                proxy_max_retries: 3,
+                remote_auth_enabled: Some(true),
+                remote_password: Some("secret-123456".into()),
+            })
+            .await
+            .unwrap();
+        assert!(enabled.remote_auth_enabled);
+
+        let after_partial = db
+            .update_settings(UpdateSettingsRequest {
+                default_seats_per_workspace: 5,
+                mother_concurrency: 6,
+                child_concurrency: 4,
+                proxy_max_retries: 3,
+                remote_auth_enabled: None,
+                remote_password: None,
+            })
+            .await
+            .unwrap();
+        assert!(after_partial.remote_auth_enabled);
+        assert_eq!(after_partial.default_seats_per_workspace, 5);
     }
 }

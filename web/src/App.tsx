@@ -18,7 +18,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ApiError,
   api,
-  getSavedRemotePassword,
   setSavedRemotePassword,
   subscribeEvents,
 } from './api';
@@ -165,20 +164,19 @@ function WorkbenchShell() {
   const loadDashboard = useCallback(async () => {
     setDashLoading(true);
     try {
-      const data = await api.dashboard({
-        status: runStatusFilter || undefined,
-        search: runSearch.trim() || undefined,
-      });
+      // 拉取全量流水线供前端毫秒级切换 Tab、精确计数与分页，不再受单状态筛选遮蔽全局统计
+      const data = await api.dashboard();
       setDashboard(data);
       setLocked(false);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
+        setSavedRemotePassword('');
         setLocked(true);
       }
     } finally {
       setDashLoading(false);
     }
-  }, [runStatusFilter, runSearch]);
+  }, []);
 
   const scheduleRefresh = useCallback(() => {
     if (refreshTimer.current !== null) return;
@@ -236,7 +234,7 @@ function WorkbenchShell() {
     setDataRevision((v) => v + 1);
   }
 
-  if (locked && !getSavedRemotePassword()) {
+  if (locked) {
     return <RemotePasswordGate onUnlocked={() => void loadDashboard()} />;
   }
 

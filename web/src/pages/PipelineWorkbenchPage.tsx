@@ -83,15 +83,48 @@ export function PipelineWorkbenchPage({
   const [feedback, setFeedback] = useState<{ tone: 'bamboo' | 'cinnabar' | 'azure'; text: string } | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
+  const [seatsDraft, setSeatsDraft] = useState<number>(4);
+  const [concDraft, setConcDraft] = useState<number>(3);
 
   const stats = dashboard?.stats;
   const settings = dashboard?.settings;
-  const runs = dashboard?.runs ?? [];
+  const allRuns = dashboard?.runs ?? [];
+
+  useEffect(() => {
+    if (settings) {
+      setSeatsDraft(settings.defaultSeatsPerWorkspace);
+      setConcDraft(settings.motherConcurrency);
+    }
+  }, [settings?.defaultSeatsPerWorkspace, settings?.motherConcurrency]);
 
   // 筛选条件改变时自动回到第 1 页
   useEffect(() => {
     setPage(1);
   }, [statusFilter, search]);
+
+  // 实时计算全部状态 Tab 的精确计数
+  const tabCounts = useMemo(() => {
+    const map: Record<string, number> = { '': allRuns.length };
+    for (const r of allRuns) {
+      map[r.status] = (map[r.status] ?? 0) + 1;
+    }
+    return map;
+  }, [allRuns]);
+
+  // 本地毫秒级状态与关键字筛选
+  const runs = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return allRuns.filter((r) => {
+      if (statusFilter && r.status !== statusFilter) return false;
+      if (q) {
+        const hitMother = r.motherEmail.toLowerCase().includes(q);
+        const hitWs = (r.workspaceName ?? '').toLowerCase().includes(q);
+        const hitChild = r.children.some((c) => c.email.toLowerCase().includes(q));
+        if (!hitMother && !hitWs && !hitChild) return false;
+      }
+      return true;
+    });
+  }, [allRuns, statusFilter, search]);
 
   const totalPages = Math.max(1, Math.ceil(runs.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -101,12 +134,8 @@ export function PipelineWorkbenchPage({
     return runs.slice(start, start + pageSize);
   }, [runs, safePage, pageSize]);
 
-  function tabCount(tabValue: string): number | null {
-    if (tabValue === '') return runs.length;
-    if (tabValue === 'running') return stats?.runningRuns ?? 0;
-    if (tabValue === 'completed') return stats?.completedRuns ?? 0;
-    if (tabValue === 'failed') return stats?.attentionRuns ?? 0;
-    return null;
+  function tabCount(tabValue: string): number {
+    return tabCounts[tabValue] ?? 0;
   }
 
   function toggleExpand(runId: string) {
@@ -278,11 +307,16 @@ export function PipelineWorkbenchPage({
                 min={1}
                 max={20}
                 allowDecimal={false}
-                value={settings?.defaultSeatsPerWorkspace ?? 4}
+                value={seatsDraft}
                 disabled={!settings || busyAction !== null}
-                onBlur={(e) => {
-                  const v = Number(e.currentTarget.value);
-                  if (v >= 1 && v <= 20 && v !== settings?.defaultSeatsPerWorkspace) {
+                onChange={(v) => {
+                  const num = Number(v);
+                  if (!Number.isNaN(num)) setSeatsDraft(num);
+                }}
+                onBlur={() => {
+                  const v = Math.min(20, Math.max(1, Math.round(seatsDraft || 4)));
+                  setSeatsDraft(v);
+                  if (settings && v !== settings.defaultSeatsPerWorkspace) {
                     void quickUpdateSeatsOrConcurrency({ defaultSeatsPerWorkspace: v });
                   }
                 }}
@@ -299,11 +333,16 @@ export function PipelineWorkbenchPage({
                 min={1}
                 max={20}
                 allowDecimal={false}
-                value={settings?.motherConcurrency ?? 3}
+                value={concDraft}
                 disabled={!settings || busyAction !== null}
-                onBlur={(e) => {
-                  const v = Number(e.currentTarget.value);
-                  if (v >= 1 && v <= 20 && v !== settings?.motherConcurrency) {
+                onChange={(v) => {
+                  const num = Number(v);
+                  if (!Number.isNaN(num)) setConcDraft(num);
+                }}
+                onBlur={() => {
+                  const v = Math.min(20, Math.max(1, Math.round(concDraft || 3)));
+                  setConcDraft(v);
+                  if (settings && v !== settings.motherConcurrency) {
                     void quickUpdateSeatsOrConcurrency({ motherConcurrency: v });
                   }
                 }}
