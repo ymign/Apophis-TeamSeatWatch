@@ -103,7 +103,7 @@ func TestMotherMaterialsStartupMigrationImportEditExportAndTamper(t *testing.T) 
 	if created.Code != 201 || json.Unmarshal(created.Body.Bytes(), &account) != nil {
 		t.Fatalf("create %d %s", created.Code, created.Body.String())
 	}
-	imported := request(http.MethodPost, "/api/owner/v1/mother-accounts/import", `{"content":"import@example.test----import-password----JBSWY3DPEHPK3PXP"}`, nil)
+	imported := request(http.MethodPost, "/api/owner/v1/mother-accounts/import", `{"content":"import@example.test---import-password---JBSWY3DPEHPK3PXP"}`, nil)
 	if imported.Code != 200 || !strings.Contains(imported.Body.String(), `"imported":1`) {
 		t.Fatalf("import %d %s", imported.Code, imported.Body.String())
 	}

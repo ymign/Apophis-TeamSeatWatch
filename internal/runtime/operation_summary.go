@@ -3,6 +3,11 @@ package runtime
 // Compute execution facts only for projected batches. Pagination counts do not
 // need to load every operation's targets, credentials or task history.
 const batchExecutionSummarySQL = `(SELECT jsonb_build_object(
+ 'membershipOnly',EXISTS(SELECT 1 FROM tsw_operations op JOIN tsw_operation_targets t ON t.operation_id=op.id WHERE op.batch_id=batch.id AND t.membership_only),
+ 'joinedCount',(SELECT count(*) FROM tsw_batch_memberships m WHERE m.batch_id=batch.id AND m.state='active'),
+ 'acceptanceActiveCount',(SELECT count(*) FROM tsw_tasks q JOIN tsw_operation_targets t ON t.id=q.operation_target_id JOIN tsw_operations op ON op.id=t.operation_id WHERE op.batch_id=batch.id AND t.membership_only AND (q.input_snapshot->>'accept_only'='true' OR q.task_type='join_reconcile') AND q.status IN ('queued','running','retry_wait')),
+ 'ownerCount',(SELECT count(DISTINCT i.target_account_id) FROM tsw_workspace_owner_grant_items i JOIN tsw_workspace_owner_grants g ON g.id=i.grant_id WHERE g.batch_id=batch.id AND i.status IN ('succeeded','already_owner')),
+ 'ownerGrantActiveCount',(SELECT count(*) FROM tsw_workspace_owner_grant_items i JOIN tsw_workspace_owner_grants g ON g.id=i.grant_id WHERE g.batch_id=batch.id AND i.status IN ('queued','running')),
  'activeTaskCount',tasks.active_count,
  'invitationConfirmedCount',invitations.confirmed_count,
  'invitationFailedCount',invitations.failed_count,
@@ -10,9 +15,9 @@ const batchExecutionSummarySQL = `(SELECT jsonb_build_object(
  'invitationWaitingSeatCount',invitations.waiting_count,
  'readyCount',deliveries.ready_count,'cardCount',deliveries.card_count)
  FROM (SELECT count(*) FILTER(WHERE t.invitation_confirmed_at IS NOT NULL) AS confirmed_count,
-   count(*) FILTER(WHERE t.invitation_confirmed_at IS NULL AND COALESCE(t.diagnostic_code,'')<>'premium_capacity_exceeded' AND (t.status='failed' OR t.status IN ('blocked','unknown') AND NOT t.platform_request_may_have_reached)) AS failed_count,
+   count(*) FILTER(WHERE t.invitation_confirmed_at IS NULL AND COALESCE(t.diagnostic_code,'') NOT IN ('premium_capacity_exceeded','seat_capacity_exceeded') AND (t.status='failed' OR t.status IN ('blocked','unknown') AND NOT t.platform_request_may_have_reached)) AS failed_count,
    count(*) FILTER(WHERE t.invitation_confirmed_at IS NULL AND t.status IN ('blocked','unknown') AND t.platform_request_may_have_reached) AS uncertain_count,
-   count(*) FILTER(WHERE t.invitation_confirmed_at IS NULL AND t.diagnostic_code='premium_capacity_exceeded') AS waiting_count
+   count(*) FILTER(WHERE t.invitation_confirmed_at IS NULL AND t.diagnostic_code IN ('premium_capacity_exceeded','seat_capacity_exceeded')) AS waiting_count
    FROM tsw_operations op JOIN tsw_operation_targets t ON t.operation_id=op.id WHERE op.batch_id=batch.id AND op.operation_type='join') invitations
  CROSS JOIN (SELECT count(*) FILTER(WHERE a.status='ready') AS ready_count,count(c.id) AS card_count
    FROM tsw_batch_memberships m LEFT JOIN tsw_oauth_assets a ON a.membership_id=m.id LEFT JOIN tsw_cards c ON c.membership_id=m.id WHERE m.batch_id=batch.id) deliveries

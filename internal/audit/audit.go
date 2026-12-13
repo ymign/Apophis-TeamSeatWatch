@@ -48,11 +48,15 @@ const (
 	TargetAccountUpdated           EventType = "target_account.updated"
 	TargetCredentialsUpdated       EventType = "target_credentials.updated"
 	AccountLoginAuthorized         EventType = "batch.account_login_authorized"
+	InvitationAcceptanceAuthorized EventType = "batch.invitation_acceptance_authorized"
 	BatchCreated                   EventType = "batch.created"
 	BatchUpdated                   EventType = "batch.updated"
+	WorkspaceOwnerGrantAuthorized  EventType = "workspace.owner_grant_authorized"
+	WorkspaceOwnerGrantSettled     EventType = "workspace.owner_grant_settled"
 	JoinOperationAuthorized        EventType = "join.operation_authorized"
 	JoinTargetPreflight            EventType = "join.target_preflight"
 	JoinStageFinished              EventType = "join.stage_finished"
+	AccountOperationProgress       EventType = "operation.account_progress"
 	JoinTargetSucceeded            EventType = "join.target_succeeded"
 	JoinTargetFailed               EventType = "join.target_failed"
 	JoinTargetUnknown              EventType = "join.target_unknown"
@@ -159,6 +163,15 @@ type BatchDetails struct {
 	Result string `json:"result"`
 }
 
+type OwnerGrantDetails struct {
+	DiagnosticCode string `json:"diagnostic_code,omitempty"`
+	AttemptNo      int    `json:"attempt_no,omitempty"`
+	Result         string `json:"result"`
+	Count          int    `json:"count"`
+}
+
+func (OwnerGrantDetails) auditDetails() {}
+
 func (BatchDetails) auditDetails() {}
 
 type OperationDetails struct {
@@ -184,6 +197,9 @@ type JoinStageDetails struct {
 	HTTPStatus           int    `json:"http_status"`
 	DiagnosticCode       string `json:"diagnostic_code,omitempty"`
 	Success              bool   `json:"success"`
+	AttemptNo            int    `json:"attempt_no,omitempty"`
+	TaskID               string `json:"task_id,omitempty"`
+	DurationMS           int64  `json:"duration_ms,omitempty"`
 	RequestSent          bool   `json:"request_sent"`
 	RequestMayHaveEffect bool   `json:"request_may_have_effect"`
 }
@@ -365,9 +381,13 @@ var registry = map[EventType]spec{
 	AccountLoginAuthorized:         {ActorOwner, "batch", []Outcome{OutcomeSucceeded}, "batch", "workspace"},
 	BatchCreated:                   {ActorOwner, "batch", []Outcome{OutcomeSucceeded}, "batch", "workspace"},
 	BatchUpdated:                   {ActorOwner, "batch", []Outcome{OutcomeSucceeded}, "batch", "workspace"},
+	InvitationAcceptanceAuthorized: {ActorOwner, "batch", []Outcome{OutcomeSucceeded}, "batch", "workspace"},
+	WorkspaceOwnerGrantAuthorized:  {ActorOwner, "batch", []Outcome{OutcomeSucceeded}, "owner_grant", "workspace"},
+	WorkspaceOwnerGrantSettled:     {ActorSystem, "target_account", []Outcome{OutcomeSucceeded, OutcomeFailed}, "owner_grant", "workspace"},
 	JoinOperationAuthorized:        {ActorOwner, "operation", []Outcome{OutcomeSucceeded}, "operation", "workspace"},
 	JoinTargetPreflight:            {ActorSystem, "operation_target", []Outcome{OutcomeSucceeded, OutcomeFailed}, "join_target", "workspace"},
 	JoinStageFinished:              {ActorSystem, "operation_target", []Outcome{OutcomeSucceeded, OutcomeFailed}, "join_stage", "workspace"},
+	AccountOperationProgress:       {ActorSystem, "target_account", []Outcome{OutcomeSucceeded, OutcomeFailed}, "account_progress", "workspace"},
 	JoinTargetSucceeded:            {ActorSystem, "operation_target", []Outcome{OutcomeSucceeded}, "join_target", "workspace"},
 	JoinTargetFailed:               {ActorSystem, "operation_target", []Outcome{OutcomeFailed}, "join_target", "workspace"},
 	JoinTargetUnknown:              {ActorSystem, "operation_target", []Outcome{OutcomeFailed}, "join_target", "workspace"},
@@ -514,6 +534,9 @@ func validate(event Event) ([]byte, spec, error) {
 	case "batch":
 		value, ok := event.Details.(BatchDetails)
 		validDetails = ok && (value.Result == "created" || value.Result == "updated" || value.Result == "service_ended")
+	case "owner_grant":
+		value, ok := event.Details.(OwnerGrantDetails)
+		validDetails = ok && value.Count > 0 && value.Count <= 1000 && (value.Result == "queued" || value.Result == "succeeded" || value.Result == "already_owner" || value.Result == "failed" || value.Result == "unknown")
 	case "operation":
 		value, ok := event.Details.(OperationDetails)
 		validDetails = ok && (value.Operation == "join" || value.Operation == "remove") && value.Result == "authorized"
@@ -523,6 +546,9 @@ func validate(event Event) ([]byte, spec, error) {
 	case "join_stage":
 		value, ok := event.Details.(JoinStageDetails)
 		validDetails = ok && (value.Stage == "send_invitation" || value.Stage == "request_join" || value.Stage == "accept_join") && value.HTTPStatus >= 0 && value.HTTPStatus <= 599
+	case "account_progress":
+		value, ok := event.Details.(AccountProgressDetails)
+		validDetails = ok && validAccountProgress(value)
 	case "remove_target":
 		value, ok := event.Details.(RemovalTargetDetails)
 		validDetails = ok && validRemovalTargetStatus(value.Status) && value.Result != "" && value.Stage != "" && value.AttemptNo > 0

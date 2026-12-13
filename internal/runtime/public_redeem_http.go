@@ -51,8 +51,8 @@ type redeemFacts struct {
 	AssetStatus     string
 	MaterialStatus  string
 	Liveness        string
-	Deadline        time.Time
-	PlannedAt       time.Time
+	Deadline        *time.Time
+	PlannedAt       *time.Time
 }
 
 func NewPublicRedeemHandler(pool *pgxpool.Pool, keyRing auth.KeyRing, health http.Handler) *PublicRedeemHandler {
@@ -792,7 +792,7 @@ func loadRedeemFactsQuery(ctx context.Context, tx pgx.Tx, predicate string, args
 
 func (f redeemFacts) hasOrder() bool { return f.OrderID != "" }
 func (f redeemFacts) canClaim(now time.Time) bool {
-	return !f.hasOrder() && f.MaterialStatus == "complete" && f.CardStatus == "active" && f.MembershipState == "active" && f.BatchStatus == "serving" && now.Before(f.Deadline) && now.Before(f.PlannedAt) && f.AssetStatus == "ready" && f.VersionID != ""
+	return !f.hasOrder() && f.MaterialStatus == "complete" && f.CardStatus == "active" && f.MembershipState == "active" && f.BatchStatus == "serving" && (f.Deadline == nil || now.Before(*f.Deadline)) && (f.PlannedAt == nil || now.Before(*f.PlannedAt)) && f.AssetStatus == "ready" && f.VersionID != ""
 }
 func (f redeemFacts) canAccess() bool {
 	return f.CardStatus == "active" && f.MembershipState == "active" && (f.BatchStatus == "serving" || f.BatchStatus == "removing") && f.AssetStatus == "ready" && f.VersionID != "" && f.hasOrder() && f.OrderVersionID == f.VersionID
@@ -833,8 +833,10 @@ func confirmationPayload(f redeemFacts, canClaim, canAccess bool, action string)
 
 func previewPayload(f redeemFacts, canClaim, canAccess bool) internalapi.RedeemPreview {
 	remaining := int64(0)
-	if seconds := time.Until(f.PlannedAt).Seconds(); seconds > 0 {
-		remaining = int64(seconds)
+	if f.PlannedAt != nil {
+		if seconds := time.Until(*f.PlannedAt).Seconds(); seconds > 0 {
+			remaining = int64(seconds)
+		}
 	}
 	format := internalapi.RedeemPreviewDeliveryFormatZip
 	accountCount := 1

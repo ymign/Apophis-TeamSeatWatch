@@ -65,6 +65,9 @@ func checkOperationDraft(r *http.Request, reader operationDraftReader, d *ownera
 	if err == nil && d.BatchId != nil && d.WorkspaceCurrent {
 		err = reader.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM tsw_standby_child_batches b WHERE b.id=$1 AND b.deleted_at IS NULL AND b.version=$2 AND (SELECT count(*) FROM jsonb_to_recordset($3::jsonb) AS chosen("accountId" uuid,"membershipVersion" bigint) JOIN tsw_standby_child_memberships m ON m.target_account_id=chosen."accountId" AND m.batch_id=b.id AND m.version=chosen."membershipVersion" JOIN tsw_target_accounts a ON a.id=m.target_account_id JOIN tsw_target_credentials c ON c.target_account_id=a.id WHERE a.status='active' AND c.material_status='complete' AND c.materials_sealed)=jsonb_array_length($3::jsonb))`, d.BatchId, d.BatchVersion, mustDraftJSON(d.Children)).Scan(&d.BatchCurrent)
 	}
+	if err == nil && d.BatchId == nil && d.WorkspaceCurrent && len(d.Children) > 0 {
+		err = reader.QueryRow(r.Context(), `SELECT (SELECT count(*) FROM jsonb_to_recordset($1::jsonb) AS chosen("accountId" uuid,"membershipVersion" bigint) JOIN tsw_target_accounts a ON a.id=chosen."accountId" JOIN tsw_target_credentials c ON c.target_account_id=a.id LEFT JOIN tsw_standby_child_memberships m ON m.target_account_id=a.id WHERE a.status='active' AND c.material_status='complete' AND c.materials_sealed AND COALESCE(m.version,0)=chosen."membershipVersion")=jsonb_array_length($1::jsonb)`, mustDraftJSON(d.Children)).Scan(&d.BatchCurrent)
+	}
 	return err
 }
 
@@ -194,12 +197,13 @@ func (h *OwnerAuthHandler) ChangeOperationDraft(w http.ResponseWriter, r *http.R
 			}
 		}
 	case "children":
-		if d.WorkspaceId != nil && change.BatchId != nil && change.BatchVersion != nil && *change.BatchVersion > 0 && change.Children != nil && len(*change.Children) > 0 && len(*change.Children) <= standbyChildBatchLimit && change.MotherAccountId == nil && change.WorkspaceId == nil {
+		validSource := change.BatchId == nil && change.BatchVersion == nil || change.BatchId != nil && change.BatchVersion != nil && *change.BatchVersion > 0
+		if d.WorkspaceId != nil && validSource && change.Children != nil && len(*change.Children) > 0 && len(*change.Children) <= standbyChildBatchLimit && change.MotherAccountId == nil && change.WorkspaceId == nil {
 			children := append([]ownerapi.OperationDraftChild{}, (*change.Children)...)
 			sort.Slice(children, func(i, j int) bool { return children[i].AccountId.String() < children[j].AccountId.String() })
 			unique := true
 			for i, c := range children {
-				if c.AccountId == uuid.Nil || c.MembershipVersion < 1 || i > 0 && children[i-1].AccountId == c.AccountId {
+				if c.AccountId == uuid.Nil || c.MembershipVersion < 0 || i > 0 && children[i-1].AccountId == c.AccountId {
 					unique = false
 					break
 				}
@@ -225,15 +229,23 @@ func (h *OwnerAuthHandler) ChangeOperationDraft(w http.ResponseWriter, r *http.R
 						h.draftChangeError(w, r, err)
 						return
 					}
-					var version int64
-					err = tx.QueryRow(r.Context(), `SELECT version FROM tsw_standby_child_batches WHERE id=$1 AND deleted_at IS NULL FOR SHARE`, change.BatchId).Scan(&version)
-					if err == nil && version != *change.BatchVersion {
-						err = errDraftConflict
+					if err = checkTargetOccupancy(r.Context(), tx, ids, d.ExecutionBatchId); err != nil {
+						h.draftChangeError(w, r, err)
+						return
 					}
-					for _, batch := range current {
-						if batch == nil || *batch != *change.BatchId {
+					var version *int64
+					if change.BatchId != nil {
+						var stored int64
+						err = tx.QueryRow(r.Context(), `SELECT version FROM tsw_standby_child_batches WHERE id=$1 AND deleted_at IS NULL FOR SHARE`, change.BatchId).Scan(&stored)
+						version = &stored
+						if err == nil && stored != *change.BatchVersion {
 							err = errDraftConflict
-							break
+						}
+						for _, batch := range current {
+							if batch == nil || *batch != *change.BatchId {
+								err = errDraftConflict
+								break
+							}
 						}
 					}
 					if err == nil {
@@ -264,6 +276,10 @@ func (h *OwnerAuthHandler) ChangeOperationDraft(w http.ResponseWriter, r *http.R
 	h.draftResponse(w, r, id)
 }
 func (h *OwnerAuthHandler) draftChangeError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, errTargetOccupied) {
+		writeProblem(w, r, 409, "account_already_assigned", "Account Assigned", "部分子号已被邀请或已加入空间，请刷新后选择可邀请账号", 0)
+		return
+	}
 	if errors.Is(err, errDraftMaterialIncomplete) {
 		writeProblem(w, r, 409, "child_material_incomplete", "Material Incomplete", "Complete the selected child material before confirming", 0)
 		return

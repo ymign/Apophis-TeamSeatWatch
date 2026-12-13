@@ -35,12 +35,18 @@ func parseMotherMaterialTXT(content string) ([]parsedMotherMaterial, []ownerapi.
 	lineNumber := 0
 	for scanner.Scan() {
 		lineNumber++
-		line := strings.TrimSuffix(scanner.Text(), "\r")
+		line := strings.TrimPrefix(strings.TrimSuffix(scanner.Text(), "\r"), "\ufeff")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
 		parts := strings.Split(line, "----")
+		if len(parts) == 1 {
+			parts = strings.Split(line, "---")
+		}
 		row := ownerapi.MotherAccountImportRow{Line: lineNumber}
 		if len(parts) != 3 {
 			row.Status = ownerapi.MotherAccountImportRowStatusInvalid
-			row.Message = materialString("需要账号----密码----2FA三项")
+			row.Message = materialString("需要账号、密码、2FA三项，使用 --- 或 ---- 分隔")
 			rows = append(rows, row)
 			materials = append(materials, parsedMotherMaterial{})
 			continue

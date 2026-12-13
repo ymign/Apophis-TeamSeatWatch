@@ -17,14 +17,15 @@ type LeaseProvider interface {
 // Owner-managed verification can replace candidates at runtime while existing
 // leases remain bound to their original routes.
 type Manager struct {
-	pool     *LeaseManager
-	status   Status
-	router   *Router
-	mu       sync.RWMutex
-	reloadMu sync.Mutex
-	limit    int
-	onChange func()
-	capacity chan struct{}
+	pool       *LeaseManager
+	status     Status
+	router     *Router
+	mu         sync.RWMutex
+	reloadMu   sync.Mutex
+	limit      int
+	onChange   func()
+	capacity   chan struct{}
+	lastDemand time.Time
 }
 
 func NewManager(pool *LeaseManager, status Status) *Manager {
@@ -39,6 +40,9 @@ func (m *Manager) Acquire(ctx context.Context) (*Lease, error) {
 	if m == nil || m.pool == nil {
 		return nil, ErrLeaseExhausted
 	}
+	m.mu.Lock()
+	m.lastDemand = time.Now()
+	m.mu.Unlock()
 	waiting, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	for {
@@ -53,15 +57,25 @@ func (m *Manager) Acquire(ctx context.Context) (*Lease, error) {
 			return lease, nil
 		}
 		m.signalRefill()
-		if !errors.Is(err, ErrLeaseExhausted) || !canWait || m.ActiveCount() == 0 {
+		if (!errors.Is(err, ErrLeaseExhausted) && !errors.Is(err, ErrEgressDrift)) || !canWait {
 			return nil, err
 		}
 		select {
 		case <-waiting.Done():
-			return nil, waiting.Err()
+			return nil, errors.Join(err, waiting.Err())
 		case <-changed:
 		}
 	}
+}
+
+// LastDemandAt tracks business acquisitions, independently of pool refill notifications.
+func (m *Manager) LastDemandAt() time.Time {
+	if m == nil {
+		return time.Time{}
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.lastDemand
 }
 
 func (m *Manager) ActiveCount() int {
@@ -144,7 +158,10 @@ func (m *Manager) ReloadSelected(ctx context.Context, endpoints []Endpoint, sele
 	}
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
-	admission, err := m.router.admitSelected(ctx, endpoints, selected)
+	admission, err := m.router.admitSelectedProgress(ctx, endpoints, selected, func(candidate Candidate) {
+		m.pool.AddCandidate(candidate)
+		m.capacityChanged()
+	})
 	m.pool.ReplaceAdmission(admission)
 	m.mu.Lock()
 	policy := m.status.Policy

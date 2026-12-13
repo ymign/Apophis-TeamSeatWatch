@@ -51,7 +51,11 @@ func (h *OwnerAuthHandler) joinPreview(r *http.Request, batchID string) (ownerap
 }
 
 func (h *OwnerAuthHandler) joinPreviewTx(r *http.Request, tx pgx.Tx, batch ownerapi.Batch) (ownerapi.JoinPreview, int64, error) {
-	preview := ownerapi.JoinPreview{Batch: batch, TargetSeatType: "prolite", Blockers: []ownerapi.PreviewBlocker{}, OperationalState: "unknown", SnapshotCompleteness: "unknown"}
+	seatType, err := batchInvitationSeatType(r.Context(), tx, batch.Id)
+	if err != nil {
+		return ownerapi.JoinPreview{}, 0, err
+	}
+	preview := ownerapi.JoinPreview{Batch: batch, TargetSeatType: ownerapi.JoinPreviewTargetSeatType(seatType), Blockers: []ownerapi.PreviewBlocker{}, OperationalState: "unknown", SnapshotCompleteness: "unknown"}
 	activeBatch, conflictingAccounts, err := joinAccountConflict(r.Context(), tx, batch)
 	if err != nil {
 		return preview, 0, err
@@ -93,8 +97,8 @@ func (h *OwnerAuthHandler) joinPreviewTx(r *http.Request, tx pgx.Tx, batch owner
 	var targets, unready, wrongSeat int
 	var targetIDs []uuid.UUID
 	err = tx.QueryRow(r.Context(), `SELECT COALESCE(array_agg(target.id ORDER BY selected.ordinal),'{}'::uuid[]),count(*),count(*) FILTER(WHERE target.status<>'active' OR credential.material_status IS DISTINCT FROM 'complete'),
-  count(*) FILTER(WHERE EXISTS(SELECT 1 FROM tsw_workspace_verification_entries entry WHERE entry.verification_id=$2 AND entry.identifier=target.identifier AND entry.seat_type IS DISTINCT FROM 'prolite'))
-  FROM tsw_batch_targets selected JOIN tsw_target_accounts target ON target.id=selected.target_account_id LEFT JOIN tsw_target_credentials credential ON credential.target_account_id=target.id WHERE selected.batch_id=$1`, batch.Id, id).Scan(&targetIDs, &targets, &unready, &wrongSeat)
+  count(*) FILTER(WHERE EXISTS(SELECT 1 FROM tsw_workspace_verification_entries entry WHERE entry.verification_id=$2 AND entry.identifier=target.identifier AND entry.seat_type IS DISTINCT FROM $3))
+  FROM tsw_batch_targets selected JOIN tsw_target_accounts target ON target.id=selected.target_account_id LEFT JOIN tsw_target_credentials credential ON credential.target_account_id=target.id WHERE selected.batch_id=$1`, batch.Id, id, seatType).Scan(&targetIDs, &targets, &unready, &wrongSeat)
 	if err != nil {
 		return preview, id, err
 	}
@@ -104,9 +108,9 @@ func (h *OwnerAuthHandler) joinPreviewTx(r *http.Request, tx pgx.Tx, batch owner
 		addJoinBlocker(&preview, "target_probe_unavailable", "部分账号不可用或认证资料不完整，请修复后继续")
 	}
 	if wrongSeat > 0 {
-		addJoinBlocker(&preview, "target_seat_mismatch", "所选账号中存在普通、其他或未确认席位，请在空间管理核对；本轮仅使用高级席位")
+		addJoinBlocker(&preview, "target_seat_mismatch", "所选账号中存在其他或未确认席位，请在空间管理核对；本轮使用"+invitationSeatLabel(seatType))
 	}
-	capacity, newTargets, err := invitationCapacityTx(r.Context(), tx, batch.WorkspaceId, id, facts, targetIDs)
+	capacity, newTargets, err := invitationCapacityTx(r.Context(), tx, batch.WorkspaceId, id, facts, targetIDs, seatType)
 	if err != nil {
 		return preview, id, err
 	}
@@ -116,10 +120,13 @@ func (h *OwnerAuthHandler) joinPreviewTx(r *http.Request, tx pgx.Tx, batch owner
 	waiting := newCount - planned
 	if capacity.Known {
 		preview.PlannedInvitationCount, preview.WaitingSeatCount = &planned, &waiting
-		preview.PaidPremiumSeats, preview.AvailablePremiumSeats = &capacity.Opened, &capacity.Remaining
-		preview.OccupiedPremiumSeats, preview.ReservedPremiumSeats = &capacity.Occupied, &capacity.Reserved
+		preview.SeatCapacity = &ownerapi.InvitationSeatCapacity{Opened: capacity.Opened, Occupied: capacity.Occupied, Reserved: capacity.Reserved, Remaining: capacity.Remaining}
+		if seatType == "prolite" {
+			preview.PaidPremiumSeats, preview.AvailablePremiumSeats = &capacity.Opened, &capacity.Remaining
+			preview.OccupiedPremiumSeats, preview.ReservedPremiumSeats = &capacity.Occupied, &capacity.Reserved
+		}
 	}
-	if blocker := invitationCapacityBlocker(capacity, newCount); blocker != nil {
+	if blocker := invitationCapacityBlocker(capacity, newCount, seatType); blocker != nil {
 		addJoinBlocker(&preview, blocker.Code, blocker.Message)
 	}
 	preview.CanProceed = len(preview.Blockers) == 0
@@ -163,26 +170,29 @@ func (h *OwnerAuthHandler) createJoinOperation(w http.ResponseWriter, r *http.Re
 		h.joinFailure(w, r, err)
 		return
 	}
-	rows, err := tx.Query(r.Context(), `SELECT selected.target_account_id::text,target.status,(credentials.material_status='complete')
+	rows, err := tx.Query(r.Context(), `SELECT selected.target_account_id::text,target.status,(credentials.material_status='complete'),selected.ordinal
 		FROM tsw_batch_targets selected
 		JOIN tsw_target_accounts target ON target.id=selected.target_account_id
 		LEFT JOIN tsw_target_credentials credentials ON credentials.target_account_id=target.id
-		WHERE selected.batch_id=$1 ORDER BY selected.ordinal FOR UPDATE OF selected,target`, batchID)
+		WHERE selected.batch_id=$1 ORDER BY target.id FOR UPDATE OF selected,target`, batchID)
 	if err != nil {
 		h.joinFailure(w, r, err)
 		return
 	}
 	var targetIDs []string
+	ordinals := map[string]int{}
 	var invalidTargetCount int
 	for rows.Next() {
 		var targetID, targetStatus string
 		var hasCredentials bool
-		if err = rows.Scan(&targetID, &targetStatus, &hasCredentials); err != nil {
+		var ordinal int
+		if err = rows.Scan(&targetID, &targetStatus, &hasCredentials, &ordinal); err != nil {
 			rows.Close()
 			h.joinFailure(w, r, err)
 			return
 		}
 		targetIDs = append(targetIDs, targetID)
+		ordinals[targetID] = ordinal
 		if targetStatus != "active" || !hasCredentials {
 			invalidTargetCount++
 		}
@@ -193,6 +203,8 @@ func (h *OwnerAuthHandler) createJoinOperation(w http.ResponseWriter, r *http.Re
 		h.joinFailure(w, r, err)
 		return
 	}
+	// 锁按账号顺序获取以防跨空间竞争；实际邀请仍按用户冻结的名单顺序执行。
+	sort.Slice(targetIDs, func(i, j int) bool { return ordinals[targetIDs[i]] < ordinals[targetIDs[j]] })
 	hashTargetIDs := append([]string(nil), targetIDs...)
 	sort.Strings(hashTargetIDs)
 	requestHash := sha256.Sum256([]byte("teamseatwatch:premium_join\x00" + batchID + "\x00" + strings.Join(hashTargetIDs, "\x00")))
@@ -248,12 +260,12 @@ func (h *OwnerAuthHandler) createJoinOperation(w http.ResponseWriter, r *http.Re
 			return
 		}
 		for _, blocker := range preview.Blockers {
-			if blocker.Code == "premium_capacity_exceeded" || blocker.Code == "premium_capacity_unknown" {
+			if blocker.Code == "premium_capacity_exceeded" || blocker.Code == "premium_capacity_unknown" || blocker.Code == "seat_capacity_exceeded" || blocker.Code == "seat_capacity_unknown" {
 				writeProblem(w, r, 409, blocker.Code, "Invitation capacity", blocker.Message, 0)
 				return
 			}
 		}
-		h.rejectOwnerMutation(w, r, owner, "join.create", "join_not_ready", 409, "join_not_ready", "Join Not Ready", "Current selected mother, workspace or premium-seat evidence is not sufficient")
+		h.rejectOwnerMutation(w, r, owner, "join.create", "join_not_ready", 409, "join_not_ready", "Join Not Ready", "Current selected mother, workspace or seat evidence is not sufficient")
 		return
 	}
 	facts, currentVerificationID, _, err := h.selectedWorkspaceSnapshotTx(r.Context(), tx, batch.WorkspaceId, *batch.MotherAccountId)
@@ -271,12 +283,13 @@ func (h *OwnerAuthHandler) createJoinOperation(w http.ResponseWriter, r *http.Re
 	for i, id := range targetIDs {
 		ids[i] = uuid.MustParse(id)
 	}
-	capacity, newTargets, err := invitationCapacityTx(r.Context(), tx, batch.WorkspaceId, verificationID, facts, ids)
+	seatType := string(preview.TargetSeatType)
+	capacity, newTargets, err := invitationCapacityTx(r.Context(), tx, batch.WorkspaceId, verificationID, facts, ids, seatType)
 	if err != nil {
 		h.joinFailure(w, r, err)
 		return
 	}
-	if blocker := invitationCapacityBlocker(capacity, len(newTargets)); blocker != nil {
+	if blocker := invitationCapacityBlocker(capacity, len(newTargets), seatType); blocker != nil {
 		writeProblem(w, r, 409, blocker.Code, "Invitation capacity", blocker.Message, 0)
 		return
 	}
@@ -293,8 +306,8 @@ func (h *OwnerAuthHandler) createJoinOperation(w http.ResponseWriter, r *http.Re
 	}
 	var operationID string
 	err = tx.QueryRow(r.Context(), `INSERT INTO tsw_operations(owner_id,workspace_id,batch_id,operation_type,idempotency_key,request_hash,input_snapshot,correlation_id,task_concurrency)
-		VALUES ($1,$2,$3,'join',$4,$5,jsonb_build_object('workspace_id',$7::text,'batch_id',$8::text,'target_account_ids',$9::jsonb,'seat_type','prolite','verification_id',$10::bigint),$6,$11)
-		RETURNING id`, owner.OwnerID, workspaceID, batchID, request.IdempotencyKey, requestHash[:], correlation(r), workspaceID, batchID, string(targetIDsJSON), verificationID, selectedConcurrency(request.Concurrency)).Scan(&operationID)
+		VALUES ($1,$2,$3,'join',$4,$5,jsonb_build_object('workspace_id',$7::text,'batch_id',$8::text,'target_account_ids',$9::jsonb,'seat_type',$12::text,'verification_id',$10::bigint),$6,$11)
+		RETURNING id`, owner.OwnerID, workspaceID, batchID, request.IdempotencyKey, requestHash[:], correlation(r), workspaceID, batchID, string(targetIDsJSON), verificationID, selectedConcurrency(request.Concurrency), seatType).Scan(&operationID)
 	if err == nil {
 		for ordinal, targetID := range targetIDs {
 			var operationTargetID string
@@ -303,7 +316,7 @@ func (h *OwnerAuthHandler) createJoinOperation(w http.ResponseWriter, r *http.Re
 				break
 			}
 			if newTarget[targetID] && remaining == 0 {
-				_, err = tx.Exec(r.Context(), `UPDATE tsw_operation_targets SET status='blocked',outcome_code='invitation_waiting_for_seat',diagnostic_code='premium_capacity_exceeded',completed_at=now() WHERE id=$1`, operationTargetID)
+				_, err = tx.Exec(r.Context(), `UPDATE tsw_operation_targets SET status='blocked',outcome_code='invitation_waiting_for_seat',diagnostic_code=$2,completed_at=now() WHERE id=$1`, operationTargetID, invitationWaitingSeatCode(seatType))
 				if err != nil {
 					break
 				}
@@ -472,12 +485,12 @@ const joinOperationSelect = `SELECT operation.id,operation.batch_id,operation.wo
 	(SELECT count(*) FROM tsw_operation_targets target_result WHERE target_result.operation_id=operation.id),
 	(SELECT count(*) FROM tsw_operation_targets target_result WHERE target_result.operation_id=operation.id AND target_result.status='succeeded'),
 	(SELECT count(*) FROM tsw_operation_targets target_result WHERE target_result.operation_id=operation.id AND target_result.status='failed'),
-	(SELECT count(*) FROM tsw_operation_targets target_result WHERE target_result.operation_id=operation.id AND target_result.status IN ('blocked','unknown') AND COALESCE(target_result.diagnostic_code,'')<>'premium_capacity_exceeded'),
+	(SELECT count(*) FROM tsw_operation_targets target_result WHERE target_result.operation_id=operation.id AND target_result.status IN ('blocked','unknown') AND COALESCE(target_result.diagnostic_code,'') NOT IN ('premium_capacity_exceeded','seat_capacity_exceeded')),
 	(SELECT count(*) FROM tsw_operation_targets target_result WHERE target_result.operation_id=operation.id AND target_result.status NOT IN ('invited','succeeded','failed','blocked','unknown')),
  (SELECT count(*) FROM tsw_operation_targets t WHERE t.operation_id=operation.id AND t.invitation_confirmed_at IS NOT NULL),
  (SELECT count(*) FROM tsw_tasks q LEFT JOIN tsw_batch_memberships m ON m.id=q.membership_id WHERE q.status IN ('queued','retry_wait','running') AND (q.operation_target_id IN (SELECT id FROM tsw_operation_targets WHERE operation_id=operation.id) OR m.batch_id=operation.batch_id AND q.task_type='oauth_generate')),
  (SELECT count(*) FROM tsw_operation_targets t WHERE t.operation_id=operation.id AND ` + retryableInvitationSQL + `),
- (SELECT count(*) FROM tsw_operation_targets t WHERE t.operation_id=operation.id AND t.invitation_confirmed_at IS NULL AND t.diagnostic_code='premium_capacity_exceeded')`
+ (SELECT count(*) FROM tsw_operation_targets t WHERE t.operation_id=operation.id AND t.invitation_confirmed_at IS NULL AND t.diagnostic_code IN ('premium_capacity_exceeded','seat_capacity_exceeded'))`
 
 func scanJoinOperation(scanner interface{ Scan(...any) error }, page, size int) (ownerapi.JoinOperation, error) {
 	var item ownerapi.JoinOperation

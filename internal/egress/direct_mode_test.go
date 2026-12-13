@@ -84,7 +84,9 @@ func TestDirectModeSwitchPreservesRoutesAndGlobalCapacity(t *testing.T) {
 	}
 	manager.SetMode(ModeRequired)
 	_, _ = manager.Reload(context.Background(), nil)
-	if _, err := manager.Acquire(context.Background()); !errors.Is(err, ErrLeaseExhausted) {
+	emptyCtx, stopEmpty := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer stopEmpty()
+	if _, err := manager.Acquire(emptyCtx); !errors.Is(err, ErrLeaseExhausted) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("empty proxy mode fell back to direct: %v", err)
 	}
 	steps, passed := manager.DiagnoseDirect(context.Background())

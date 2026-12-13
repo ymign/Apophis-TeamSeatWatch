@@ -7,12 +7,10 @@ import { accountCardIntent, saveAccountCard } from './accountCards';
 import { cardManagementApi } from './cardManagement';
 import useTaskConcurrency from './useTaskConcurrency';
 import { operationActionFailure } from './operationWizardState';
-import { formatDateTimeInput } from '../shared/dateTime';
+import type { StatusTone } from '../shared/StatusBadge';
 
-export function defaultPlannedAt() { return formatDateTimeInput(new Date(Date.now() + 7 * 86400000).toISOString()); }
-
-export function useBatchOperation(active: boolean, onNotice: (message: string) => void) {
-  const taskConcurrency = useTaskConcurrency(active);
+export function useBatchOperation(active: boolean, onNotice: (message: string, tone?: StatusTone) => void) {
+  const taskConcurrency = useTaskConcurrency(active, 3);
   const [batchId, setBatchId] = useState<string | null>(null);
   const [detail, setDetail] = useState<BatchDetail | null>(null);
   const [joinPreview, setJoinPreview] = useState<JoinPreview | null>(null);
@@ -41,31 +39,45 @@ export function useBatchOperation(active: boolean, onNotice: (message: string) =
     const controller = new AbortController();
     const signal = controller.signal;
     setLoading(true);
-    void Promise.all([
-      batchOperationsApi.batch(batchId, page, pageSize, signal),
-      batchOperationsApi.operation(batchId, page, pageSize, signal).catch((error: unknown) => { if (ownerProblem(error).status === 404) return null; throw error; }),
-      batchOperationsApi.deliveries(batchId, page, pageSize, signal),
-    ]).then(async ([nextDetail, invitation, logins]) => {
-      const preview = nextDetail.batch.status === 'ended' ? null : await batchOperationsApi.preview(batchId, signal);
-      if (signal.aborted) return;
-      const lastPage = Math.max(1, Math.ceil(nextDetail.targetTotal / pageSize));
-      if (page > lastPage) { setPage(lastPage); return; }
-      setDetail(nextDetail); setJoinOperation(invitation); setDeliveries(logins); setJoinPreview(preview);
-    }).catch((error: unknown) => {
-      if (!signal.aborted) notice.current(ownerProblem(error).status === 401 ? '登录已失效，请重新登录。' : '本轮进度读取失败，请刷新重试。');
-    }).finally(() => { if (!signal.aborted) setLoading(false); });
-    return () => controller.abort();
+    let timer: number | undefined;
+    let supplementalPending = false;
+    const load = async () => {
+      let delay = 3000;
+      try {
+        const [nextDetail, invitation] = await Promise.all([
+          batchOperationsApi.batch(batchId, page, pageSize, AbortSignal.any([signal, AbortSignal.timeout(15000)])),
+          batchOperationsApi.operation(batchId, page, pageSize, AbortSignal.any([signal, AbortSignal.timeout(15000)])).catch((error: unknown) => { if (ownerProblem(error).status === 404) return null; throw error; }),
+        ]);
+        if (signal.aborted) return;
+        const lastPage = Math.max(1, Math.ceil(nextDetail.targetTotal / pageSize));
+        if (page > lastPage) { setPage(lastPage); return; }
+        setDetail(nextDetail); setJoinOperation(invitation); setLoading(false);
+        delay = invitation?.activeTaskCount || nextDetail.batch.execution?.ownerGrantActiveCount ? 3000 : 10000;
+        // 非必要资料独立读取，不阻止邀请和入群进度显示。
+        if (!supplementalPending) {
+          supplementalPending = true;
+          const optionalSignal = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
+          void Promise.all([
+            (!invitation || invitation.retryableInvitationCount > 0) && nextDetail.batch.status !== 'ended'
+              ? batchOperationsApi.preview(batchId, optionalSignal).then(value => { if (!signal.aborted) setJoinPreview(value); }).catch(() => { if (!signal.aborted) setJoinPreview(null); })
+              : Promise.resolve(),
+            nextDetail.batch.loginStartedAt && !nextDetail.batch.execution?.membershipOnly
+              ? batchOperationsApi.deliveries(batchId, page, pageSize, optionalSignal).then(value => { if (!signal.aborted) setDeliveries(value); }).catch(() => {})
+              : Promise.resolve(),
+          ]).finally(() => { supplementalPending = false; });
+        }
+      } catch (error: unknown) {
+        if (!signal.aborted) notice.current(ownerProblem(error).status === 401 ? '登录已失效，请重新登录。' : '进度暂时无法读取，正在自动重试。', ownerProblem(error).status === 401 ? 'error' : 'warning');
+      } finally {
+        if (!signal.aborted) { setLoading(false); timer = window.setTimeout(() => void load(), delay); }
+      }
+    };
+    void load();
+    return () => { controller.abort(); window.clearTimeout(timer); };
   }, [active, batchId, page, pageSize, revision, pending]);
 
   const operationBatch = detail?.batch ?? null;
   const progress = operationProgress(operationBatch, joinOperation, deliveries);
-  const waiting = Boolean(joinOperation?.activeTaskCount);
-  useEffect(() => {
-    if (!active || !batchId || !waiting || pending || loading) return;
-    const timer = window.setTimeout(refresh, 3000);
-    return () => window.clearTimeout(timer);
-  }, [active, batchId, waiting, pending, loading, revision]);
-
   async function action(name: string, execute: () => Promise<unknown>, failure: string) {
     if (locked.current || !batchId) return;
     locked.current = true; const current = scope.current; setPending(name); notice.current('');
@@ -76,7 +88,10 @@ export function useBatchOperation(active: boolean, onNotice: (message: string) =
 
   async function invite() {
     if (!operationBatch || !joinPreview?.canProceed || joinOperation) return;
-    await action('invite', () => batchOperationsApi.startJoin(operationBatch.id, `join:${operationBatch.id}`, taskConcurrency.concurrency), '邀请启动结果待确认，请刷新本轮记录。');
+    await action('invite', async () => {
+      await batchOperationsApi.startJoin(operationBatch.id, `join:${operationBatch.id}`, taskConcurrency.concurrency);
+      notice.current('邀请任务已开始，系统会自动核对结果。', 'success');
+    }, '邀请启动结果待确认，系统会自动读取本轮记录。');
   }
   async function continueInvitation(kind: 'retry' | 'reconcile') {
     if (!batchId || !joinOperation) return;
@@ -86,6 +101,7 @@ export function useBatchOperation(active: boolean, onNotice: (message: string) =
       if (kind === 'retry') await batchOperationsApi.retryJoin(id, operationIntent(intent));
       else await batchOperationsApi.reconcileJoin(id, operationIntent(intent));
       acknowledgeOperationIntent(intent);
+      notice.current('处理任务已开始，系统会自动核对结果。', 'success');
     }, '处理结果待确认，请刷新本轮记录。');
   }
   async function login(targetAccountId?: string) {
@@ -99,7 +115,7 @@ export function useBatchOperation(active: boolean, onNotice: (message: string) =
   }
   function cardSaved(membershipId: string, activation: Awaited<ReturnType<typeof saveAccountCard>>['activation']) {
     const previous = joinOperation?.targets.find((target) => target.delivery?.membershipId === membershipId)?.delivery;
-    const saved = { cardStatus: activation.status, cardActivated: true, cardDisplaySuffix: activation.displaySuffix, redemptionDeadline: activation.redemptionDeadline };
+    const saved = { cardStatus: activation.status, cardActivated: true, cardDisplaySuffix: activation.displaySuffix, ...(activation.redemptionDeadline ? { redemptionDeadline: activation.redemptionDeadline } : {}) };
     setJoinOperation((current) => current ? { ...current, targets: current.targets.map((target) => target.delivery?.membershipId === membershipId ? { ...target, delivery: { ...target.delivery, ...saved } } : target) } : current);
     setDeliveries((current) => {
       if (!current) return current;

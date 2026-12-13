@@ -83,10 +83,10 @@ export async function refreshOwnerSession(): Promise<void> {
 export type AccountProbeFilter = components['parameters']['TargetProbeStatusFilter'];
 export type AccountTokenFilter = components['parameters']['TargetTokenStatusFilter'];
 
-export async function listChildMaterials(page: number, search: string, probeStatus?: AccountProbeFilter, pageSize = 20, domain = '', signal?: AbortSignal, tokenStatus?: AccountTokenFilter, batchFilters?: { membershipStatus?: components['parameters']['StandbyMembershipFilter']; batchId?: string; excludeBatchId?: string }): Promise<components['schemas']['TargetAccountList']> {
+export async function listChildMaterials(page: number, search: string, probeStatus?: AccountProbeFilter, pageSize = 20, domain = '', signal?: AbortSignal, tokenStatus?: AccountTokenFilter, batchFilters?: { membershipStatus?: components['parameters']['StandbyMembershipFilter']; batchId?: string; excludeBatchId?: string; invitationAvailable?: boolean }): Promise<components['schemas']['TargetAccountList']> {
   const response = await ownerApi.GET('/api/owner/v1/target-accounts', {
     ...(signal ? { signal } : {}),
-    params: { query: { page, page_size: pageSize, sort: 'created_desc', ...(search ? { search } : {}), ...(domain ? { domain } : {}), ...(probeStatus ? { probe_status: probeStatus } : {}), ...(tokenStatus ? { token_status: tokenStatus } : {}), ...(batchFilters?.membershipStatus ? { membership_status: batchFilters.membershipStatus } : {}), ...(batchFilters?.batchId ? { standby_batch_id: batchFilters.batchId } : {}), ...(batchFilters?.excludeBatchId ? { exclude_standby_batch_id: batchFilters.excludeBatchId } : {}) } },
+    params: { query: { page, page_size: pageSize, sort: 'created_desc', ...(search ? { search } : {}), ...(domain ? { domain } : {}), ...(probeStatus ? { probe_status: probeStatus } : {}), ...(tokenStatus ? { token_status: tokenStatus } : {}), ...(batchFilters?.membershipStatus ? { membership_status: batchFilters.membershipStatus } : {}), ...(batchFilters?.batchId ? { standby_batch_id: batchFilters.batchId } : {}), ...(batchFilters?.excludeBatchId ? { exclude_standby_batch_id: batchFilters.excludeBatchId } : {}), ...(batchFilters?.invitationAvailable ? { invitation_available: true } : {}) } },
   });
   throwIfFailed(response);
   if (!response.data) throw new OwnerApiError(response.response.status, undefined);

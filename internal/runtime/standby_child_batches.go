@@ -269,6 +269,9 @@ func (h *OwnerAuthHandler) PreviewStandbyChildSelection(w http.ResponseWriter, r
 		writeProblem(w, r, 422, "invalid_selection", "Invalid Selection", "Invalid selection", 0)
 		return
 	}
+	if request.InvitationAvailable != nil && *request.InvitationAvailable {
+		query += ` AND target.status='active' AND NOT EXISTS(SELECT 1 FROM tsw_target_workspace_occupancy occupied WHERE occupied.target_account_id=target.id) `
+	}
 	rows, err := h.pool.Query(r.Context(), query+`ORDER BY target.id LIMIT 10001`, args...)
 	if err != nil {
 		h.targetFailure(w, r, err)

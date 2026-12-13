@@ -39,6 +39,7 @@ type Worker struct {
 	DeliveryAdapter DeliveryAdapterFactory
 	DeliveryProbe   DeliveryProbeFactory
 	DeliveryRefresh DeliveryRefreshFunc
+	RecipientJoiner func(*http.Client) platform.RotationCandidateJoiner
 	ID              string
 	LeaseTime       time.Duration
 	lastCleanup     time.Time

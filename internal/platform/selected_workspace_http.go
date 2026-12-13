@@ -145,6 +145,10 @@ func (r selectedHTTPRead) request(ctx context.Context, raw, endpoint string) ([]
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.Header.Set("Sec-Fetch-Mode", "cors")
 	req.Header.Set("Sec-Fetch-Dest", "empty")
+	if endpoint == "workspace_members" || endpoint == "outbound_invites" {
+		req.Header.Set("Cache-Control", "no-cache")
+		req.Header.Set("Pragma", "no-cache")
+	}
 	if endpoint == "outbound_invites" {
 		req.Header.Set("chatgpt-account-id", r.workspaceID)
 		req.Header.Set("Oai-Session-Id", r.access.SessionID)

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -60,6 +61,7 @@ var _ DeliveryAdapter = (*HTTPReader)(nil)
 
 var ErrBrowserSessionExpired = errors.New("browser authorization session expired")
 var ErrOAuthWorkspaceUnavailable = errors.New("workspace unavailable to authorizing account")
+var ErrOAuthPhoneVerificationRequired = errors.New("account requires phone verification")
 
 const (
 	officialChatBase = "https://chatgpt.com"
@@ -73,7 +75,15 @@ var authChallengePattern = regexp.MustCompile(`(?:(?:"challenge_id"|"challengeId
 
 // CreateDeliveryCredentials performs the real account login and workspace-bound PKCE grant.
 // The client is lease-owned, so every stage shares its transport and cookie jar.
-func (r *HTTPReader) CreateDeliveryCredentials(ctx context.Context, input DeliveryCredentialRequest) (DeliveryCredentialSet, error) {
+func (r *HTTPReader) CreateDeliveryCredentials(ctx context.Context, input DeliveryCredentialRequest) (credentials DeliveryCredentialSet, failure error) {
+	started := time.Now()
+	defer func() {
+		if failure != nil {
+			slog.WarnContext(ctx, "workspace_oauth_failed", "code", OAuthFailureCode(failure), "duration_ms", time.Since(started).Milliseconds())
+		} else {
+			slog.InfoContext(ctx, "workspace_oauth_completed", "duration_ms", time.Since(started).Milliseconds())
+		}
+	}()
 	if strings.TrimSpace(input.Identifier) == "" || strings.TrimSpace(input.Password) == "" || strings.TrimSpace(input.Workspace) == "" {
 		return DeliveryCredentialSet{}, errors.New("delivery credential input is incomplete")
 	}
@@ -436,6 +446,10 @@ func captureWithJar(ctx context.Context, source *http.Client, jar http.CookieJar
 		} else if code != "" {
 			return code, nil
 		}
+		currentURL, _ := url.Parse(current)
+		if err := authorizationInteractionError(currentURL); err != nil {
+			return "", err
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
 		if err != nil {
 			return "", errors.New("authorization URL is invalid")
@@ -459,6 +473,9 @@ func captureWithJar(ctx context.Context, source *http.Client, jar http.CookieJar
 				current = response.Request.URL.String()
 			}
 			parsed, _ := url.Parse(current)
+			if err := authorizationInteractionError(parsed); err != nil {
+				return "", err
+			}
 			if parsed != nil && parsed.Host == "auth.openai.com" && (parsed.Path == "/log-in/password" || parsed.Path == "/log-in" || parsed.Path == "/login") {
 				return "", ErrBrowserSessionExpired
 			}
@@ -513,6 +530,14 @@ func captureWithJar(ctx context.Context, source *http.Client, jar http.CookieJar
 		current = next
 	}
 	return "", errors.New("authorization redirect limit exceeded")
+}
+
+// 官方要求补充手机号时立即交还人工处理，不继续请求验证接口或重放登录。
+func authorizationInteractionError(u *url.URL) error {
+	if u != nil && u.Scheme == "https" && u.Host == "auth.openai.com" && u.User == nil && u.Path == "/add-phone" {
+		return ErrOAuthPhoneVerificationRequired
+	}
+	return nil
 }
 
 func authorizationCallbackCode(rawURL, expectedState string) (string, error) {

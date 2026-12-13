@@ -112,6 +112,7 @@ const (
 	BatchRotationStatePendingCheck   BatchRotationState = "pending_check"
 	BatchRotationStatePendingRemoval BatchRotationState = "pending_removal"
 	BatchRotationStateRemoving       BatchRotationState = "removing"
+	BatchRotationStateUnscheduled    BatchRotationState = "unscheduled"
 )
 
 // Valid indicates whether the value is a known member of the BatchRotationState enum.
@@ -132,6 +133,8 @@ func (e BatchRotationState) Valid() bool {
 	case BatchRotationStatePendingRemoval:
 		return true
 	case BatchRotationStateRemoving:
+		return true
+	case BatchRotationStateUnscheduled:
 		return true
 	default:
 		return false
@@ -686,16 +689,16 @@ func (e DeliveryStatus) Valid() bool {
 
 // Defines values for ExpiryRotationCandidateDecision.
 const (
-	Eligible ExpiryRotationCandidateDecision = "eligible"
-	Excluded ExpiryRotationCandidateDecision = "excluded"
+	ExpiryRotationCandidateDecisionEligible ExpiryRotationCandidateDecision = "eligible"
+	ExpiryRotationCandidateDecisionExcluded ExpiryRotationCandidateDecision = "excluded"
 )
 
 // Valid indicates whether the value is a known member of the ExpiryRotationCandidateDecision enum.
 func (e ExpiryRotationCandidateDecision) Valid() bool {
 	switch e {
-	case Eligible:
+	case ExpiryRotationCandidateDecisionEligible:
 		return true
-	case Excluded:
+	case ExpiryRotationCandidateDecisionExcluded:
 		return true
 	default:
 		return false
@@ -908,12 +911,15 @@ func (e ExpiryRotationSlotUsageState) Valid() bool {
 
 // Defines values for JoinOperationTargetSeatType.
 const (
+	JoinOperationTargetSeatTypeDefault JoinOperationTargetSeatType = "default"
 	JoinOperationTargetSeatTypeProlite JoinOperationTargetSeatType = "prolite"
 )
 
 // Valid indicates whether the value is a known member of the JoinOperationTargetSeatType enum.
 func (e JoinOperationTargetSeatType) Valid() bool {
 	switch e {
+	case JoinOperationTargetSeatTypeDefault:
+		return true
 	case JoinOperationTargetSeatTypeProlite:
 		return true
 	default:
@@ -1007,12 +1013,15 @@ func (e JoinPreflightStatus) Valid() bool {
 
 // Defines values for JoinPreviewTargetSeatType.
 const (
+	JoinPreviewTargetSeatTypeDefault JoinPreviewTargetSeatType = "default"
 	JoinPreviewTargetSeatTypeProlite JoinPreviewTargetSeatType = "prolite"
 )
 
 // Valid indicates whether the value is a known member of the JoinPreviewTargetSeatType enum.
 func (e JoinPreviewTargetSeatType) Valid() bool {
 	switch e {
+	case JoinPreviewTargetSeatTypeDefault:
+		return true
 	case JoinPreviewTargetSeatTypeProlite:
 		return true
 	default:
@@ -1122,6 +1131,72 @@ func (e ManualVerificationRequestSource) Valid() bool {
 	case PlatformSubscriptionPage:
 		return true
 	case PlatformUi:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for MemberOwnershipTargetAcceptanceStatus.
+const (
+	MemberOwnershipTargetAcceptanceStatusFailed  MemberOwnershipTargetAcceptanceStatus = "failed"
+	MemberOwnershipTargetAcceptanceStatusJoined  MemberOwnershipTargetAcceptanceStatus = "joined"
+	MemberOwnershipTargetAcceptanceStatusPending MemberOwnershipTargetAcceptanceStatus = "pending"
+	MemberOwnershipTargetAcceptanceStatusQueued  MemberOwnershipTargetAcceptanceStatus = "queued"
+	MemberOwnershipTargetAcceptanceStatusRunning MemberOwnershipTargetAcceptanceStatus = "running"
+	MemberOwnershipTargetAcceptanceStatusUnknown MemberOwnershipTargetAcceptanceStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the MemberOwnershipTargetAcceptanceStatus enum.
+func (e MemberOwnershipTargetAcceptanceStatus) Valid() bool {
+	switch e {
+	case MemberOwnershipTargetAcceptanceStatusFailed:
+		return true
+	case MemberOwnershipTargetAcceptanceStatusJoined:
+		return true
+	case MemberOwnershipTargetAcceptanceStatusPending:
+		return true
+	case MemberOwnershipTargetAcceptanceStatusQueued:
+		return true
+	case MemberOwnershipTargetAcceptanceStatusRunning:
+		return true
+	case MemberOwnershipTargetAcceptanceStatusUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for MemberOwnershipTargetStatus.
+const (
+	MemberOwnershipTargetStatusEligible      MemberOwnershipTargetStatus = "eligible"
+	MemberOwnershipTargetStatusFailed        MemberOwnershipTargetStatus = "failed"
+	MemberOwnershipTargetStatusNotJoined     MemberOwnershipTargetStatus = "not_joined"
+	MemberOwnershipTargetStatusOwner         MemberOwnershipTargetStatus = "owner"
+	MemberOwnershipTargetStatusPendingInvite MemberOwnershipTargetStatus = "pending_invite"
+	MemberOwnershipTargetStatusQueued        MemberOwnershipTargetStatus = "queued"
+	MemberOwnershipTargetStatusRunning       MemberOwnershipTargetStatus = "running"
+	MemberOwnershipTargetStatusUnknown       MemberOwnershipTargetStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the MemberOwnershipTargetStatus enum.
+func (e MemberOwnershipTargetStatus) Valid() bool {
+	switch e {
+	case MemberOwnershipTargetStatusEligible:
+		return true
+	case MemberOwnershipTargetStatusFailed:
+		return true
+	case MemberOwnershipTargetStatusNotJoined:
+		return true
+	case MemberOwnershipTargetStatusOwner:
+		return true
+	case MemberOwnershipTargetStatusPendingInvite:
+		return true
+	case MemberOwnershipTargetStatusQueued:
+		return true
+	case MemberOwnershipTargetStatusRunning:
+		return true
+	case MemberOwnershipTargetStatusUnknown:
 		return true
 	default:
 		return false
@@ -2484,6 +2559,27 @@ func (e TargetProbeStatusStatus) Valid() bool {
 	}
 }
 
+// Defines values for TargetWorkspaceAssignmentState.
+const (
+	TargetWorkspaceAssignmentStateInvited  TargetWorkspaceAssignmentState = "invited"
+	TargetWorkspaceAssignmentStateJoined   TargetWorkspaceAssignmentState = "joined"
+	TargetWorkspaceAssignmentStateReserved TargetWorkspaceAssignmentState = "reserved"
+)
+
+// Valid indicates whether the value is a known member of the TargetWorkspaceAssignmentState enum.
+func (e TargetWorkspaceAssignmentState) Valid() bool {
+	switch e {
+	case TargetWorkspaceAssignmentStateInvited:
+		return true
+	case TargetWorkspaceAssignmentStateJoined:
+		return true
+	case TargetWorkspaceAssignmentStateReserved:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for UpdateMotherAccountStatus.
 const (
 	UpdateMotherAccountStatusActive   UpdateMotherAccountStatus = "active"
@@ -3259,7 +3355,7 @@ type Batch struct {
 	LoginStartedAt    *time.Time            `json:"loginStartedAt,omitempty"`
 	MotherAccountId   *openapi_types.UUID   `json:"motherAccountId,omitempty"`
 	MotherAccountName string                `json:"motherAccountName"`
-	PlannedAt         time.Time             `json:"plannedAt"`
+	PlannedAt         *time.Time            `json:"plannedAt,omitempty"`
 	Rotation          BatchRotationSummary  `json:"rotation"`
 	SequenceNo        int64                 `json:"sequenceNo"`
 	ServiceEndedAt    *time.Time            `json:"serviceEndedAt,omitempty"`
@@ -3274,6 +3370,47 @@ type Batch struct {
 	WorkspaceName     string                `json:"workspaceName"`
 }
 
+// BatchAccountLogEntry defines model for BatchAccountLogEntry.
+type BatchAccountLogEntry struct {
+	AttemptNo                 *int       `json:"attemptNo,omitempty"`
+	CorrelationId             string     `json:"correlationId"`
+	DiagnosticCode            *string    `json:"diagnosticCode,omitempty"`
+	DurationMs                *int64     `json:"durationMs,omitempty"`
+	EventType                 string     `json:"eventType"`
+	HttpStatus                *int       `json:"httpStatus,omitempty"`
+	Id                        string     `json:"id"`
+	InvitationPresent         *bool      `json:"invitationPresent,omitempty"`
+	MaxAttempts               *int       `json:"maxAttempts,omitempty"`
+	MemberPresent             *bool      `json:"memberPresent,omitempty"`
+	MembershipComplete        *bool      `json:"membershipComplete,omitempty"`
+	NextRetryAt               *time.Time `json:"nextRetryAt,omitempty"`
+	OccurredAt                time.Time  `json:"occurredAt"`
+	RecipientAcceptSent       *bool      `json:"recipientAcceptSent,omitempty"`
+	RecipientRequestConfirmed *bool      `json:"recipientRequestConfirmed,omitempty"`
+	RecipientRequestSent      *bool      `json:"recipientRequestSent,omitempty"`
+	RequestMayHaveEffect      *bool      `json:"requestMayHaveEffect,omitempty"`
+	RequestSent               *bool      `json:"requestSent,omitempty"`
+	Stage                     string     `json:"stage"`
+	Status                    string     `json:"status"`
+	TaskId                    *string    `json:"taskId,omitempty"`
+}
+
+// BatchAccountLogs defines model for BatchAccountLogs.
+type BatchAccountLogs struct {
+	AccountId        openapi_types.UUID     `json:"accountId"`
+	BatchId          openapi_types.UUID     `json:"batchId"`
+	BatchName        string                 `json:"batchName"`
+	Identifier       string                 `json:"identifier"`
+	Items            []BatchAccountLogEntry `json:"items"`
+	MotherIdentifier string                 `json:"motherIdentifier"`
+	Page             int                    `json:"page"`
+	PageSize         int                    `json:"pageSize"`
+	RetentionDays    int                    `json:"retentionDays"`
+	SchemaVersion    int64                  `json:"schemaVersion"`
+	Total            int                    `json:"total"`
+	WorkspaceName    string                 `json:"workspaceName"`
+}
+
 // BatchDetail defines model for BatchDetail.
 type BatchDetail struct {
 	Batch          Batch           `json:"batch"`
@@ -3285,13 +3422,18 @@ type BatchDetail struct {
 
 // BatchExecutionSummary defines model for BatchExecutionSummary.
 type BatchExecutionSummary struct {
-	ActiveTaskCount            int `json:"activeTaskCount"`
-	CardCount                  int `json:"cardCount"`
-	InvitationConfirmedCount   int `json:"invitationConfirmedCount"`
-	InvitationFailedCount      int `json:"invitationFailedCount"`
-	InvitationUncertainCount   int `json:"invitationUncertainCount"`
-	InvitationWaitingSeatCount int `json:"invitationWaitingSeatCount"`
-	ReadyCount                 int `json:"readyCount"`
+	AcceptanceActiveCount      *int  `json:"acceptanceActiveCount,omitempty"`
+	ActiveTaskCount            int   `json:"activeTaskCount"`
+	CardCount                  int   `json:"cardCount"`
+	InvitationConfirmedCount   int   `json:"invitationConfirmedCount"`
+	InvitationFailedCount      int   `json:"invitationFailedCount"`
+	InvitationUncertainCount   int   `json:"invitationUncertainCount"`
+	InvitationWaitingSeatCount int   `json:"invitationWaitingSeatCount"`
+	JoinedCount                *int  `json:"joinedCount,omitempty"`
+	MembershipOnly             *bool `json:"membershipOnly,omitempty"`
+	OwnerCount                 *int  `json:"ownerCount,omitempty"`
+	OwnerGrantActiveCount      *int  `json:"ownerGrantActiveCount,omitempty"`
+	ReadyCount                 int   `json:"readyCount"`
 }
 
 // BatchList defines model for BatchList.
@@ -3300,6 +3442,26 @@ type BatchList struct {
 	Page     int     `json:"page"`
 	PageSize int     `json:"pageSize"`
 	Total    int64   `json:"total"`
+}
+
+// BatchMemberOwnership defines model for BatchMemberOwnership.
+type BatchMemberOwnership struct {
+	AcceptanceActiveCount *int                    `json:"acceptanceActiveCount,omitempty"`
+	ActiveCount           int                     `json:"activeCount"`
+	BatchId               openapi_types.UUID      `json:"batchId"`
+	CanAccept             *bool                   `json:"canAccept,omitempty"`
+	CanGrant              bool                    `json:"canGrant"`
+	CancellableGrantCount *int                    `json:"cancellableGrantCount,omitempty"`
+	EligibleCount         int                     `json:"eligibleCount"`
+	JoinedCount           int                     `json:"joinedCount"`
+	MotherRole            string                  `json:"motherRole"`
+	ObservedAt            *time.Time              `json:"observedAt,omitempty"`
+	OwnerCount            int                     `json:"ownerCount"`
+	PendingCount          int                     `json:"pendingCount"`
+	QueuedGrantCount      *int                    `json:"queuedGrantCount,omitempty"`
+	RunningGrantCount     *int                    `json:"runningGrantCount,omitempty"`
+	Targets               []MemberOwnershipTarget `json:"targets"`
+	VerificationId        *int64                  `json:"verificationId,omitempty"`
 }
 
 // BatchPreview defines model for BatchPreview.
@@ -3376,7 +3538,7 @@ type CardActivation struct {
 	CardId             openapi_types.UUID   `json:"cardId"`
 	DisplaySuffix      string               `json:"displaySuffix"`
 	MembershipId       openapi_types.UUID   `json:"membershipId"`
-	RedemptionDeadline time.Time            `json:"redemptionDeadline"`
+	RedemptionDeadline *time.Time           `json:"redemptionDeadline,omitempty"`
 	Status             CardActivationStatus `json:"status"`
 }
 
@@ -3848,6 +4010,14 @@ type ImportMotherAccounts struct {
 	Content string `json:"content"`
 }
 
+// InvitationSeatCapacity defines model for InvitationSeatCapacity.
+type InvitationSeatCapacity struct {
+	Occupied  int `json:"occupied"`
+	Opened    int `json:"opened"`
+	Remaining int `json:"remaining"`
+	Reserved  int `json:"reserved"`
+}
+
 // JoinOperation defines model for JoinOperation.
 type JoinOperation struct {
 	ActiveTaskCount          int                          `json:"activeTaskCount"`
@@ -3933,6 +4103,7 @@ type JoinPreview struct {
 	PendingInviteSeatTypeCounts *map[string]int           `json:"pendingInviteSeatTypeCounts,omitempty"`
 	PlannedInvitationCount      *int                      `json:"plannedInvitationCount,omitempty"`
 	ReservedPremiumSeats        *int                      `json:"reservedPremiumSeats,omitempty"`
+	SeatCapacity                *InvitationSeatCapacity   `json:"seatCapacity,omitempty"`
 	SnapshotCompleteness        string                    `json:"snapshotCompleteness"`
 	SnapshotObservedAt          *time.Time                `json:"snapshotObservedAt,omitempty"`
 	SnapshotSource              *string                   `json:"snapshotSource,omitempty"`
@@ -3988,6 +4159,27 @@ type ManualVerificationRequestConclusion string
 
 // ManualVerificationRequestSource defines model for ManualVerificationRequest.Source.
 type ManualVerificationRequestSource string
+
+// MemberOwnershipTarget defines model for MemberOwnershipTarget.
+type MemberOwnershipTarget struct {
+	AcceptanceDiagnostic  *string                                `json:"acceptanceDiagnostic,omitempty"`
+	AcceptanceStatus      *MemberOwnershipTargetAcceptanceStatus `json:"acceptanceStatus,omitempty"`
+	AccountId             openapi_types.UUID                     `json:"accountId"`
+	DiagnosticCode        *string                                `json:"diagnosticCode,omitempty"`
+	Identifier            string                                 `json:"identifier"`
+	MemberId              *string                                `json:"memberId,omitempty"`
+	ObservedAt            *time.Time                             `json:"observedAt,omitempty"`
+	OwnerGrantNextRetryAt *time.Time                             `json:"ownerGrantNextRetryAt,omitempty"`
+	OwnerGrantQueuedAt    *time.Time                             `json:"ownerGrantQueuedAt,omitempty"`
+	Role                  string                                 `json:"role"`
+	Status                MemberOwnershipTargetStatus            `json:"status"`
+}
+
+// MemberOwnershipTargetAcceptanceStatus defines model for MemberOwnershipTarget.AcceptanceStatus.
+type MemberOwnershipTargetAcceptanceStatus string
+
+// MemberOwnershipTargetStatus defines model for MemberOwnershipTarget.Status.
+type MemberOwnershipTargetStatus string
 
 // MotherAccount defines model for MotherAccount.
 type MotherAccount struct {
@@ -4121,6 +4313,22 @@ type OperationDraftChild struct {
 	MembershipVersion int64              `json:"membershipVersion"`
 }
 
+// OwnerGrantOperation defines model for OwnerGrantOperation.
+type OwnerGrantOperation struct {
+	BatchId     openapi_types.UUID `json:"batchId"`
+	Id          openapi_types.UUID `json:"id"`
+	QueuedCount int                `json:"queuedCount"`
+	Status      string             `json:"status"`
+}
+
+// OwnerGrantRequest defines model for OwnerGrantRequest.
+type OwnerGrantRequest struct {
+	Confirmed        bool                 `json:"confirmed"`
+	RequestId        string               `json:"requestId"`
+	TargetAccountIds []openapi_types.UUID `json:"targetAccountIds"`
+	VerificationId   int64                `json:"verificationId"`
+}
+
 // PersonalLoginFailure defines model for PersonalLoginFailure.
 type PersonalLoginFailure struct {
 	Code       PersonalLoginFailureCode `json:"code"`
@@ -4194,7 +4402,7 @@ type PersonalProbeScope struct {
 type PrepareOperationDraft struct {
 	BindingId       openapi_types.UUID `json:"bindingId"`
 	ExpectedVersion int64              `json:"expectedVersion"`
-	PlannedAt       time.Time          `json:"plannedAt"`
+	PlannedAt       *time.Time         `json:"plannedAt,omitempty"`
 }
 
 // PreviewBlocker defines model for PreviewBlocker.
@@ -4740,7 +4948,7 @@ type RotationRemovalStart struct {
 // SaveBatch defines model for SaveBatch.
 type SaveBatch struct {
 	BindingId        openapi_types.UUID   `json:"bindingId"`
-	PlannedAt        time.Time            `json:"plannedAt"`
+	PlannedAt        *time.Time           `json:"plannedAt,omitempty"`
 	TargetAccountIds []openapi_types.UUID `json:"targetAccountIds"`
 }
 
@@ -4947,14 +5155,15 @@ type StandbyChildSelectionMember struct {
 
 // StandbyChildSelectionRequest defines model for StandbyChildSelectionRequest.
 type StandbyChildSelectionRequest struct {
-	AccountIds       *[]openapi_types.UUID                         `json:"accountIds,omitempty"`
-	BatchId          *openapi_types.UUID                           `json:"batchId,omitempty"`
-	Domain           *string                                       `json:"domain,omitempty"`
-	ExcludeBatchId   *openapi_types.UUID                           `json:"excludeBatchId,omitempty"`
-	MembershipStatus *StandbyChildSelectionRequestMembershipStatus `json:"membershipStatus,omitempty"`
-	ProbeStatus      *StandbyChildSelectionRequestProbeStatus      `json:"probeStatus,omitempty"`
-	Scope            StandbyChildSelectionRequestScope             `json:"scope"`
-	Search           *string                                       `json:"search,omitempty"`
+	AccountIds          *[]openapi_types.UUID                         `json:"accountIds,omitempty"`
+	BatchId             *openapi_types.UUID                           `json:"batchId,omitempty"`
+	Domain              *string                                       `json:"domain,omitempty"`
+	ExcludeBatchId      *openapi_types.UUID                           `json:"excludeBatchId,omitempty"`
+	InvitationAvailable *bool                                         `json:"invitationAvailable,omitempty"`
+	MembershipStatus    *StandbyChildSelectionRequestMembershipStatus `json:"membershipStatus,omitempty"`
+	ProbeStatus         *StandbyChildSelectionRequestProbeStatus      `json:"probeStatus,omitempty"`
+	Scope               StandbyChildSelectionRequestScope             `json:"scope"`
+	Search              *string                                       `json:"search,omitempty"`
 }
 
 // StandbyChildSelectionRequestMembershipStatus defines model for StandbyChildSelectionRequest.MembershipStatus.
@@ -4975,6 +5184,7 @@ type StartAccountLogin struct {
 
 // TargetAccount defines model for TargetAccount.
 type TargetAccount struct {
+	CanInvite             *bool                       `json:"canInvite,omitempty"`
 	DisplayLabel          string                      `json:"displayLabel"`
 	HasPassword           bool                        `json:"hasPassword"`
 	HasRecovery           bool                        `json:"hasRecovery"`
@@ -4995,9 +5205,10 @@ type TargetAccount struct {
 	Status                TargetAccountStatus         `json:"status"`
 
 	// TokenStatus Saved Personal or OAuth AT and OAuth RT presence. Token values are never returned; presence does not imply validity.
-	TokenStatus *TargetAccountTokenStatus `json:"tokenStatus,omitempty"`
-	UpdatedAt   time.Time                 `json:"updatedAt"`
-	Version     int64                     `json:"version"`
+	TokenStatus          *TargetAccountTokenStatus    `json:"tokenStatus,omitempty"`
+	UpdatedAt            time.Time                    `json:"updatedAt"`
+	Version              int64                        `json:"version"`
+	WorkspaceAssignments *[]TargetWorkspaceAssignment `json:"workspaceAssignments,omitempty"`
 }
 
 // TargetAccountMaterialStatus defines model for TargetAccount.MaterialStatus.
@@ -5090,11 +5301,23 @@ type TargetProbeStatus struct {
 // TargetProbeStatusStatus defines model for TargetProbeStatus.Status.
 type TargetProbeStatusStatus string
 
+// TargetWorkspaceAssignment defines model for TargetWorkspaceAssignment.
+type TargetWorkspaceAssignment struct {
+	BatchId       openapi_types.UUID             `json:"batchId"`
+	BatchName     string                         `json:"batchName"`
+	State         TargetWorkspaceAssignmentState `json:"state"`
+	WorkspaceId   openapi_types.UUID             `json:"workspaceId"`
+	WorkspaceName string                         `json:"workspaceName"`
+}
+
+// TargetWorkspaceAssignmentState defines model for TargetWorkspaceAssignment.State.
+type TargetWorkspaceAssignmentState string
+
 // TargetWorkspacePlan defines model for TargetWorkspacePlan.
 type TargetWorkspacePlan struct {
 	BatchId       openapi_types.UUID `json:"batchId"`
 	BatchStatus   string             `json:"batchStatus"`
-	PlannedAt     time.Time          `json:"plannedAt"`
+	PlannedAt     *time.Time         `json:"plannedAt,omitempty"`
 	SequenceNo    int64              `json:"sequenceNo"`
 	WorkspaceId   openapi_types.UUID `json:"workspaceId"`
 	WorkspaceName string             `json:"workspaceName"`
@@ -5102,7 +5325,7 @@ type TargetWorkspacePlan struct {
 
 // UpdateBatch defines model for UpdateBatch.
 type UpdateBatch struct {
-	PlannedAt        time.Time            `json:"plannedAt"`
+	PlannedAt        *time.Time           `json:"plannedAt,omitempty"`
 	TargetAccountIds []openapi_types.UUID `json:"targetAccountIds"`
 }
 
@@ -5427,6 +5650,17 @@ type UpdateBatchParams struct {
 	IfMatch    IfMatch    `json:"If-Match"`
 }
 
+// AcceptBatchInvitationsParams defines parameters for AcceptBatchInvitations.
+type AcceptBatchInvitationsParams struct {
+	XCSRFToken CsrfHeader `json:"X-CSRF-Token"`
+}
+
+// GetBatchAccountLogsParams defines parameters for GetBatchAccountLogs.
+type GetBatchAccountLogsParams struct {
+	Page     *Page     `form:"page,omitempty" json:"page,omitempty"`
+	PageSize *PageSize `form:"page_size,omitempty" json:"page_size,omitempty"`
+}
+
 // GetBatchDeliveriesParams defines parameters for GetBatchDeliveries.
 type GetBatchDeliveriesParams struct {
 	Page     *Page     `form:"page,omitempty" json:"page,omitempty"`
@@ -5461,6 +5695,21 @@ type CreateJoinReconciliationParams struct {
 
 // RetryBatchInvitationParams defines parameters for RetryBatchInvitation.
 type RetryBatchInvitationParams struct {
+	XCSRFToken CsrfHeader `json:"X-CSRF-Token"`
+}
+
+// CreateBatchOwnerGrantParams defines parameters for CreateBatchOwnerGrant.
+type CreateBatchOwnerGrantParams struct {
+	XCSRFToken CsrfHeader `json:"X-CSRF-Token"`
+}
+
+// CancelPendingBatchOwnerGrantsJSONBody defines parameters for CancelPendingBatchOwnerGrants.
+type CancelPendingBatchOwnerGrantsJSONBody struct {
+	Confirmed bool `json:"confirmed"`
+}
+
+// CancelPendingBatchOwnerGrantsParams defines parameters for CancelPendingBatchOwnerGrants.
+type CancelPendingBatchOwnerGrantsParams struct {
 	XCSRFToken CsrfHeader `json:"X-CSRF-Token"`
 }
 
@@ -5967,6 +6216,7 @@ type ListTargetAccountsParams struct {
 	MembershipStatus      *ListTargetAccountsParamsMembershipStatus `form:"membership_status,omitempty" json:"membership_status,omitempty"`
 	StandbyBatchId        *StandbyBatchFilter                       `form:"standby_batch_id,omitempty" json:"standby_batch_id,omitempty"`
 	ExcludeStandbyBatchId *ExcludedStandbyBatchFilter               `form:"exclude_standby_batch_id,omitempty" json:"exclude_standby_batch_id,omitempty"`
+	InvitationAvailable   *bool                                     `form:"invitation_available,omitempty" json:"invitation_available,omitempty"`
 }
 
 // ListTargetAccountsParamsSort defines parameters for ListTargetAccounts.
@@ -6091,6 +6341,9 @@ type CreateBatchJSONRequestBody = SaveBatch
 // UpdateBatchJSONRequestBody defines body for UpdateBatch for application/json ContentType.
 type UpdateBatchJSONRequestBody = UpdateBatch
 
+// AcceptBatchInvitationsJSONRequestBody defines body for AcceptBatchInvitations for application/json ContentType.
+type AcceptBatchInvitationsJSONRequestBody = StartAccountLogin
+
 // StartBatchAccountLoginJSONRequestBody defines body for StartBatchAccountLogin for application/json ContentType.
 type StartBatchAccountLoginJSONRequestBody = StartAccountLogin
 
@@ -6105,6 +6358,12 @@ type CreateJoinReconciliationJSONRequestBody = RefreshJoinRequest
 
 // RetryBatchInvitationJSONRequestBody defines body for RetryBatchInvitation for application/json ContentType.
 type RetryBatchInvitationJSONRequestBody = RefreshJoinRequest
+
+// CreateBatchOwnerGrantJSONRequestBody defines body for CreateBatchOwnerGrant for application/json ContentType.
+type CreateBatchOwnerGrantJSONRequestBody = OwnerGrantRequest
+
+// CancelPendingBatchOwnerGrantsJSONRequestBody defines body for CancelPendingBatchOwnerGrants for application/json ContentType.
+type CancelPendingBatchOwnerGrantsJSONRequestBody CancelPendingBatchOwnerGrantsJSONBody
 
 // CreateRemovalOperationJSONRequestBody defines body for CreateRemovalOperation for application/json ContentType.
 type CreateRemovalOperationJSONRequestBody = RemoveRequest
@@ -6304,6 +6563,12 @@ type ServerInterface interface {
 	// (PUT /api/owner/v1/batches/{batchId})
 	UpdateBatch(w http.ResponseWriter, r *http.Request, batchId BatchId, params UpdateBatchParams)
 
+	// (POST /api/owner/v1/batches/{batchId}/accept-invitations)
+	AcceptBatchInvitations(w http.ResponseWriter, r *http.Request, batchId BatchId, params AcceptBatchInvitationsParams)
+
+	// (GET /api/owner/v1/batches/{batchId}/accounts/{accountId}/logs)
+	GetBatchAccountLogs(w http.ResponseWriter, r *http.Request, batchId BatchId, accountId openapi_types.UUID, params GetBatchAccountLogsParams)
+
 	// (GET /api/owner/v1/batches/{batchId}/deliveries)
 	GetBatchDeliveries(w http.ResponseWriter, r *http.Request, batchId BatchId, params GetBatchDeliveriesParams)
 
@@ -6327,6 +6592,15 @@ type ServerInterface interface {
 
 	// (POST /api/owner/v1/batches/{batchId}/join-retry)
 	RetryBatchInvitation(w http.ResponseWriter, r *http.Request, batchId BatchId, params RetryBatchInvitationParams)
+
+	// (GET /api/owner/v1/batches/{batchId}/member-ownership)
+	GetBatchMemberOwnership(w http.ResponseWriter, r *http.Request, batchId BatchId)
+
+	// (POST /api/owner/v1/batches/{batchId}/owner-grants)
+	CreateBatchOwnerGrant(w http.ResponseWriter, r *http.Request, batchId BatchId, params CreateBatchOwnerGrantParams)
+
+	// (POST /api/owner/v1/batches/{batchId}/owner-grants/cancel-pending)
+	CancelPendingBatchOwnerGrants(w http.ResponseWriter, r *http.Request, batchId BatchId, params CancelPendingBatchOwnerGrantsParams)
 
 	// (GET /api/owner/v1/batches/{batchId}/preview)
 	GetBatchPreview(w http.ResponseWriter, r *http.Request, batchId BatchId, params GetBatchPreviewParams)
@@ -7332,6 +7606,124 @@ func (siw *ServerInterfaceWrapper) UpdateBatch(w http.ResponseWriter, r *http.Re
 	handler.ServeHTTP(w, r)
 }
 
+// AcceptBatchInvitations operation middleware
+func (siw *ServerInterfaceWrapper) AcceptBatchInvitations(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "batchId" -------------
+	var batchId BatchId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "batchId", r.PathValue("batchId"), &batchId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "batchId", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params AcceptBatchInvitationsParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "X-CSRF-Token" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-CSRF-Token")]; found {
+		var XCSRFToken CsrfHeader
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-CSRF-Token", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-CSRF-Token", valueList[0], &XCSRFToken, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-CSRF-Token", Err: err})
+			return
+		}
+
+		params.XCSRFToken = XCSRFToken
+
+	} else {
+		err := fmt.Errorf("Header parameter X-CSRF-Token is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "X-CSRF-Token", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.AcceptBatchInvitations(w, r, batchId, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetBatchAccountLogs operation middleware
+func (siw *ServerInterfaceWrapper) GetBatchAccountLogs(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "batchId" -------------
+	var batchId BatchId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "batchId", r.PathValue("batchId"), &batchId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "batchId", Err: err})
+		return
+	}
+
+	// ------------- Path parameter "accountId" -------------
+	var accountId openapi_types.UUID
+
+	err = runtime.BindStyledParameterWithOptions("simple", "accountId", r.PathValue("accountId"), &accountId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "accountId", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetBatchAccountLogsParams
+
+	// ------------- Optional query parameter "page" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "page", r.URL.Query(), &params.Page, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "page"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "page", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "page_size" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "page_size", r.URL.Query(), &params.PageSize, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "page_size"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "page_size", Err: err})
+		}
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetBatchAccountLogs(w, r, batchId, accountId, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetBatchDeliveries operation middleware
 func (siw *ServerInterfaceWrapper) GetBatchDeliveries(w http.ResponseWriter, r *http.Request) {
 
@@ -7729,6 +8121,140 @@ func (siw *ServerInterfaceWrapper) RetryBatchInvitation(w http.ResponseWriter, r
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.RetryBatchInvitation(w, r, batchId, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetBatchMemberOwnership operation middleware
+func (siw *ServerInterfaceWrapper) GetBatchMemberOwnership(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "batchId" -------------
+	var batchId BatchId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "batchId", r.PathValue("batchId"), &batchId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "batchId", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetBatchMemberOwnership(w, r, batchId)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CreateBatchOwnerGrant operation middleware
+func (siw *ServerInterfaceWrapper) CreateBatchOwnerGrant(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "batchId" -------------
+	var batchId BatchId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "batchId", r.PathValue("batchId"), &batchId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "batchId", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params CreateBatchOwnerGrantParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "X-CSRF-Token" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-CSRF-Token")]; found {
+		var XCSRFToken CsrfHeader
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-CSRF-Token", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-CSRF-Token", valueList[0], &XCSRFToken, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-CSRF-Token", Err: err})
+			return
+		}
+
+		params.XCSRFToken = XCSRFToken
+
+	} else {
+		err := fmt.Errorf("Header parameter X-CSRF-Token is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "X-CSRF-Token", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CreateBatchOwnerGrant(w, r, batchId, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CancelPendingBatchOwnerGrants operation middleware
+func (siw *ServerInterfaceWrapper) CancelPendingBatchOwnerGrants(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "batchId" -------------
+	var batchId BatchId
+
+	err = runtime.BindStyledParameterWithOptions("simple", "batchId", r.PathValue("batchId"), &batchId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "batchId", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params CancelPendingBatchOwnerGrantsParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "X-CSRF-Token" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-CSRF-Token")]; found {
+		var XCSRFToken CsrfHeader
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-CSRF-Token", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-CSRF-Token", valueList[0], &XCSRFToken, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-CSRF-Token", Err: err})
+			return
+		}
+
+		params.XCSRFToken = XCSRFToken
+
+	} else {
+		err := fmt.Errorf("Header parameter X-CSRF-Token is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "X-CSRF-Token", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CancelPendingBatchOwnerGrants(w, r, batchId, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -13000,6 +13526,19 @@ func (siw *ServerInterfaceWrapper) ListTargetAccounts(w http.ResponseWriter, r *
 		return
 	}
 
+	// ------------- Optional query parameter "invitation_available" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "invitation_available", r.URL.Query(), &params.InvitationAvailable, runtime.BindQueryParameterOptions{Type: "boolean", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "invitation_available"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "invitation_available", Err: err})
+		}
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.ListTargetAccounts(w, r, params)
 	}))
@@ -14146,6 +14685,11 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/owner/v1/operation-draft", wrapper.GetOperationDraft)
 	m.HandleFunc(http.MethodPatch+" "+options.BaseURL+"/api/owner/v1/operation-draft", wrapper.ChangeOperationDraft)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/owner/v1/operation-draft", wrapper.StartOperationDraft)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/owner/v1/batches/{batchId}/accept-invitations", wrapper.AcceptBatchInvitations)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/owner/v1/batches/{batchId}/member-ownership", wrapper.GetBatchMemberOwnership)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/owner/v1/batches/{batchId}/accounts/{accountId}/logs", wrapper.GetBatchAccountLogs)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/owner/v1/batches/{batchId}/owner-grants/cancel-pending", wrapper.CancelPendingBatchOwnerGrants)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/owner/v1/batches/{batchId}/owner-grants", wrapper.CreateBatchOwnerGrant)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/owner/v1/operation-draft/prepare", wrapper.PrepareOperationDraft)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/owner/v1/expiry-rotation/previews", wrapper.PreviewExpiryRotation)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/owner/v1/expiry-rotation/previews/latest", wrapper.GetLatestExpiryRotationPreview)

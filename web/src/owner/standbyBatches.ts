@@ -7,7 +7,7 @@ const api = createClient<paths>({ baseUrl: '', credentials: 'include' });
 export type Batch = components['schemas']['StandbyChildBatch'];
 export type Selection = components['schemas']['StandbyChildSelection'];
 export type Scope = components['schemas']['StandbyChildSelectionRequest']['scope'];
-export type BatchAccountFilters = Pick<components['schemas']['StandbyChildSelectionRequest'], 'domain' | 'probeStatus' | 'membershipStatus' | 'excludeBatchId' | 'batchId'>;
+export type BatchAccountFilters = Pick<components['schemas']['StandbyChildSelectionRequest'], 'domain' | 'probeStatus' | 'membershipStatus' | 'excludeBatchId' | 'batchId' | 'invitationAvailable'>;
 
 function result<T>(response: { data?: T; error?: unknown; response: Response }): T {
   if (response.error || response.data === undefined) throw new OwnerApiError(response.response.status, response.error);
@@ -25,7 +25,7 @@ export const standbyApi = {
     }));
   },
   async preview(scope: Scope, accountIds: string[], search: string, batchId?: string, filters?: BatchAccountFilters, signal?: AbortSignal): Promise<Selection> {
-    const body = { ...standbySelectionRequest(scope, new Set(accountIds), search, batchId), ...(scope === 'filtered' ? filters : {}) };
+    const body = { ...standbySelectionRequest(scope, new Set(accountIds), search, batchId), ...(scope === 'filtered' ? filters : {}), ...(filters?.invitationAvailable ? { invitationAvailable: true } : {}) };
     return result(await api.POST('/api/owner/v1/standby-child-batches/selection', { ...(signal ? { signal } : {}), params: { header: await mutationHeaders() }, body }));
   },
   async save(name: string, selection: Selection, batch?: Batch, action: 'add' | 'remove' = 'add'): Promise<Batch> {

@@ -106,8 +106,12 @@ func NormalizeDiagnostic(value string) string {
 	switch value {
 	case "", "available", "credential_invalid", "account_problem", "definitely_unavailable", "transient_failure", "unknown", "account_deactivated", "auth_error", "deactivated_workspace", "domain_restricted", "invalid_request", "rate_limit", "token_invalidated", "workspace_not_found", "upstream_other",
 		"transport_failure", "incomplete_response", "invalid_response", "request_invalid", "preflight_transport_failure", "platform_configuration_invalid", "platform_credential_unavailable",
-		"join_request_failed", "join_request_rejected", "accept_uncertain", "membership_unknown", "incomplete_membership_fact", "member_not_confirmed", "member_confirmed", "oauth_generation_failed", "oauth_probe_failed", "seat_type_mismatch", "invitation_unconfirmed", "invitation_rejected", "workspace_subscription_delinquent", "workspace_authority_changed", "premium_capacity_unknown", "premium_capacity_exceeded",
+		"join_request_failed", "join_request_rejected", "accept_uncertain", "membership_unknown", "incomplete_membership_fact", "member_not_confirmed", "member_confirmed", "oauth_generation_failed", "oauth_probe_failed", "seat_type_mismatch", "invitation_unconfirmed", "invitation_rejected", "workspace_subscription_delinquent", "workspace_authority_changed", "premium_capacity_unknown", "premium_capacity_exceeded", "seat_capacity_unknown", "seat_capacity_exceeded",
 		"remove_confirmed", "remove_rejected", "remove_retry_scheduled", "remove_attempts_exhausted", "remove_transport_unknown", "membership_snapshot_incomplete", "owner_missing", "target_is_owner", "target_identity_ambiguous", "reconciled_present",
+		"recipient_login_failed", "recipient_login_timeout", "recipient_identity_mismatch", "invitation_accept_rejected", "invitation_accept_unconfirmed",
+		"recipient_logging_in", "recipient_requesting_join", "recipient_accepting_invitation", "recipient_login_invalid_credentials", "recipient_login_missing_credentials", "recipient_login_browser_challenge",
+		"invitation_confirming", "invitation_accept_confirming", "invitation_retrying", "recipient_login_retrying",
+		"invitation_accept_unsent",
 		"proxy_egress_drift", "proxy_capacity_exhausted", "attempts_exhausted", "lease_lost", "publication_fenced", "reconcile_absent", "reconciliation_attempts_exhausted", "platform_unknown":
 		return value
 	default:

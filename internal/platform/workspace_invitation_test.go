@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,39 @@ import (
 type invitationTransport func(*http.Request) (*http.Response, error)
 
 func (f invitationTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestOrdinaryInvitationUsesOrdinaryCapacityAndPayload(t *testing.T) {
+	posts := 0
+	transport := invitationTransport(func(req *http.Request) (*http.Response, error) {
+		body := `{"total":0,"limit":100,"offset":0,"items":[]}`
+		switch {
+		case req.Method == http.MethodPost:
+			var payload struct {
+				SeatType string `json:"seat_type"`
+			}
+			if json.NewDecoder(req.Body).Decode(&payload) != nil || payload.SeatType != "default" {
+				t.Fatal("普通邀请必须发送 default 席位类型")
+			}
+			posts++
+			body = `{"account_invites":[]}`
+		case req.URL.Path == "/backend-api/subscriptions":
+			body = `{"active_until":"2027-11-02T00:00:00Z","seats_in_use":1,"seats_entitled":5,"seat_capacity":[{"type":"default","paid":5},{"type":"prolite","paid":0}]}`
+		case strings.HasSuffix(req.URL.Path, "/seat_type_counts"):
+			body = `{"seat_type_counts":{"default":1,"prolite":0,"usage_based":0,"automation":0}}`
+		case strings.HasSuffix(req.URL.Path, "/invites") && posts > 0:
+			body = `{"total":1,"limit":100,"offset":0,"items":[{"email_address":"candidate@example.test","status":2,"seat_type":"default"}]}`
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})
+	result, err := (WorkspaceInvitation{Client: &http.Client{Transport: transport, Timeout: time.Second}, Access: selectedSession(), Workspace: "canonical-space", SeatType: "default"}).Send(t.Context(), "candidate@example.test")
+	if err != nil || !result.Success || !result.RequestSent || posts != 1 {
+		t.Fatalf("高级席位为零时，普通席位仍应可邀请: %+v %v", result, err)
+	}
+	capacity := InvitationCapacityForSeat(map[string]int{"default": 5, "prolite": 0}, map[string]int{"default": 1, "prolite": 0}, 3, "default")
+	if !capacity.Known || capacity.Remaining != 1 {
+		t.Fatalf("普通席位的待邀请账号必须保留占位: %+v", capacity)
+	}
+}
 
 func TestWorkspaceInvitationPreservesSubscriptionRejection(t *testing.T) {
 	for _, scenario := range []struct{ name, body, code string }{
@@ -109,7 +143,7 @@ func TestWorkspaceInvitationMembershipSeparatesPendingAndJoined(t *testing.T) {
 		{"pending premium", "", `{"email_address":"candidate@example.test","status":2,"seat_type":"prolite"}`, true, false, true, "prolite"},
 		{"pending ordinary", "", `{"email_address":"candidate@example.test","status":2,"seat_type":"default"}`, true, false, true, "default"},
 		{"joined premium", `{"id":"candidate","email":"candidate@example.test","role":"standard-user","seat_type":"prolite"}`, "", true, true, false, "prolite"},
-		{"conflicting records", `{"id":"candidate","email":"candidate@example.test","role":"standard-user","seat_type":"prolite"}`, `{"email_address":"candidate@example.test","status":2,"seat_type":"prolite"}`, false, true, false, "prolite"},
+		{"joined member with lingering invite", `{"id":"candidate","email":"candidate@example.test","role":"standard-user","seat_type":"prolite"}`, `{"email_address":"candidate@example.test","status":2,"seat_type":"prolite"}`, true, true, false, "prolite"},
 		{"absent", "", "", true, false, false, ""},
 		{"recipient email undisclosed", `{"id":"candidate","role":"standard-user","seat_type":"prolite"}`, "", true, true, false, "prolite"},
 		{"email without matching authenticated user", `{"id":"another-user","email":"candidate@example.test","role":"standard-user","seat_type":"prolite"}`, "", true, false, false, ""},
@@ -140,6 +174,22 @@ func TestWorkspaceInvitationMembershipSeparatesPendingAndJoined(t *testing.T) {
 				t.Fatal("seat class lost")
 			}
 		})
+	}
+}
+
+func TestWorkspaceMembershipConfirmsActualMemberWithoutReadingInvites(t *testing.T) {
+	calls := 0
+	transport := invitationTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/users") || r.Header.Get("Cache-Control") != "no-cache" {
+			t.Fatal("已核对到成员后不应再请求邀请列表或发送写入")
+		}
+		body := `{"total":1,"limit":100,"offset":0,"items":[{"id":"candidate","email":"candidate@example.test","role":"standard-user","seat_type":"default"}]}`
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	result, err := (WorkspaceInvitation{Client: &http.Client{Transport: transport}, Access: selectedSession(), Workspace: "canonical-space", RecipientSubject: "candidate", SeatType: "default"}).Membership(t.Context(), "candidate@example.test")
+	if err != nil || !result.Complete || !result.Present || calls != 1 {
+		t.Fatalf("成员确认不能依赖邀请列表：%+v %v calls=%d", result, err, calls)
 	}
 }
 

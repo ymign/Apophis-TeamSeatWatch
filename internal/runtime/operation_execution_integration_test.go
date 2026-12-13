@@ -53,7 +53,7 @@ func TestOperationPreparationAndExplicitLoginIntegration(t *testing.T) {
 		{`INSERT INTO tsw_mother_discoveries(mother_account_id,run_id,secret_revision,session_generation,status) VALUES($1,$2,1,$3,'discovered')`, []any{mother, run, generation}},
 		{`INSERT INTO tsw_mother_workspace_visibility(mother_account_id,workspace_id,run_id,access_status) VALUES($1,$2,$3,'readable')`, []any{mother, space, run}},
 		{`INSERT INTO tsw_selected_workspace_tokens(mother_account_id,workspace_id,discovery_run_id,session_generation,secret_revision,exchange_id,status,key_version,nonce,sealed_access,expires_at) VALUES($1,$2,$3,$4,1,$5,'ready',$6,$7,$8,$9)`, []any{mother, space, run, generation, exchange, key, nonce, sealed, access.ExpiresAt}},
-		{`INSERT INTO tsw_workspace_verifications(workspace_id,mother_account_id,discovery_run_id,session_generation,secret_revision,token_attempt,token_exchange_id,source,outcome,permission,completeness,observed_at,expires_at,active_until,seat_limit,member_count,pending_invite_count,seat_type_counts,seat_entitlements) VALUES($1,$2,$3,$4,1,1,$5,'injected_platform_reader','verified','read','complete',now(),now()+interval '1 day',now()+interval '30 days',20,1,0,'{"default":1,"prolite":0}','{"default":1,"prolite":200}')`, []any{space, mother, run, generation, exchange}},
+		{`INSERT INTO tsw_workspace_verifications(workspace_id,mother_account_id,discovery_run_id,session_generation,secret_revision,token_attempt,token_exchange_id,source,outcome,permission,completeness,observed_at,expires_at,active_until,seat_limit,member_count,pending_invite_count,seat_type_counts,seat_entitlements) VALUES($1,$2,$3,$4,1,1,$5,'injected_platform_reader','verified','read','complete',now(),now()+interval '1 day',now()+interval '30 days',200,1,0,'{"default":1,"prolite":0}','{"default":200,"prolite":200}')`, []any{space, mother, run, generation, exchange}},
 		{`INSERT INTO tsw_standby_child_batches(id,name) VALUES($1,'first')`, []any{batch}},
 		{`INSERT INTO tsw_target_accounts(id,identifier,identifier_hmac,identifier_key_version,display_label) VALUES($1,$2,$3,1,$2)`, []any{child, "one@fixture.test", bytes.Repeat([]byte{0x47}, 32)}},
 		{`INSERT INTO tsw_target_accounts(id,identifier,identifier_hmac,identifier_key_version,display_label) VALUES($1,$2,$3,1,$2)`, []any{other, "two@fixture.test", bytes.Repeat([]byte{0x48}, 32)}},
@@ -99,7 +99,7 @@ func TestOperationPreparationAndExplicitLoginIntegration(t *testing.T) {
 		handle(w, r)
 		return w
 	}
-	plan := map[string]any{"bindingId": binding, "expectedVersion": d.Version, "plannedAt": time.Now().Add(24 * time.Hour)}
+	plan := map[string]any{"bindingId": binding, "expectedVersion": d.Version}
 	prepare := func() *httptest.ResponseRecorder {
 		return request("POST", "/api/owner/v1/operation-draft/prepare", plan, func(w http.ResponseWriter, r *http.Request) {
 			h.PrepareOperationDraft(w, r, ownerapi.PrepareOperationDraftParams{})
@@ -140,6 +140,9 @@ func TestOperationPreparationAndExplicitLoginIntegration(t *testing.T) {
 	var prepared ownerapi.Batch
 	if err = json.Unmarshal(first.Body.Bytes(), &prepared); err != nil {
 		t.Fatal(err)
+	}
+	if prepared.PlannedAt != nil {
+		t.Fatal("未设置清退时间的操作不应生成虚构日期")
 	}
 	d = get()
 	if d.ExecutionBatchId == nil || *d.ExecutionBatchId != prepared.Id || prepared.SourceBatchName == nil || *prepared.SourceBatchName != "first" {
@@ -182,13 +185,13 @@ func TestOperationPreparationAndExplicitLoginIntegration(t *testing.T) {
 	}
 	operation, target, joinTask, lease := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	exec(`UPDATE tsw_batches SET status='joining',version=version+1 WHERE id=$1`, prepared.Id)
-	exec(`INSERT INTO tsw_operations(id,owner_id,workspace_id,batch_id,operation_type,idempotency_key,request_hash,input_snapshot,correlation_id) VALUES($1,$2,$3,$4,'join','operation-page-join',decode(repeat('11',32),'hex'),'{}','operation-page')`, operation, ownerID, space, prepared.Id)
+	exec(`INSERT INTO tsw_operations(id,owner_id,workspace_id,batch_id,operation_type,idempotency_key,request_hash,input_snapshot,correlation_id) VALUES($1,$2,$3,$4,'join','operation-page-join',decode(repeat('11',32),'hex'),'{"seat_type":"default"}','operation-page')`, operation, ownerID, space, prepared.Id)
 	exec(`INSERT INTO tsw_operation_targets(id,operation_id,target_account_id,ordinal) VALUES($1,$2,$3,1)`, target, operation, child)
 	exec(`INSERT INTO tsw_tasks(id,workspace_id,target_account_id,operation_target_id,task_type,dedupe_key,input_snapshot,correlation_id,status,lease_owner,lease_token,lease_expires_at,attempt_count) VALUES($1,$2,$3,$4,'join','operation-page-join','{}','operation-page','running','fixture',$5,now()+interval '10 minutes',1)`, joinTask, space, child, target, lease)
 	store := task.NewStore(pool, h.keyRing)
 	h.workspaceTasks = store
 	item := task.Task{ID: joinTask.String(), TaskType: "join", WorkspaceID: space.String(), TargetAccountID: child.String(), OperationTargetID: target.String(), LeaseToken: lease, AttemptNo: 1, CorrelationID: "operation-page"}
-	if err = store.FinishJoin(ctx, item, task.JoinTarget{OperationID: operation.String(), BatchID: prepared.Id.String(), WorkspaceID: space.String(), TargetID: child.String()}, "succeeded", "member_confirmed", "", "membership_verify", &platform.MembershipResult{Present: true, Complete: true, PlatformMemberID: "fixture-member", SeatType: "prolite"}); err != nil {
+	if err = store.FinishJoin(ctx, item, task.JoinTarget{OperationID: operation.String(), BatchID: prepared.Id.String(), WorkspaceID: space.String(), TargetID: child.String(), SeatType: "default"}, "succeeded", "member_confirmed", "", "membership_verify", &platform.MembershipResult{Present: true, Complete: true, PlatformMemberID: "fixture-member", SeatType: "default"}); err != nil {
 		t.Fatal(err)
 	}
 	pool.QueryRow(ctx, `SELECT count(*) FROM tsw_tasks WHERE task_type='oauth_generate'`).Scan(&count)

@@ -8,11 +8,15 @@ import (
 // Browser authorization can outlive one queue lease. Renew the same fence;
 // losing it cancels the in-flight grant before it can publish credentials.
 func (w *Worker) keepOAuthLease(ctx context.Context, item Task) (context.Context, func(), error) {
+	return w.keepTaskLease(ctx, item, 2*time.Minute)
+}
+
+func (w *Worker) keepTaskLease(ctx context.Context, item Task, budget time.Duration) (context.Context, func(), error) {
 	span := w.leaseDuration()
 	if err := w.Store.Renew(ctx, item.ID, item.LeaseToken, span); err != nil {
 		return nil, nil, err
 	}
-	bounded, timeout := context.WithTimeout(ctx, 2*time.Minute)
+	bounded, timeout := context.WithTimeout(ctx, budget)
 	active, cancel := context.WithCancelCause(bounded)
 	done := make(chan struct{})
 	go func() {

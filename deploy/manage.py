@@ -4,7 +4,6 @@
 import argparse
 import base64
 import datetime
-import fcntl
 import getpass
 import json
 import os
@@ -21,18 +20,25 @@ import time
 import urllib.error
 import urllib.request
 
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
+
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DATA = Path.home() / '.local/share/apophis-teamseatwatch'
+WINDOWS = os.name == 'nt'
+DEFAULT_DATA = (Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData/Local')) / 'Apophis-TeamSeatWatch'
+                if WINDOWS else Path.home() / '.local/share/apophis-teamseatwatch')
 
 
-def run(command, *, env=None, capture=False, output=None):
-    return subprocess.run(command, env=env, check=True, text=output is None,
+def run(command, *, env=None, capture=False, output=None, cwd=None, timeout=None):
+    return subprocess.run(command, env=env, cwd=cwd, timeout=timeout, check=True, text=output is None,
                           stdout=output or (subprocess.PIPE if capture else None),
                           stderr=subprocess.PIPE if capture else None)
 
 
 def write(path, text):
-    path.write_text(text)
+    path.write_text(text, encoding='utf-8', newline='\n')
     path.chmod(0o600)
 
 
@@ -40,45 +46,112 @@ def write_env(directory, name, values):
     write(directory / name, ''.join(f'{key}={value}\n' for key, value in values.items()))
 
 
-def certificates(directory):
+def make_directory(path, **kwargs):
+    # Windows 的 0700 会生成 Docker Desktop 无法读取的 ACL，使用父目录的继承权限。
+    path.mkdir(mode=0o777 if WINDOWS else 0o700, **kwargs)
+
+
+def check_docker(start_desktop=False):
+    if not shutil.which('docker'):
+        raise RuntimeError('未找到 Docker，请安装 Docker Desktop 并重新打开启动脚本。')
+    run(['docker', 'compose', 'version'], capture=True, timeout=15)
+
+    def engine():
+        try:
+            return run(['docker', 'info', '--format', '{{.OSType}}'], capture=True, timeout=5).stdout.strip()
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return None
+
+    kind = engine()
+    if kind is None and WINDOWS and start_desktop:
+        candidates = [Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'Docker/Docker/Docker Desktop.exe',
+                      Path(os.environ.get('LOCALAPPDATA', DEFAULT_DATA.parent)) / 'Programs/DockerDesktop/Docker Desktop.exe']
+        desktop = next((path for path in candidates if path.is_file()), None)
+        if desktop is not None:
+            print('正在启动或等待 Docker Desktop，最多等待约 120 秒……', flush=True)
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startup.wShowWindow = subprocess.SW_HIDE
+            subprocess.Popen([str(desktop)], startupinfo=startup)
+            deadline = time.monotonic() + 120
+            while kind is None and time.monotonic() < deadline:
+                time.sleep(2)
+                kind = engine()
+    if kind is None:
+        raise RuntimeError('Docker 引擎未就绪；请先让 Docker Desktop 完成启动，再重试。可运行 docker info 查看状态。')
+    if kind != 'linux':
+        raise RuntimeError('请将 Docker Desktop 切换为 Linux 容器模式。')
+
+
+def lock_installation(lock):
+    if WINDOWS:
+        lock.seek(0, os.SEEK_END)
+        if lock.tell() == 0:
+            lock.write(b'\0')
+            lock.flush()
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def certificates(directory, image):
+    # Windows 直接使用应用镜像内的 OpenSSL，无需在宿主机安装或经由 WSL 执行。
+    def openssl(*args):
+        if WINDOWS:
+            command = ['docker', 'run', '--rm', '--network', 'none', '--mount',
+                       f'type=bind,source={directory},target=/installation', '--workdir', '/installation',
+                       '--entrypoint', 'openssl', image]
+            run(command + list(args), capture=True)
+        else:
+            run(['openssl', *args], cwd=directory, capture=True)
+
+    def relative(path):
+        return path.relative_to(directory).as_posix()
+
     authority = directory / 'tls/authority'
-    authority.mkdir(parents=True, mode=0o700)
+    make_directory(authority, parents=True)
     ca, ca_key = authority / 'ca.crt', authority / 'ca.key'
-    run(['openssl', 'req', '-x509', '-newkey', 'rsa:3072', '-nodes', '-sha256',
-         '-days', '3650', '-keyout', str(ca_key), '-out', str(ca),
+    openssl('req', '-x509', '-newkey', 'rsa:3072', '-nodes', '-sha256',
+         '-days', '3650', '-keyout', relative(ca_key), '-out', relative(ca),
          '-subj', '/CN=TeamSeatWatch Local CA', '-addext', 'basicConstraints=critical,CA:TRUE',
-         '-addext', 'keyUsage=critical,keyCertSign,cRLSign'], capture=True)
+         '-addext', 'keyUsage=critical,keyCertSign,cRLSign')
     for role, name, cn, usage in [('control', 'server', 'localhost', 'serverAuth'),
                                   ('gateway', 'client', 'gateway', 'clientAuth'),
                                   ('web', 'localhost', 'localhost', 'serverAuth')]:
         folder = directory / 'tls' / role
-        folder.mkdir(mode=0o700)
+        make_directory(folder)
         extensions = ('basicConstraints=critical,CA:FALSE\n'
                       'keyUsage=critical,digitalSignature,keyEncipherment\n'
                       f'extendedKeyUsage={usage}\n')
         if role != 'gateway':
             extensions += 'subjectAltName=DNS:localhost,IP:127.0.0.1\n'
         write(folder / 'extensions.cnf', extensions)
-        run(['openssl', 'req', '-new', '-newkey', 'rsa:3072', '-nodes', '-keyout',
-             str(folder / f'{name}.key'), '-out', str(folder / f'{name}.csr'),
-             '-subj', f'/CN={cn}'], capture=True)
-        run(['openssl', 'x509', '-req', '-sha256', '-days', '365', '-in',
-             str(folder / f'{name}.csr'), '-CA', str(ca), '-CAkey', str(ca_key),
-             '-CAcreateserial', '-extfile', str(folder / 'extensions.cnf'),
-             '-out', str(folder / f'{name}.crt')], capture=True)
+        openssl('req', '-new', '-newkey', 'rsa:3072', '-nodes', '-keyout',
+             relative(folder / f'{name}.key'), '-out', relative(folder / f'{name}.csr'),
+             '-subj', f'/CN={cn}')
+        openssl('x509', '-req', '-sha256', '-days', '365', '-in',
+             relative(folder / f'{name}.csr'), '-CA', relative(ca), '-CAkey', relative(ca_key),
+             '-CAcreateserial', '-extfile', relative(folder / 'extensions.cnf'),
+             '-out', relative(folder / f'{name}.crt'))
         shutil.copyfile(ca, folder / 'ca.crt')
     for path in (directory / 'tls').rglob('*'):
         if path.is_file():
             path.chmod(0o600)
 
 
-def initialize(data, base):
+def initialize(data, base, image):
     install = data / 'installation'
     if install.exists():
         return json.loads((install / 'settings.json').read_text())
     # Publish a complete set atomically; interrupted generation cannot replace keys.
-    staging = Path(tempfile.mkdtemp(prefix='.setup-', dir=data))
-    settings = {'project': 'tsw-' + secrets.token_hex(5), 'port_base': base}
+    if WINDOWS:
+        staging = data / ('.setup-' + secrets.token_hex(8))
+        make_directory(staging)
+    else:
+        staging = Path(tempfile.mkdtemp(prefix='.setup-', dir=data))
+    settings = {'project': 'tsw-' + secrets.token_hex(5), 'port_base': base,
+                'deployment': 'desktop' if WINDOWS else 'host'}
     try:
         db_password = secrets.token_hex(24)
         database = {'TSW_DATABASE_URL':
@@ -105,7 +178,8 @@ def initialize(data, base):
                   'TSW_CONTROL_SERVER_NAME': 'localhost'})
         key = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip('=')
         write(staging / 'keyring.json', json.dumps({'current_version': 1, 'keys': {'1': key}})+'\n')
-        certificates(staging)
+        certificates(staging, image)
+        web_address = '0.0.0.0' if WINDOWS else '127.0.0.1'
         write(staging / 'nginx.conf', f'''events {{}}
 http {{
   access_log /dev/stdout;
@@ -116,7 +190,7 @@ http {{
   client_max_body_size 20m;
   proxy_read_timeout 300s;
   server {{
-    listen 127.0.0.1:{base+3} ssl;
+    listen {web_address}:{base+3} ssl;
     server_name localhost;
     location / {{
       proxy_pass http://127.0.0.1:{base};
@@ -125,7 +199,7 @@ http {{
     }}
   }}
   server {{
-    listen 127.0.0.1:{base+4} ssl;
+    listen {web_address}:{base+4} ssl;
     server_name localhost;
     location / {{
       proxy_pass http://127.0.0.1:{base+2};
@@ -146,10 +220,16 @@ http {{
 class Installation:
     def __init__(self, data, settings, image):
         self.data, self.settings = data, settings
-        self.env = {**os.environ, 'TSW_INSTALL_DIR': str(data / 'installation'),
-                    'TSW_DATABASE_PORT': str(settings['port_base'] + 5), 'TSW_IMAGE': image}
+        deployment = 'desktop' if WINDOWS else 'host'
+        if settings.get('deployment', 'host') != deployment:
+            raise RuntimeError('该资料目录使用了另一种部署方式，请为当前系统指定独立的 --data-dir。')
+        self.env = {**os.environ, 'TSW_INSTALL_DIR': (data / 'installation').as_posix(),
+                    'TSW_DATABASE_PORT': str(settings['port_base'] + 5), 'TSW_IMAGE': image,
+                    'TSW_OWNER_PORT': str(settings['port_base'] + 3),
+                    'TSW_REDEEM_PORT': str(settings['port_base'] + 4)}
+        compose_file = 'compose.desktop.yaml' if WINDOWS else 'compose.yaml'
         self.command = ['docker', 'compose', '--project-name', settings['project'],
-                        '--file', str(ROOT / 'deploy/compose.yaml')]
+                        '--file', str(ROOT / 'deploy' / compose_file)]
 
     def compose(self, *args, **kwargs):
         return run(self.command + list(args), env=kwargs.pop('env', self.env), **kwargs)
@@ -161,9 +241,9 @@ class Installation:
                             capture=True).stdout.strip()
 
     def set_password(self, role, username):
-        password = getpass.getpass('管理员密码 / Admin password (至少14字符 / min. 14 characters): ')
-        if len(password) < 14 or password != getpass.getpass('再次输入 / Repeat password: '):
-            raise RuntimeError('密码至少14字符，两次输入须一致 / Password must match and have at least 14 characters.')
+        password = getpass.getpass('管理员密码 / Admin password (至少12字符 / min. 12 characters): ')
+        if len(password) < 12 or password != getpass.getpass('再次输入 / Repeat password: '):
+            raise RuntimeError('密码至少12字符，两次输入须一致 / Password must match and have at least 12 characters.')
         env = {**self.env, 'TSW_OWNER_LOGIN': username, 'TSW_OWNER_PASSWORD': password}
         self.compose('run', '--rm', '--no-deps', '-e', 'TSW_OWNER_LOGIN', '-e',
                      'TSW_OWNER_PASSWORD', 'cli', role, env=env)
@@ -185,7 +265,7 @@ class Installation:
     def backup(self):
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
         folder = self.data / 'backups' / (stamp + '-' + secrets.token_hex(3))
-        folder.mkdir(parents=True, mode=0o700)
+        make_directory(folder, parents=True)
         with (folder / 'database.dump').open('xb') as handle:
             self.compose('exec', '-T', 'postgres', 'pg_dump', '-p', self.env['TSW_DATABASE_PORT'],
                          '-U', 'teamseatwatch', '-d', 'teamseatwatch', '--format=custom', output=handle)
@@ -198,37 +278,42 @@ class Installation:
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description='TeamSeatWatch 启动与维护 / Start and maintain TeamSeatWatch')
-    parser.add_argument('action', choices=['start', 'stop', 'status', 'logs', 'backup', 'reset-password'])
+    parser.add_argument('action', nargs='?', default='start', choices=['start', 'stop', 'status', 'logs', 'backup', 'reset-password'])
     parser.add_argument('--data-dir', type=Path, default=DEFAULT_DATA,
                         help='安装资料目录；同一安装始终使用同一路径 / Persistent installation directory')
     parser.add_argument('--port-base', type=int, default=None, help='首次安装的连续6个端口起点 / First of six ports')
     parser.add_argument('--image', default='apophis-teamseatwatch:local', help='Application image tag')
     parser.add_argument('--build', action='store_true', help='从当前源码重建镜像 / Rebuild from current source')
+    parser.add_argument('--check', action='store_true', help='只检查环境，不启动应用或 Docker Desktop')
     args = parser.parse_args()
-    if platform.system() != 'Linux' or platform.machine() not in ['x86_64', 'amd64']:
-        raise RuntimeError('此入口支持 Linux x86_64 / This installer supports Linux x86_64.')
-    for command in ['docker', 'openssl']:
+    if platform.system() not in ['Linux', 'Windows'] or platform.machine().lower() not in ['x86_64', 'amd64']:
+        raise RuntimeError('此入口支持 Windows x64 或 Linux x86_64。')
+    for command in (['docker'] if WINDOWS else ['docker', 'openssl']):
         if not shutil.which(command):
             raise RuntimeError(f'请先安装 / Install first: {command}')
-    run(['docker', 'compose', 'version'], capture=True)
+    check_docker(start_desktop=args.action == 'start' and not args.check)
+    if args.check:
+        print('环境检查通过；运行 start.bat 即可启动。' if WINDOWS else '环境检查通过。')
+        return
     data = args.data_dir.expanduser().resolve()
     if args.action != 'start' and not (data / 'installation/settings.json').exists():
         raise RuntimeError('此目录尚未安装，请先运行 start / Run start for this directory first.')
-    data.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (data / '.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    make_directory(data, parents=True, exist_ok=True)
+    with (data / '.lock').open('a+b') as lock:
+        lock_installation(lock)
         if args.port_base is not None and not 1024 <= args.port_base <= 65530:
             raise RuntimeError('port-base 范围 / Range: 1024–65530')
-        settings = initialize(data, args.port_base or 18440)
-        if args.port_base is not None and args.port_base != settings['port_base']:
-            raise RuntimeError('已有安装请沿用原端口 / Keep the existing installation ports.')
-        installation = Installation(data, settings, args.image)
         if args.action == 'start':
             exists = subprocess.run(['docker', 'image', 'inspect', args.image],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
             if args.build or not exists:
                 print('正在构建，首次运行需下载依赖 / Building; the first run downloads dependencies.', flush=True)
-                run(['docker', 'build', '--network=host', '--tag', args.image, str(ROOT)])
+                run(['docker', 'build', *([] if WINDOWS else ['--network=host']), '--tag', args.image, str(ROOT)])
+        settings = initialize(data, args.port_base or 18440, args.image)
+        if args.port_base is not None and args.port_base != settings['port_base']:
+            raise RuntimeError('已有安装请沿用原端口 / Keep the existing installation ports.')
+        installation = Installation(data, settings, args.image)
+        if args.action == 'start':
             installation.compose('up', '-d', '--wait', 'postgres')
             installation.compose('stop', 'https', 'gateway', 'control')
             installation.backup()
@@ -266,8 +351,10 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (RuntimeError, OSError, subprocess.CalledProcessError, ValueError) as error:
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
         print(f'操作未完成 / Incomplete: {error}', file=sys.stderr)
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            print(error.stderr.strip(), file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:
         print('\n已中止；安装资料保留，可再次运行 start / Interrupted; installation data is retained. Run start again.', file=sys.stderr)

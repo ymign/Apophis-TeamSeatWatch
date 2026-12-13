@@ -39,6 +39,10 @@ func premiumOperationFixture(t *testing.T) premiumFixture {
 }
 
 func premiumOperationFixtureWithCapacity(t *testing.T, opened, occupied, pending int) premiumFixture {
+	return operationFixtureWithSeatCapacity(t, "prolite", opened, occupied, pending)
+}
+
+func operationFixtureWithSeatCapacity(t *testing.T, seatType string, opened, occupied, pending int) premiumFixture {
 	t.Helper()
 	pool, h, _, session, csrf := childReviewFixture(t)
 	ctx := context.Background()
@@ -65,12 +69,16 @@ func premiumOperationFixtureWithCapacity(t *testing.T, opened, occupied, pending
 		t.Fatal(err)
 	}
 	exec(`INSERT INTO tsw_selected_workspace_tokens(mother_account_id,workspace_id,discovery_run_id,session_generation,secret_revision,exchange_id,status,key_version,nonce,sealed_access,expires_at) VALUES($1,$2,$3,$4,1,$5,'ready',$6,$7,$8,$9)`, f.mother, f.workspace, run, generation, exchange, key, nonce, sealed, time.Now().Add(30*time.Minute))
-	err = pool.QueryRow(ctx, `INSERT INTO tsw_workspace_verifications(workspace_id,mother_account_id,discovery_run_id,session_generation,secret_revision,token_attempt,token_exchange_id,source,outcome,permission,completeness,observed_at,expires_at,active_until,seat_limit,member_count,pending_invite_count,seat_type_counts,seat_entitlements) VALUES($1,$2,$3,$4,1,1,$5,'injected_platform_reader','verified','read','complete',now(),now()+interval '1 day',now()+interval '1 day',2,$6+2,$7,jsonb_build_object('default',2,'prolite',$6::int,'usage_based',0,'automation',0),jsonb_build_object('default',2,'prolite',$8::int)) RETURNING id`, f.workspace, f.mother, run, generation, exchange, occupied, pending, opened).Scan(&f.verification)
+	defaultPaid, defaultOccupied, premiumPaid, premiumOccupied := 2, 2, opened, occupied
+	if seatType == "default" {
+		defaultPaid, defaultOccupied, premiumPaid, premiumOccupied = opened, occupied, 0, 0
+	}
+	err = pool.QueryRow(ctx, `INSERT INTO tsw_workspace_verifications(workspace_id,mother_account_id,discovery_run_id,session_generation,secret_revision,token_attempt,token_exchange_id,source,outcome,permission,completeness,observed_at,expires_at,active_until,seat_limit,member_count,pending_invite_count,seat_type_counts,seat_entitlements) VALUES($1,$2,$3,$4,1,1,$5,'injected_platform_reader','verified','read','complete',now(),now()+interval '1 day',now()+interval '1 day',$6,$7,$8,jsonb_build_object('default',$9::int,'prolite',$10::int,'usage_based',0,'automation',0),jsonb_build_object('default',$6::int,'prolite',$11::int)) RETURNING id`, f.workspace, f.mother, run, generation, exchange, defaultPaid, defaultOccupied+premiumOccupied, pending, defaultOccupied, premiumOccupied, premiumPaid).Scan(&f.verification)
 	if err != nil {
 		t.Fatal(err)
 	}
-	exec(`INSERT INTO tsw_workspace_verification_entries(verification_id,kind,identifier,identifier_hmac,identifier_key_version,status,role,platform_member_id,seat_type) SELECT $1,'member',CASE n WHEN 1 THEN 'mother@premium.test' ELSE 'member'||n||'@premium.test' END,digest('member'||n,'sha256'),1,'listed',CASE n WHEN 1 THEN 'account-owner' ELSE 'standard-user' END,'member-'||n,CASE WHEN n<=2 THEN 'default' ELSE 'prolite' END FROM generate_series(1,$2::int+2) n`, f.verification, occupied)
-	exec(`INSERT INTO tsw_workspace_verification_entries(verification_id,kind,identifier,identifier_hmac,identifier_key_version,status,seat_type) SELECT $1,'pending_invite','invite'||n||'@premium.test',digest('invite'||n,'sha256'),1,'pending','prolite' FROM generate_series(1,$2::int) n`, f.verification, pending)
+	exec(`INSERT INTO tsw_workspace_verification_entries(verification_id,kind,identifier,identifier_hmac,identifier_key_version,status,role,platform_member_id,seat_type) SELECT $1,'member',CASE n WHEN 1 THEN 'mother@premium.test' ELSE 'member'||n||'@premium.test' END,digest('member'||n,'sha256'),1,'listed',CASE n WHEN 1 THEN 'account-owner' ELSE 'standard-user' END,'member-'||n,CASE WHEN n<=$3::int THEN 'default' ELSE 'prolite' END FROM generate_series(1,$2::int) n`, f.verification, defaultOccupied+premiumOccupied, defaultOccupied)
+	exec(`INSERT INTO tsw_workspace_verification_entries(verification_id,kind,identifier,identifier_hmac,identifier_key_version,status,seat_type) SELECT $1,'pending_invite','invite'||n||'@premium.test',digest('invite'||n,'sha256'),1,'pending',$3 FROM generate_series(1,$2::int) n`, f.verification, pending, seatType)
 	password, err := targetdomain.SealMaterial("password", h.keyRing)
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +89,7 @@ func premiumOperationFixtureWithCapacity(t *testing.T, opened, occupied, pending
 	}
 	exec(`INSERT INTO tsw_target_accounts(id,identifier,identifier_hmac,identifier_key_version,display_label) VALUES($1,'candidate@premium.test',decode(repeat('b1',32),'hex'),1,'candidate')`, f.target)
 	exec(`INSERT INTO tsw_target_credentials(target_account_id,password_secret,totp_secret,material_status,materials_sealed) VALUES($1,$2,$3,'complete',true)`, f.target, password, totp)
-	exec(`INSERT INTO tsw_batches(id,binding_id,sequence_no,status,planned_at) VALUES($1,$2,1,'planned',now()+interval '1 day')`, f.batch, binding)
+	exec(`INSERT INTO tsw_batches(id,binding_id,sequence_no,status,planned_at,invitation_seat_type) VALUES($1,$2,1,'planned',now()+interval '1 day',$3)`, f.batch, binding, seatType)
 	exec(`INSERT INTO tsw_batch_targets(batch_id,target_account_id,ordinal) VALUES($1,$2,1)`, f.batch, f.target)
 	h.selectedWorkspaceReader = &selectedFixture{}
 	return f
@@ -184,9 +192,17 @@ func (f operationOAuthFixture) CheckDeliveryLiveness(context.Context, string, st
 }
 
 func TestOperationInvitationThenWorkspaceOAuth(t *testing.T) {
-	for _, scenario := range []string{"premium", "hidden-member", "wrong-workspace", "oauth-failed", "historical-marker", "wrong-account", "workspace-unavailable"} {
+	for _, scenario := range []string{"premium", "ordinary", "hidden-member", "wrong-workspace", "oauth-failed", "historical-marker", "wrong-account", "workspace-unavailable", "phone-required"} {
 		t.Run(scenario, func(t *testing.T) {
-			f := premiumOperationFixture(t)
+			seatType, ordinaryPaid := "prolite", 2
+			var f premiumFixture
+			if scenario == "ordinary" {
+				seatType, ordinaryPaid = "default", 3
+				f = operationFixtureWithSeatCapacity(t, "default", 3, 2, 0)
+				seatExec(t, f, `UPDATE tsw_batches SET planned_at=NULL WHERE id=$1`, f.batch)
+			} else {
+				f = premiumOperationFixture(t)
+			}
 			ctx := context.Background()
 			claims, _ := json.Marshal(map[string]any{"email": "candidate@premium.test", "exp": time.Now().Add(time.Hour).Unix(), "https://api.openai.com/auth": map[string]any{"client_id": "app_X8zY6vW2pQ9tR3dE7nK1jL5gH", "chatgpt_account_id": "child-personal", "chatgpt_user_id": "child-member", "chatgpt_plan_type": "free", "scp": strings.Fields("openid email profile offline_access model.request model.read organization.read organization.write"), "amr": []string{"urn:openai:amr:otp_totp"}}, "https://api.openai.com/mfa": map[string]any{"required": "yes"}})
 			childToken := "header." + base64.RawURLEncoding.EncodeToString(claims) + ".signature"
@@ -224,7 +240,7 @@ func TestOperationInvitationThenWorkspaceOAuth(t *testing.T) {
 				path := request.URL.Path
 				switch {
 				case request.Method == "GET" && path == "/backend-api/subscriptions":
-					body = `{"active_until":"2027-11-02T00:00:00Z","seats_in_use":2,"seats_entitled":202,"seat_capacity":[{"type":"default","paid":2},{"type":"prolite","paid":200}]}`
+					body = fmt.Sprintf(`{"active_until":"2027-11-02T00:00:00Z","seats_in_use":2,"seats_entitled":202,"seat_capacity":[{"type":"default","paid":%d},{"type":"prolite","paid":200}]}`, ordinaryPaid)
 				case request.Method == "GET" && strings.HasSuffix(path, "/seat_type_counts"):
 					body = `{"seat_type_counts":{"default":2,"prolite":0,"automation":0,"usage_based":0}}`
 				case request.Method == "GET" && path == "/backend-api/wham/usage":
@@ -241,7 +257,7 @@ func TestOperationInvitationThenWorkspaceOAuth(t *testing.T) {
 						if scenario == "hidden-member" {
 							items += `,{"id":"child-member","role":"standard-user","seat_type":"prolite"}`
 						} else {
-							items += `,{"id":"child-member","email":"candidate@premium.test","role":"standard-user","seat_type":"prolite"}`
+							items += fmt.Sprintf(`,{"id":"child-member","email":"candidate@premium.test","role":"standard-user","seat_type":%q}`, seatType)
 						}
 					}
 					body = fmt.Sprintf(`{"total":%d,"limit":100,"offset":0,"items":[%s]}`, total, items)
@@ -249,7 +265,7 @@ func TestOperationInvitationThenWorkspaceOAuth(t *testing.T) {
 					items := ""
 					total := 0
 					if invited && !loggedIn {
-						items = `{"email_address":"candidate@premium.test","status":2,"seat_type":"prolite"}`
+						items = fmt.Sprintf(`{"email_address":"candidate@premium.test","status":2,"seat_type":%q}`, seatType)
 						total = 1
 					}
 					body = fmt.Sprintf(`{"total":%d,"limit":100,"offset":0,"items":[%s]}`, total, items)
@@ -259,7 +275,7 @@ func TestOperationInvitationThenWorkspaceOAuth(t *testing.T) {
 						t.Fatal("invitation did not use mother")
 					}
 					var payload map[string]any
-					if json.NewDecoder(request.Body).Decode(&payload) != nil || payload["seat_type"] != "prolite" {
+					if json.NewDecoder(request.Body).Decode(&payload) != nil || payload["seat_type"] != seatType {
 						t.Fatal("wrong invitation seat")
 					}
 					invited = true
@@ -290,6 +306,9 @@ func TestOperationInvitationThenWorkspaceOAuth(t *testing.T) {
 					}
 					if scenario == "workspace-unavailable" {
 						return platform.DeliveryCredentialSet{}, &platform.OAuthFailure{Code: "oauth_workspace_unavailable", HTTPStatus: 401}
+					}
+					if scenario == "phone-required" {
+						return platform.DeliveryCredentialSet{}, platform.ErrOAuthPhoneVerificationRequired
 					}
 					if scenario == "oauth-failed" {
 						return platform.DeliveryCredentialSet{}, errors.New("simulated OAuth failure")
@@ -343,15 +362,19 @@ func TestOperationInvitationThenWorkspaceOAuth(t *testing.T) {
 				t.Fatal("duplicate OAuth job queued")
 			}
 			processed, oauthErr := worker.RunOnce(ctx)
-			if !processed || (oauthErr != nil && scenario != "oauth-failed" && scenario != "wrong-workspace" && scenario != "wrong-account" && scenario != "workspace-unavailable") {
+			if !processed || (oauthErr != nil && scenario != "oauth-failed" && scenario != "wrong-workspace" && scenario != "wrong-account" && scenario != "workspace-unavailable" && scenario != "phone-required") {
 				t.Fatalf("OAuth worker: %v %v", processed, oauthErr)
 			}
 			operation, err = f.h.joinOperationByBatch(httptest.NewRequest("GET", "/operation", nil), f.batch.String(), 1, 20)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if scenario == "workspace-unavailable" {
-				if operation.Targets[0].DiagnosticCode == nil || *operation.Targets[0].DiagnosticCode != "oauth_workspace_unavailable" {
+			if scenario == "workspace-unavailable" || scenario == "phone-required" {
+				wantCode := "oauth_workspace_unavailable"
+				if scenario == "phone-required" {
+					wantCode = "oauth_phone_verification_required"
+				}
+				if operation.Targets[0].DiagnosticCode == nil || *operation.Targets[0].DiagnosticCode != wantCode {
 					t.Fatal("API lost exact platform denial")
 				}
 				var followups int
@@ -360,7 +383,7 @@ func TestOperationInvitationThenWorkspaceOAuth(t *testing.T) {
 					t.Fatal("definite OAuth rejection queued unnecessary member reconciliation")
 				}
 			}
-			success := scenario == "premium" || scenario == "hidden-member" || scenario == "historical-marker"
+			success := scenario == "premium" || scenario == "ordinary" || scenario == "hidden-member" || scenario == "historical-marker"
 			if grants != 1 || len(mutations) != 1 || childReads != 0 {
 				t.Fatalf("OAuth flow issued extra invitation/recipient API: grants=%d writes=%v", grants, mutations)
 			}

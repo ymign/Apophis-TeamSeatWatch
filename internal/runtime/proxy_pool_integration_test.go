@@ -100,7 +100,9 @@ func TestProxyPoolIntegrationPageConfigurationLifecycle(t *testing.T) {
 	if !bytes.Contains(encoded, []byte(`"nodes":[]`)) || view.Total != 0 {
 		t.Fatalf("empty pool contract=%s", encoded)
 	}
-	if _, err := manager.Acquire(ctx); !errors.Is(err, egress.ErrLeaseExhausted) {
+	emptyCtx, stopEmpty := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer stopEmpty()
+	if _, err := manager.Acquire(emptyCtx); !errors.Is(err, egress.ErrLeaseExhausted) {
 		t.Fatalf("empty pool used a route: %v", err)
 	}
 	view, err = control.importNodes(ctx, ownerapi.ProxyNodeImportRequest{Proxies: []string{"  " + proxy.URL + "  ", proxy.URL}})
@@ -228,7 +230,9 @@ func TestProxyPoolIntegrationPageConfigurationLifecycle(t *testing.T) {
 	if _, err := restored.removeNode(ctx, view.Nodes[0].Id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := restarted.Acquire(ctx); !errors.Is(err, egress.ErrLeaseExhausted) {
+	removedCtx, stopRemoved := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer stopRemoved()
+	if _, err := restarted.Acquire(removedCtx); !errors.Is(err, egress.ErrLeaseExhausted) {
 		t.Fatalf("removed node remained available: %v", err)
 	}
 	// Paging and nil-manager settings use the same persisted API data, without network calls.
@@ -470,5 +474,80 @@ func TestProxyPoolIntegrationPageConfigurationLifecycle(t *testing.T) {
 			t.Fatalf("incomplete browser verification deleted or admitted a proxy: err=%v view=%+v", err, view)
 		}
 	})
-
+	t.Run("idle maintenance does not probe and business demand bounds the warm pool", func(t *testing.T) {
+		if _, err := pool.Exec(ctx, `DELETE FROM tsw_proxy_pool_nodes; DELETE FROM tsw_proxy_pool_sources; UPDATE tsw_proxy_pool_settings SET routing_mode='proxy_required',target_healthy=300,task_concurrency=3,probe_concurrency=5 WHERE id=true`); err != nil {
+			t.Fatal(err)
+		}
+		var probes atomic.Int32
+		gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/echo" {
+				encoded := strings.TrimPrefix(r.Header.Get("Proxy-Authorization"), "Basic ")
+				decoded, _ := base64.StdEncoding.DecodeString(encoded)
+				number, _ := strconv.Atoi(strings.SplitN(string(decoded), ":", 2)[0])
+				fmt.Fprintf(w, "8.8.4.%d", number+1)
+				return
+			}
+			probes.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer gateway.Close()
+		// 先保存十六个节点，再以全新的内存池模拟重启。
+		saved := newProxyControl(pool, ring, newManager())
+		proxies := []string{}
+		for index := 0; index < 16; index++ {
+			address, _ := url.Parse(gateway.URL)
+			address.User = url.UserPassword(strconv.Itoa(index), "fixture")
+			proxies = append(proxies, address.String())
+		}
+		if _, err := saved.importNodes(ctx, ownerapi.ProxyNodeImportRequest{Proxies: proxies}); err != nil {
+			t.Fatal(err)
+		}
+		manager := newManager()
+		background := newProxyControl(pool, ring, manager)
+		if err := background.restoreSettings(ctx); err != nil {
+			t.Fatal(err)
+		}
+		probes.Store(0)
+		if _, err := background.maintainBackground(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+		if probes.Load() != 2 || manager.Status().UniqueExitCount != 2 || !manager.LastDemandAt().IsZero() {
+			t.Fatal("启动应只预热两个已验证出口，预热不能冒充业务需求")
+		}
+		if _, err := pool.Exec(ctx, `UPDATE tsw_proxy_pool_nodes SET checked_at=now()-interval '6 minutes'`); err != nil {
+			t.Fatal(err)
+		}
+		for count := 0; count < 3; count++ {
+			background.notify()
+			if _, err := background.maintainBackground(ctx, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if probes.Load() != 2 {
+			t.Fatal("空闲定时或补池通知不应启动浏览器探测")
+		}
+		lease, err := manager.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Release()
+		if _, err := background.maintainBackground(ctx, false); err != nil {
+			t.Fatal(err)
+		}
+		if probes.Load() != 8 || manager.Status().UniqueExitCount != 6 {
+			t.Fatalf("业务预备池应按两倍并发限制：探测=%d，可用=%d", probes.Load(), manager.Status().UniqueExitCount)
+		}
+		if err := lease.Remeasure(ctx); err != nil {
+			t.Fatal("后台调整不能中断已领取的连接", err)
+		}
+		if _, err := background.maintainBackground(ctx, false); err != nil || probes.Load() != 8 {
+			t.Fatal("新鲜的预备连接不应反复探测")
+		}
+		if _, err := background.synchronize(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := background.maintainBackground(ctx, false); err != nil || manager.Status().UniqueExitCount != 16 {
+			t.Fatal("手动同步仍应按完整配置处理节点")
+		}
+	})
 }

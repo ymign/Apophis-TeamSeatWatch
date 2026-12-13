@@ -34,6 +34,7 @@ type PersonalRefreshResult struct {
 type PersonalRefreshFailure struct {
 	Code       string `json:"code"`
 	HTTPStatus int    `json:"httpStatus,omitempty"`
+	Stage      string `json:"stage,omitempty"`
 }
 
 // PersonalSessionRefresher performs full password+TOTP authentication.
@@ -83,6 +84,11 @@ func (UnavailablePersonalRefresh) RefreshPersonal(context.Context, MotherMateria
 
 func ValidatePersonalRefresh(result PersonalRefreshResult, now time.Time) bool {
 	if result.Failure != nil {
+		switch result.Failure.Stage {
+		case "", "connection", "browser_initialization", "login_entry", "password", "two_factor", "session_confirmation":
+		default:
+			return false
+		}
 		if result.Status != "refresh_failed" || result.Failure.HTTPStatus != 0 && (result.Failure.HTTPStatus < 100 || result.Failure.HTTPStatus > 599) {
 			return false
 		}

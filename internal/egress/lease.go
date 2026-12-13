@@ -63,6 +63,22 @@ func (l *Lease) VerifiedAt() time.Time {
 func (l *Lease) Fingerprint() [32]byte { return l.fingerprint }
 func (l *Lease) Candidate() Candidate  { return l.candidate }
 
+// Backoff 暂停当前节点的后续领取，已领取的连接仍保持原出口。
+func (l *Lease) Backoff(duration time.Duration) {
+	if l == nil || l.manager == nil || l.mode != ModeRequired || duration <= 0 {
+		return
+	}
+	l.manager.mu.Lock()
+	defer l.manager.mu.Unlock()
+	if l.manager.cooldownUntil == nil {
+		l.manager.cooldownUntil = make(map[string]time.Time)
+	}
+	until := time.Now().Add(duration)
+	if until.After(l.manager.cooldownUntil[l.candidate.ID]) {
+		l.manager.cooldownUntil[l.candidate.ID] = until
+	}
+}
+
 // Release returns shared business capacity exactly once. Direct leases own no fingerprint.
 func (l *Lease) Release() {
 	l.mu.Lock()
@@ -118,13 +134,14 @@ func (l *Lease) Remeasure(ctx context.Context) error {
 
 // LeaseManager provides the ADR-0004 in-process exclusion boundary for a single worker.
 type LeaseManager struct {
-	router       *Router
-	mu           sync.Mutex
-	candidates   []Candidate
-	active       map[[32]byte]Candidate
-	quarantined  map[string]time.Time
-	mode         Mode
-	directActive int
+	router        *Router
+	mu            sync.Mutex
+	candidates    []Candidate
+	active        map[[32]byte]Candidate
+	quarantined   map[string]time.Time
+	cooldownUntil map[string]time.Time
+	mode          Mode
+	directActive  int
 }
 
 // ReplaceAdmission replaces availability without changing active leases. Active
@@ -146,6 +163,28 @@ func (m *LeaseManager) ReplaceAdmission(admission Admission) {
 		}
 		m.candidates = append(m.candidates, candidate)
 	}
+}
+
+// 单个节点完成全部验证后即可加入可用集合；不会改变已占用的连接。
+func (m *LeaseManager) AddCandidate(candidate Candidate) {
+	if m == nil || m.router.config.Mode != ModeRequired {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if quarantined, ok := m.quarantined[candidate.ID]; ok {
+		if !candidate.VerifiedAt.After(quarantined) {
+			return
+		}
+		delete(m.quarantined, candidate.ID)
+	}
+	for index, current := range m.candidates {
+		if current.ID == candidate.ID || current.Fingerprint == candidate.Fingerprint {
+			m.candidates[index] = candidate
+			return
+		}
+	}
+	m.candidates = append(m.candidates, candidate)
 }
 
 func NewLeaseManager(router *Router, admission Admission) (*LeaseManager, error) {
@@ -185,6 +224,10 @@ func (m *LeaseManager) acquire(ctx context.Context, limit int) (*Lease, error) {
 		var selected *Candidate
 		for index := range m.candidates {
 			candidate := m.candidates[index]
+			if until := m.cooldownUntil[candidate.ID]; until.After(time.Now()) {
+				continue
+			}
+			delete(m.cooldownUntil, candidate.ID)
 			if !candidate.endpoint.StableUntil.IsZero() && time.Until(candidate.endpoint.StableUntil) < stableWindow(ctx) {
 				continue
 			}
@@ -307,6 +350,7 @@ func (m *LeaseManager) RemoveIdleNode(id string, remove func() error) error {
 		return err
 	}
 	delete(m.quarantined, id)
+	delete(m.cooldownUntil, id)
 	kept := m.candidates[:0]
 	for _, candidate := range m.candidates {
 		if candidate.ID != id {

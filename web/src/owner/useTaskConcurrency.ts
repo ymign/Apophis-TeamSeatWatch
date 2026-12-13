@@ -5,9 +5,9 @@ import type { paths } from '../generated/owner';
 const api = createClient<paths>({ baseUrl: '', credentials: 'include' });
 
 // Shared task controls read the same database ceiling as the runtime lease manager.
-export default function useTaskConcurrency(active: boolean) {
+export default function useTaskConcurrency(active: boolean, initialConcurrency = 1) {
 	const [limit, setLimit] = useState(1);
-	const [requested, setRequested] = useState(1);
+	const [requested, setRequested] = useState(initialConcurrency);
 	const [ready, setReady] = useState(false);
 	useEffect(() => {
 		if (!active) return;

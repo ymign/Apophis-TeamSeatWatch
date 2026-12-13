@@ -82,7 +82,7 @@ func (p *proxyControl) restoreSettings(ctx context.Context) error {
 	return nil
 }
 func (p *proxyControl) loop(ctx context.Context) {
-	_, _ = p.maintain(ctx)
+	_, _ = p.maintainBackground(ctx, true)
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -90,11 +90,41 @@ func (p *proxyControl) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_, _ = p.maintain(ctx)
+			_, _ = p.maintainBackground(ctx, false)
 		case <-p.wake:
-			_, _ = p.maintain(ctx)
+			_, _ = p.maintainBackground(ctx, false)
 		}
 	}
+}
+
+// 空闲时只清理过期记录，不反复启动浏览器。启动预热两个出口；有业务需求时按任务并发补充。
+func (p *proxyControl) maintainBackground(ctx context.Context, warmup bool) (ownerapi.ProxyPool, error) {
+	p.refresh.Lock()
+	defer p.refresh.Unlock()
+	if p.force.Swap(false) {
+		return p.maintainLocked(ctx, true)
+	}
+	if err := p.retireLocked(ctx); err != nil {
+		return ownerapi.ProxyPool{}, err
+	}
+	if p.egress == nil || p.egress.Status().Policy == egress.ModeDirect {
+		return p.view(ctx)
+	}
+	if !warmup && p.egress.ActiveCount() == 0 && time.Since(p.egress.LastDemandAt()) > time.Minute {
+		return p.view(ctx)
+	}
+	var target, probe, task int
+	if err := p.pool.QueryRow(ctx, `SELECT target_healthy,probe_concurrency,task_concurrency FROM tsw_proxy_pool_settings WHERE id=true`).Scan(&target, &probe, &task); err != nil {
+		return ownerapi.ProxyPool{}, err
+	}
+	budget := min(target, max(2, task*2))
+	if warmup {
+		budget = min(budget, 2)
+	}
+	// 浏览器探测只使用一个后台槽位，显式的手动验证仍遵循用户配置的并发。
+	p.egress.SetProbeConcurrency(1)
+	defer p.egress.SetProbeConcurrency(probe)
+	return p.maintainWithBudgetLocked(ctx, false, budget)
 }
 func (p *proxyControl) maintain(ctx context.Context) (ownerapi.ProxyPool, error) {
 	p.refresh.Lock()
@@ -109,13 +139,17 @@ func (p *proxyControl) synchronize(ctx context.Context) (ownerapi.ProxyPool, err
 
 // Maintenance only probes pending or due records. It never extends session lifetimes.
 func (p *proxyControl) maintainLocked(ctx context.Context, force bool) (ownerapi.ProxyPool, error) {
+	return p.maintainWithBudgetLocked(ctx, force, 0)
+}
+
+func (p *proxyControl) maintainWithBudgetLocked(ctx context.Context, force bool, budget int) (ownerapi.ProxyPool, error) {
 	if err := p.retireLocked(ctx); err != nil {
 		return ownerapi.ProxyPool{}, err
 	}
 	if p.egress != nil && p.egress.Status().Policy == egress.ModeDirect {
 		return p.view(ctx)
 	}
-	if _, err := p.verifyLocked(ctx, false, ""); err != nil {
+	if _, err := p.verifyLimitedLocked(ctx, false, "", budget); err != nil {
 		return ownerapi.ProxyPool{}, err
 	}
 	sources, err := p.readSources(ctx)
@@ -146,7 +180,7 @@ func (p *proxyControl) maintainLocked(ctx context.Context, force bool) (ownerapi
 					return ownerapi.ProxyPool{}, saveErr
 				}
 			} else {
-				if _, err := p.verifyLocked(ctx, false, ""); err != nil {
+				if _, err := p.verifyLimitedLocked(ctx, false, "", budget); err != nil {
 					return ownerapi.ProxyPool{}, err
 				}
 			}
@@ -157,7 +191,11 @@ func (p *proxyControl) maintainLocked(ctx context.Context, force bool) (ownerapi
 	if err != nil {
 		return ownerapi.ProxyPool{}, err
 	}
-	deficit := max(0, view.TargetHealthy-view.HealthyCount)
+	target := view.TargetHealthy
+	if budget > 0 {
+		target = min(target, budget)
+	}
+	deficit := max(0, target-view.HealthyCount)
 	if deficit == 0 {
 		return view, nil
 	}
@@ -202,14 +240,14 @@ func (p *proxyControl) maintainLocked(ctx context.Context, force bool) (ownerapi
 		if err != nil {
 			return ownerapi.ProxyPool{}, err
 		}
-		view, err = p.verifyLocked(ctx, false, "")
+		view, err = p.verifyLimitedLocked(ctx, false, "", budget)
 		if err != nil {
 			return ownerapi.ProxyPool{}, err
 		}
-		deficit = max(0, view.TargetHealthy-view.HealthyCount)
+		deficit = max(0, target-view.HealthyCount)
 	}
 	succeeded := max(0, view.HealthyCount-before)
-	if _, err := p.pool.Exec(ctx, `UPDATE tsw_proxy_pool_settings SET refill_requested=$1,refill_generated=$2,refill_succeeded=$3,last_refill_at=now() WHERE id=true`, max(0, view.TargetHealthy-before), generated, succeeded); err != nil {
+	if _, err := p.pool.Exec(ctx, `UPDATE tsw_proxy_pool_settings SET refill_requested=$1,refill_generated=$2,refill_succeeded=$3,last_refill_at=now() WHERE id=true`, max(0, target-before), generated, succeeded); err != nil {
 		return ownerapi.ProxyPool{}, err
 	}
 	message := ""
@@ -302,10 +340,14 @@ func (p *proxyControl) probeNode(ctx context.Context, id uuid.UUID) (ownerapi.Pr
 }
 
 func (p *proxyControl) verifyLocked(ctx context.Context, all bool, selected string) (ownerapi.ProxyPool, error) {
+	return p.verifyLimitedLocked(ctx, all, selected, 0)
+}
+
+func (p *proxyControl) verifyLimitedLocked(ctx context.Context, all bool, selected string, budget int) (ownerapi.ProxyPool, error) {
 	if p.egress == nil {
 		return p.view(ctx)
 	}
-	rows, err := p.pool.Query(ctx, `SELECT n.id,n.endpoint_key_version,n.endpoint_nonce,n.endpoint_ciphertext,n.stable_until,n.session_type,n.state,n.checked_at FROM tsw_proxy_pool_nodes n LEFT JOIN tsw_proxy_pool_sources s ON s.id=n.source_id WHERE NOT n.retired AND (n.stable_until IS NULL OR n.stable_until>now()+interval '2 minutes') AND (n.source_id IS NULL OR s.enabled) ORDER BY n.created_at,n.id`)
+	rows, err := p.pool.Query(ctx, `SELECT n.id,n.endpoint_key_version,n.endpoint_nonce,n.endpoint_ciphertext,n.stable_until,n.session_type,n.state,n.checked_at FROM tsw_proxy_pool_nodes n LEFT JOIN tsw_proxy_pool_sources s ON s.id=n.source_id WHERE NOT n.retired AND (n.stable_until IS NULL OR n.stable_until>now()+interval '2 minutes') AND (n.source_id IS NULL OR s.enabled) ORDER BY CASE WHEN $1>0 AND n.state='healthy' THEN 0 ELSE 1 END,n.created_at,n.id`, budget)
 	if err != nil {
 		return ownerapi.ProxyPool{}, err
 	}
@@ -324,6 +366,9 @@ func (p *proxyControl) verifyLocked(ctx context.Context, all bool, selected stri
 		}
 		due := all || id.String() == selected || ((state == "pending" || state == "isolated") && (checked == nil || time.Since(*checked) >= time.Minute)) || (state == "healthy" && (checked == nil || time.Since(*checked) >= 5*time.Minute))
 		if !due && state != "healthy" {
+			continue
+		}
+		if budget > 0 && len(endpoints) >= budget {
 			continue
 		}
 		secret, err := auth.DecryptSecret(uint16(version), nonce, ciphertext, p.ring)

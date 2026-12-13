@@ -146,7 +146,7 @@ func TestPremiumSeatLimitConcurrentBatchesCannotShareFinalSeat(t *testing.T) {
 	other.target = uuid.New()
 	seatExec(t, f, `INSERT INTO tsw_target_accounts(id,identifier,identifier_hmac,identifier_key_version,display_label) VALUES($1,'other-capacity@example.test',digest('other-capacity@example.test','sha256'),1,'other')`, other.target)
 	seatExec(t, f, `INSERT INTO tsw_target_credentials(target_account_id,password_secret,totp_secret,material_status,materials_sealed) SELECT $1,password_secret,totp_secret,material_status,materials_sealed FROM tsw_target_credentials WHERE target_account_id=$2`, other.target, f.target)
-	seatExec(t, f, `INSERT INTO tsw_batches(id,binding_id,sequence_no,status,planned_at) SELECT $1,binding_id,2,'planned',planned_at FROM tsw_batches WHERE id=$2`, other.batch, f.batch)
+	seatExec(t, f, `INSERT INTO tsw_batches(id,binding_id,sequence_no,status,planned_at,invitation_seat_type) SELECT $1,binding_id,2,'planned',planned_at,invitation_seat_type FROM tsw_batches WHERE id=$2`, other.batch, f.batch)
 	seatExec(t, f, `INSERT INTO tsw_batch_targets(batch_id,target_account_id,ordinal) VALUES($1,$2,1)`, other.batch, other.target)
 	var wg sync.WaitGroup
 	responses := make(chan int, 2)

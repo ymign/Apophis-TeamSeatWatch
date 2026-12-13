@@ -22,6 +22,8 @@ export function operationActionFailure(problem: { status?: number | undefined; c
     invitation_incomplete: '尚无已确认邀请，请先发送邀请。',
     premium_capacity_exceeded: '高级席位已满，未发送的账号等待席位。',
     premium_capacity_unknown: '未获取高级席位开通数，请同步空间后继续邀请。',
+    seat_capacity_exceeded: '普通席位已满，未发送的账号等待席位。',
+    seat_capacity_unknown: '未获取普通席位开通数，请同步空间后继续邀请。',
     login_concurrency_frozen: '本轮 OAuth 登录仍在执行，请完成后再修改并发。',
     retry_not_available: '当前没有可安全重试的邀请，请查看原执行结果。',
     idempotency_conflict: '本次请求与已保存的操作范围不一致，请刷新核对。',
@@ -35,10 +37,14 @@ export function invitationBlockers(preview: JoinPreview | null) {
   if (!preview) return [];
   const blockers = new Map(preview.blockers.map(blocker => [blocker.code, blocker]));
   const waiting = preview.waitingSeatCount ?? 0;
-  if (waiting || blockers.has('premium_capacity_exceeded')) {
-    const reason = preview.availablePremiumSeats === 0 ? '高级席位已满' : '高级席位不足';
-    blockers.set('premium_capacity_exceeded', {
-      code: 'premium_capacity_exceeded',
+  const premium = preview.targetSeatType !== 'default';
+  const code = premium ? 'premium_capacity_exceeded' : 'seat_capacity_exceeded';
+  if (waiting || blockers.has(code)) {
+    const remaining = preview.seatCapacity?.remaining ?? preview.availablePremiumSeats;
+    const label = premium ? '高级席位' : '普通席位';
+    const reason = remaining === 0 ? `${label}已满` : `${label}不足`;
+    blockers.set(code, {
+      code,
       message: `${reason}${waiting ? `，${waiting} 个账号等待席位` : ''}`,
     });
   }

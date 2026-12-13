@@ -1,3 +1,4 @@
+import AccountWorkspaceAssignment from './AccountWorkspaceAssignment';
 import ActionNotice from '../shared/ActionNotice';
 import { ActionIcon, Box, Button, Checkbox, Group, Modal, Paper, ScrollArea, Select, Stack, Table, Text, TextInput, Title } from '@mantine/core';
 import { useRef, useState } from 'react';
@@ -75,13 +76,13 @@ export default function StandbyChildBatchesView({ active = true }: { active?: bo
         </Table> : <Table aria-busy={model.loading} highlightOnHover stickyHeader miw={940} className="account-table batch-account-table">
           <Table.Thead><Table.Tr>
             <Table.Th><Checkbox aria-label="选择本页" checked={allPage} indeterminate={!allPage && pageIds.some((id) => model.selected.has(id))} disabled={disabled || model.loading || !model.stable || pageIds.length === 0} onChange={() => model.toggle()} /></Table.Th>
-            <Table.Th className="account-identity-cell">账号</Table.Th><Table.Th>域名</Table.Th><Table.Th>AT</Table.Th><Table.Th>最近探测</Table.Th><Table.Th>探测时间</Table.Th>{!isMembers ? <Table.Th>当前批次</Table.Th> : null}
+            <Table.Th className="account-identity-cell">账号</Table.Th><Table.Th>域名</Table.Th><Table.Th>空间与执行批次</Table.Th><Table.Th>AT</Table.Th><Table.Th>最近探测</Table.Th><Table.Th>探测时间</Table.Th>{!isMembers ? <Table.Th>当前批次</Table.Th> : null}
           </Table.Tr></Table.Thead>
           <Table.Tbody>{model.accounts.map((item) => { const probe = latestProbe(item); return <Table.Tr key={item.id} data-selected={model.selected.has(item.id) || undefined}>
             <Table.Td><Checkbox aria-label={`选择 ${item.identifier}`} checked={model.selected.has(item.id)} disabled={disabled || model.loading || !model.stable} onChange={() => model.toggle(item.id)} /></Table.Td>
             <Table.Td className="account-identity-cell"><AccountIdentity identifier={item.identifier} /></Table.Td>
             <Table.Td><Text size="xs" className="account-domain">{item.identifier.split('@')[1] ?? '—'}</Text></Table.Td>
-            <Table.Td><StatusBadge label={!item.tokenStatus ? '—' : item.tokenStatus.hasAccessToken ? '有' : '无'} tone={item.tokenStatus?.hasAccessToken ? 'success' : 'gray'} /></Table.Td>
+            <Table.Td><AccountWorkspaceAssignment account={item} /></Table.Td><Table.Td><StatusBadge label={!item.tokenStatus ? '—' : item.tokenStatus.hasAccessToken ? '有' : '无'} tone={item.tokenStatus?.hasAccessToken ? 'success' : 'gray'} /></Table.Td>
             <Table.Td><StatusBadge label={probe.label} tone={probe.status === 'available' ? 'success' : probe.status === 'unprobed' ? 'gray' : probe.status === 'account_problem' || probe.status === 'definitely_unavailable' ? 'error' : 'warning'} /></Table.Td>
             <Table.Td>{probe.at ? <Timestamp value={probe.at} /> : '—'}</Table.Td>
             {!isMembers ? <Table.Td><Text size="sm" {...(!item.standbyBatch ? { c: 'dimmed' } : {})}>{item.standbyBatch?.name ?? '未分批'}</Text></Table.Td> : null}

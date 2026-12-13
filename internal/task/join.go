@@ -20,6 +20,10 @@ type JoinTarget struct {
 	MotherID                      string
 	SeatType                      string
 	OAuthAuthorized               bool
+	MembershipOnly                bool
+	RecipientRequestSent          bool
+	RecipientRequestConfirmed     bool
+	RecipientAcceptSent           bool
 	VerificationID                int64
 	PlatformWorkspace             string
 	PlatformSubjectID             string
@@ -47,18 +51,35 @@ func (s *Store) RecoverExpiredJoin(ctx context.Context) (bool, error) {
 	defer tx.Rollback(ctx)
 	var item Task
 	var operationID, batchID string
-	err = tx.QueryRow(ctx, `SELECT task.id,task.workspace_id,task.target_account_id,task.operation_target_id,task.correlation_id,task.attempt_count,target_result.operation_id,operation.batch_id
+	var safeToResume bool
+	err = tx.QueryRow(ctx, `SELECT task.id,task.workspace_id,task.target_account_id,task.operation_target_id,task.correlation_id,task.attempt_count,target_result.operation_id,operation.batch_id,
+ (NOT target_result.platform_request_may_have_reached AND NOT target_result.recipient_request_sent AND NOT target_result.recipient_accept_sent OR target_result.membership_only AND NOT target_result.recipient_accept_sent AND (NOT target_result.recipient_request_sent OR target_result.recipient_request_confirmed))
 		FROM tsw_tasks task
 		JOIN tsw_operation_targets target_result ON target_result.id=task.operation_target_id
 		JOIN tsw_operations operation ON operation.id=target_result.operation_id
 		WHERE task.task_type='join' AND task.status='running' AND task.lease_expires_at<=now()
 		ORDER BY task.lease_expires_at,task.created_at FOR UPDATE OF task,target_result SKIP LOCKED LIMIT 1`).Scan(
-		&item.ID, &item.WorkspaceID, &item.TargetAccountID, &item.OperationTargetID, &item.CorrelationID, &item.AttemptNo, &operationID, &batchID)
+		&item.ID, &item.WorkspaceID, &item.TargetAccountID, &item.OperationTargetID, &item.CorrelationID, &item.AttemptNo, &operationID, &batchID, &safeToResume)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if safeToResume && item.AttemptNo < joinConfirmationAttempts {
+		if _, err = tx.Exec(ctx, `UPDATE tsw_tasks SET status='retry_wait',max_attempts=GREATEST(max_attempts,6),available_at=now()+interval '2 seconds',lease_owner=NULL,lease_token=NULL,lease_expires_at=NULL,updated_at=now(),version=version+1 WHERE id=$1`, item.ID); err != nil {
+			return false, err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE tsw_operation_targets SET status='queued',diagnostic_code='invitation_retrying',completed_at=NULL,updated_at=now(),version=version+1 WHERE id=$1`, item.OperationTargetID); err != nil {
+			return false, err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE tsw_operations SET workspace_mutation_lease_owner=NULL,workspace_mutation_lease_token=NULL,workspace_mutation_lease_expires_at=NULL WHERE id=$1 AND workspace_mutation_lease_owner=$2`, operationID, item.ID); err != nil {
+			return false, err
+		}
+		if err = settleJoinAggregate(ctx, tx, operationID, batchID); err != nil {
+			return false, err
+		}
+		return true, tx.Commit(ctx)
 	}
 	if _, err = tx.Exec(ctx, `UPDATE tsw_tasks SET status='interrupted',lease_owner=NULL,lease_token=NULL,lease_expires_at=NULL,finished_at=now(),updated_at=now(),version=version+1 WHERE id=$1`, item.ID); err != nil {
 		return false, err
@@ -74,7 +95,7 @@ func (s *Store) RecoverExpiredJoin(ctx context.Context) (bool, error) {
 	}
 	var reconciliationID string
 	err = tx.QueryRow(ctx, `INSERT INTO tsw_tasks(operation_target_id,workspace_id,target_account_id,parent_task_id,task_type,dedupe_key,input_snapshot,correlation_id,max_attempts)
-		VALUES ($1,$2,$3,$4,'join_reconcile',$5,jsonb_build_object('operation_target_id',$7::text,'workspace_id',$8::text,'target_account_id',$9::text),$6,3)
+		VALUES ($1,$2,$3,$4,'join_reconcile',$5,jsonb_build_object('operation_target_id',$7::text,'workspace_id',$8::text,'target_account_id',$9::text),$6,6)
 		ON CONFLICT (task_type,dedupe_key) DO UPDATE SET updated_at=now() RETURNING id`, item.OperationTargetID, item.WorkspaceID, item.TargetAccountID, item.ID, "join-reconcile-recovery:"+item.ID, item.CorrelationID, item.OperationTargetID, item.WorkspaceID, item.TargetAccountID).Scan(&reconciliationID)
 	if err != nil {
 		return false, err
@@ -110,7 +131,7 @@ func (s *Store) EnqueueJoinReconciliation(ctx context.Context, batchID, idempote
 	var item Task
 	created := true
 	err = tx.QueryRow(ctx, `INSERT INTO tsw_tasks(operation_target_id,workspace_id,target_account_id,task_type,dedupe_key,input_snapshot,correlation_id,max_attempts)
-		VALUES ($1,$2,$3,'join_reconcile',$4,jsonb_build_object('operation_target_id',$6::text,'workspace_id',$7::text,'target_account_id',$8::text),$5,3)
+		VALUES ($1,$2,$3,'join_reconcile',$4,jsonb_build_object('operation_target_id',$6::text,'workspace_id',$7::text,'target_account_id',$8::text),$5,6)
 		ON CONFLICT (task_type,dedupe_key) DO NOTHING
 		RETURNING id,task_type,workspace_id,target_account_id,operation_target_id,dedupe_key,status,correlation_id,created_at,finished_at`, operationTargetID, workspaceID, targetID, dedupeKey, correlationID, operationTargetID, workspaceID, targetID).Scan(
 		&item.ID, &item.TaskType, &item.WorkspaceID, &item.TargetAccountID, &item.OperationTargetID, &item.DedupeKey, &item.Status, &item.CorrelationID, &item.CreatedAt, &item.FinishedAt)
@@ -143,7 +164,8 @@ func (s *Store) JoinTarget(ctx context.Context, item Task) (JoinTarget, error) {
 	err := s.pool.QueryRow(ctx, `
 		SELECT operation.id,batch.id,operation.workspace_id,task.target_account_id,
 			target.identifier,binding.mother_account_id,operation.input_snapshot->>'seat_type',(operation.input_snapshot->>'verification_id')::bigint,workspace.platform_workspace_id,
-			operation_target.platform_request_may_have_reached,COALESCE(operation_target.platform_request_stage,''),operation_target.platform_request_started_at,batch.login_started_at IS NOT NULL,operation_target.invitation_confirmed_at IS NOT NULL,COALESCE(credentials.platform_subject_id,'')
+			operation_target.platform_request_may_have_reached,COALESCE(operation_target.platform_request_stage,''),operation_target.platform_request_started_at,batch.login_started_at IS NOT NULL,operation_target.invitation_confirmed_at IS NOT NULL,COALESCE(operation_target.recipient_subject_id,credentials.platform_subject_id,''),
+ operation_target.membership_only,operation_target.recipient_request_sent,operation_target.recipient_accept_sent,operation_target.recipient_request_confirmed
 		FROM tsw_tasks task
 		JOIN tsw_operation_targets operation_target ON operation_target.id=task.operation_target_id
 		JOIN tsw_operations operation ON operation.id=operation_target.operation_id
@@ -155,12 +177,13 @@ func (s *Store) JoinTarget(ctx context.Context, item Task) (JoinTarget, error) {
 		WHERE task.id=$1 AND task.task_type IN ('join','join_reconcile')`, item.ID).Scan(
 		&target.OperationID, &target.BatchID, &target.WorkspaceID, &target.TargetID,
 		&target.TargetIdentifier, &target.MotherID, &target.SeatType, &target.VerificationID, &target.PlatformWorkspace,
-		&target.PlatformRequestMayHaveReached, &target.PlatformRequestStage, &target.PlatformRequestStartedAt, &target.OAuthAuthorized, &target.InvitationConfirmed, &target.PlatformSubjectID)
+		&target.PlatformRequestMayHaveReached, &target.PlatformRequestStage, &target.PlatformRequestStartedAt, &target.OAuthAuthorized, &target.InvitationConfirmed, &target.PlatformSubjectID,
+		&target.MembershipOnly, &target.RecipientRequestSent, &target.RecipientAcceptSent, &target.RecipientRequestConfirmed)
 	if err != nil {
 		return JoinTarget{}, err
 	}
-	if target.SeatType != "prolite" || target.VerificationID < 1 {
-		return JoinTarget{}, errors.New("premium operation evidence missing")
+	if !platform.ValidInvitationSeatType(target.SeatType) || target.VerificationID < 1 {
+		return JoinTarget{}, errors.New("invitation operation evidence missing")
 	}
 	return target, nil
 }
@@ -198,6 +221,10 @@ func (s *Store) MarkJoinSideEffectStarted(ctx context.Context, item Task, stage 
 }
 
 func (s *Store) RecordJoinStageResult(ctx context.Context, item Task, stage string, result platform.JoinAttemptResult) error {
+	return s.recordJoinStageResult(ctx, item, stage, result, 0)
+}
+
+func (s *Store) recordJoinStageResult(ctx context.Context, item Task, stage string, result platform.JoinAttemptResult, duration time.Duration) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -207,19 +234,30 @@ func (s *Store) RecordJoinStageResult(ctx context.Context, item Task, stage stri
 		return err
 	}
 	var current string
-	if err = tx.QueryRow(ctx, `SELECT platform_request_stage FROM tsw_operation_targets WHERE id=$1 FOR UPDATE`, item.OperationTargetID).Scan(&current); err != nil {
+	var recipientStage bool
+	if err = tx.QueryRow(ctx, `SELECT COALESCE(platform_request_stage,''),membership_only AND (($2='request_join' AND recipient_request_sent) OR ($2='accept_join' AND recipient_accept_sent)) FROM tsw_operation_targets WHERE id=$1 FOR UPDATE`, item.OperationTargetID, stage).Scan(&current, &recipientStage); err != nil {
 		return err
 	}
-	if current != stage {
+	if current != stage && !recipientStage {
 		return ErrLeaseLost
+	}
+	if stage == "send_invitation" && !result.Success && !result.RequestSent && !result.RequestMayHaveEffect {
+		if _, err = tx.Exec(ctx, `UPDATE tsw_operation_targets SET platform_request_may_have_reached=false,platform_request_stage=NULL,platform_request_started_at=NULL,updated_at=now(),version=version+1 WHERE id=$1 AND invitation_confirmed_at IS NULL`, item.OperationTargetID); err != nil {
+			return err
+		}
+	}
+	if recipientStage && stage == "request_join" && result.Success {
+		if _, err = tx.Exec(ctx, `UPDATE tsw_operation_targets SET recipient_request_confirmed=true,updated_at=now(),version=version+1 WHERE id=$1`, item.OperationTargetID); err != nil {
+			return err
+		}
 	}
 	outcome := audit.OutcomeFailed
 	if result.Success {
 		outcome = audit.OutcomeSucceeded
 	}
 	_, err = audit.Write(ctx, tx, audit.Event{Type: audit.JoinStageFinished, Actor: audit.ActorSystem, RetentionScopeID: item.WorkspaceID, EntityType: "operation_target", EntityID: item.OperationTargetID, Outcome: outcome, CorrelationID: item.CorrelationID,
-		Details:        audit.JoinStageDetails{Stage: stage, HTTPStatus: result.HTTPStatus, DiagnosticCode: platform.NormalizeDiagnostic(result.ErrorCode), Success: result.Success, RequestSent: result.RequestSent, RequestMayHaveEffect: result.RequestMayHaveEffect},
-		IdempotencyKey: item.OperationTargetID + ":join.stage:" + stage})
+		Details:        audit.JoinStageDetails{Stage: stage, HTTPStatus: result.HTTPStatus, DiagnosticCode: platform.NormalizeDiagnostic(result.ErrorCode), Success: result.Success, RequestSent: result.RequestSent, RequestMayHaveEffect: result.RequestMayHaveEffect, TaskID: item.ID, AttemptNo: item.AttemptNo, DurationMS: duration.Milliseconds()},
+		IdempotencyKey: item.ID + ":join.stage:" + stage + ":" + strconv.Itoa(item.AttemptNo)})
 	if err != nil {
 		return err
 	}
@@ -282,8 +320,8 @@ func (s *Store) FinishJoin(ctx context.Context, item Task, target JoinTarget, st
 }
 
 func (s *Store) finishJoin(ctx context.Context, item Task, target JoinTarget, status, outcomeCode, diagnosticCode, stage string, member *platform.MembershipResult, authorization *joinAuthorization) error {
-	if status == "succeeded" && (member == nil || !member.Complete || !member.Present || member.SeatType != "prolite" || member.PlatformMemberID == "") {
-		return errors.New("premium membership was not confirmed")
+	if status == "succeeded" && (member == nil || !member.Complete || !member.Present || member.SeatType != target.SeatType || member.PlatformMemberID == "") {
+		return errors.New("requested membership seat was not confirmed")
 	}
 	if status != "succeeded" && status != "failed" && status != "blocked" && status != "unknown" {
 		return errors.New("invalid join target status")
@@ -304,12 +342,12 @@ func (s *Store) finishJoin(ctx context.Context, item Task, target JoinTarget, st
 		if member != nil {
 			memberID = member.PlatformMemberID
 		}
-		err = tx.QueryRow(ctx, `INSERT INTO tsw_batch_memberships(batch_id,target_account_id,join_operation_target_id,platform_member_id,seat_type,joined_at) VALUES ($1,$2,$3,NULLIF($4,''),'prolite',now()) ON CONFLICT (batch_id,target_account_id) DO UPDATE SET updated_at=now() RETURNING id`, target.BatchID, target.TargetID, item.OperationTargetID, memberID).Scan(&membershipID)
+		err = tx.QueryRow(ctx, `INSERT INTO tsw_batch_memberships(batch_id,target_account_id,join_operation_target_id,platform_member_id,seat_type,joined_at) VALUES ($1,$2,$3,NULLIF($4,''),$5,now()) ON CONFLICT (batch_id,target_account_id) DO UPDATE SET updated_at=now() RETURNING id`, target.BatchID, target.TargetID, item.OperationTargetID, memberID, target.SeatType).Scan(&membershipID)
 		if err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, `UPDATE tsw_operation_targets SET target_account_id=NULL,membership_id=$2,status='succeeded',invitation_confirmed_at=COALESCE(invitation_confirmed_at,now()),outcome_code=$3,diagnostic_code=NULLIF($4,''),last_attempt_at=now(),completed_at=now(),updated_at=now(),version=version+1 WHERE id=$1`, item.OperationTargetID, membershipID, outcomeCode, diagnosticCode)
-		if err == nil {
+		if err == nil && !target.MembershipOnly {
 			err = EnsureDeliveryAssetTx(ctx, tx, membershipID)
 			if err == nil && authorization != nil {
 				err = s.publishJoinAuthorizationTx(ctx, tx, item, membershipID, *authorization)
@@ -324,7 +362,7 @@ func (s *Store) finishJoin(ctx context.Context, item Task, target JoinTarget, st
 	if err != nil {
 		return err
 	}
-	if stage == "send_invitation" && (diagnosticCode == "premium_capacity_exceeded" || diagnosticCode == "premium_capacity_unknown") {
+	if stage == "send_invitation" && (diagnosticCode == "premium_capacity_exceeded" || diagnosticCode == "premium_capacity_unknown" || diagnosticCode == "seat_capacity_exceeded" || diagnosticCode == "seat_capacity_unknown") {
 		_, err = tx.Exec(ctx, `UPDATE tsw_operation_targets SET status='blocked',platform_request_may_have_reached=false,platform_request_stage=NULL,platform_request_started_at=NULL WHERE id=$1`, item.OperationTargetID)
 		if err != nil {
 			return err
@@ -356,11 +394,23 @@ func (s *Store) finishJoin(ctx context.Context, item Task, target JoinTarget, st
 	if err != nil {
 		return err
 	}
-	if (status == "blocked" || status == "unknown") && stage != "egress_admission" && stage != "before_join_request" && !(stage == "oauth_login" && status == "blocked") {
+	if (status == "blocked" || status == "unknown") && stage != "egress_admission" && stage != "before_join_request" && !(stage == "oauth_login" && status == "blocked") && !(stage == "accept_invitation" && status == "blocked") {
 		var reconciliationID string
-		err = tx.QueryRow(ctx, `INSERT INTO tsw_tasks(operation_target_id,workspace_id,target_account_id,task_type,dedupe_key,input_snapshot,correlation_id,max_attempts) VALUES ($1,$2,$3,'join_reconcile',$4,jsonb_build_object('operation_target_id',$6::text,'workspace_id',$7::text,'target_account_id',$8::text),$5,3) ON CONFLICT (task_type,dedupe_key) DO UPDATE SET updated_at=now() RETURNING id`, item.OperationTargetID, target.WorkspaceID, target.TargetID, "join-reconcile:"+item.OperationTargetID, item.CorrelationID, item.OperationTargetID, target.WorkspaceID, target.TargetID).Scan(&reconciliationID)
+		err = tx.QueryRow(ctx, `INSERT INTO tsw_tasks(operation_target_id,workspace_id,target_account_id,task_type,dedupe_key,input_snapshot,correlation_id,max_attempts) VALUES ($1,$2,$3,'join_reconcile',$4,jsonb_build_object('operation_target_id',$6::text,'workspace_id',$7::text,'target_account_id',$8::text),$5,6) ON CONFLICT (task_type,dedupe_key) DO UPDATE SET updated_at=now() RETURNING id`, item.OperationTargetID, target.WorkspaceID, target.TargetID, "join-reconcile:"+item.OperationTargetID+":"+item.ID, item.CorrelationID, item.OperationTargetID, target.WorkspaceID, target.TargetID).Scan(&reconciliationID)
 		if err != nil {
 			return err
+		}
+		if status == "unknown" {
+			diagnostic := "invitation_confirming"
+			if target.MembershipOnly {
+				diagnostic = "invitation_accept_confirming"
+			}
+			if _, err = tx.Exec(ctx, `UPDATE tsw_operation_targets SET status='queued',diagnostic_code=$2,completed_at=NULL,updated_at=now(),version=version+1 WHERE id=$1`, item.OperationTargetID, diagnostic); err != nil {
+				return err
+			}
+			if err = settleJoinAggregate(ctx, tx, target.OperationID, target.BatchID); err != nil {
+				return err
+			}
 		}
 		_, err = audit.Write(ctx, tx, audit.Event{Type: audit.JoinReconciliationQueued, Actor: audit.ActorSystem, RetentionScopeID: item.WorkspaceID, EntityType: "task", EntityID: reconciliationID, Outcome: audit.OutcomeSucceeded, CorrelationID: item.CorrelationID, Details: audit.TaskDetails{AttemptNo: 1, Result: "queued", Stage: "join_unknown"}, IdempotencyKey: reconciliationID + ":reconciliation.queued"})
 		if err != nil {
@@ -390,32 +440,26 @@ func (s *Store) FinishJoinReconciliation(ctx context.Context, item Task, target 
 	if err := tx.QueryRow(ctx, `SELECT max_attempts FROM tsw_tasks WHERE id=$1`, item.ID).Scan(&maxAttempts); err != nil {
 		return err
 	}
-	if !target.OAuthAuthorized && member.InvitationListComplete && !member.Present && member.InvitationPresent && member.InvitationSeatType == "prolite" {
+	if !target.InvitationConfirmed && member.InvitationListComplete && !member.Present && member.InvitationPresent && member.InvitationSeatType == target.SeatType {
 		// Release this transaction; invitation completion owns the same task fence.
 		_ = tx.Rollback(ctx)
 		return s.FinishInvitation(ctx, item, target)
 	}
 	diagnostic := platform.NormalizeDiagnostic(member.ErrorCode)
-	if !member.Complete {
-		resultCode, taskStatus := "membership_unknown", "retry_wait"
+	waitingForResult := !member.Present && (target.PlatformRequestMayHaveReached || target.RecipientRequestSent || target.RecipientAcceptSent || target.InvitationConfirmed) && (!member.InvitationPresent || member.InvitationSeatType == target.SeatType)
+	if !member.Complete || waitingForResult {
+		resultCode := "membership_unknown"
 		if diagnostic == "" {
-			diagnostic = "membership_unknown"
+			diagnostic = "invitation_confirming"
+			if target.MembershipOnly {
+				diagnostic = "invitation_accept_confirming"
+			}
 		}
 		if item.AttemptNo >= maxAttempts {
-			resultCode, taskStatus, diagnostic = "reconciliation_attempts_exhausted", "failed", "reconciliation_attempts_exhausted"
+			resultCode, diagnostic = "reconciliation_attempts_exhausted", "reconciliation_attempts_exhausted"
 		}
-		if _, err = tx.Exec(ctx, `UPDATE tsw_operation_targets SET status=CASE WHEN $3='retry_wait' THEN 'queued' ELSE 'unknown' END,outcome_code='platform_unknown',diagnostic_code=$2,completed_at=CASE WHEN $3='retry_wait' THEN NULL ELSE now() END,updated_at=now(),version=version+1 WHERE id=$1`, item.OperationTargetID, diagnostic, taskStatus); err != nil {
+		if err = finishJoinRetryTx(ctx, tx, item, target, diagnostic, maxAttempts); err != nil {
 			return err
-		}
-		if err = settleJoinAggregate(ctx, tx, target.OperationID, target.BatchID); err != nil {
-			return err
-		}
-		settled, settleErr := tx.Exec(ctx, `UPDATE tsw_tasks SET status=$3,available_at=CASE WHEN $3='retry_wait' THEN now()+interval '5 seconds' ELSE available_at END,lease_owner=NULL,lease_token=NULL,lease_expires_at=NULL,finished_at=CASE WHEN $3='failed' THEN now() ELSE NULL END,updated_at=now(),version=version+1 WHERE id=$1 AND lease_token=$2 AND status='running' AND lease_expires_at>now()`, item.ID, item.LeaseToken, taskStatus)
-		if settleErr != nil {
-			return settleErr
-		}
-		if settled.RowsAffected() != 1 {
-			return ErrLeaseLost
 		}
 		_, err = audit.Write(ctx, tx, audit.Event{Type: audit.JoinReconciliationDone, Actor: audit.ActorSystem, RetentionScopeID: item.WorkspaceID, EntityType: "task", EntityID: item.ID, Outcome: audit.OutcomeFailed, CorrelationID: item.CorrelationID, Details: audit.TaskDetails{AttemptNo: item.AttemptNo, Result: resultCode, Stage: "membership_reconcile"}, IdempotencyKey: item.ID + ":reconciliation.done:" + strconv.Itoa(item.AttemptNo)})
 		if err != nil {
@@ -425,16 +469,19 @@ func (s *Store) FinishJoinReconciliation(ctx context.Context, item Task, target 
 	}
 
 	resultCode := "member_confirmed"
-	if member.Present && member.SeatType == "prolite" && member.PlatformMemberID != "" {
+	if member.Present && member.SeatType == target.SeatType && member.PlatformMemberID != "" {
 		var membershipID string
-		err = tx.QueryRow(ctx, `INSERT INTO tsw_batch_memberships(batch_id,target_account_id,join_operation_target_id,platform_member_id,seat_type,joined_at) VALUES ($1,$2,$3,NULLIF($4,''),'prolite',now()) ON CONFLICT (batch_id,target_account_id) DO UPDATE SET updated_at=now() RETURNING id`, target.BatchID, target.TargetID, item.OperationTargetID, member.PlatformMemberID).Scan(&membershipID)
+		err = tx.QueryRow(ctx, `INSERT INTO tsw_batch_memberships(batch_id,target_account_id,join_operation_target_id,platform_member_id,seat_type,joined_at) VALUES ($1,$2,$3,NULLIF($4,''),$5,now()) ON CONFLICT (batch_id,target_account_id) DO UPDATE SET updated_at=now() RETURNING id`, target.BatchID, target.TargetID, item.OperationTargetID, member.PlatformMemberID, target.SeatType).Scan(&membershipID)
 		if err != nil {
 			return err
 		}
 		if _, err = tx.Exec(ctx, `UPDATE tsw_operation_targets SET target_account_id=NULL,membership_id=$2,status='succeeded',invitation_confirmed_at=COALESCE(invitation_confirmed_at,now()),outcome_code='member_confirmed',diagnostic_code=NULL,completed_at=now(),updated_at=now(),version=version+1 WHERE id=$1`, item.OperationTargetID, membershipID); err != nil {
 			return err
 		}
-		if err = ensureAuthorizedJoinDeliveryTx(ctx, tx, membershipID, item.CorrelationID); err != nil {
+		if !target.MembershipOnly {
+			err = ensureAuthorizedJoinDeliveryTx(ctx, tx, membershipID, item.CorrelationID)
+		}
+		if err != nil {
 			return err
 		}
 		if err = settleJoinAggregate(ctx, tx, target.OperationID, target.BatchID); err != nil {

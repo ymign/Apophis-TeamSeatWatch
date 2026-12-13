@@ -18,6 +18,16 @@ export type MotherWorkspaceRecord = {
   notice: string;
 };
 const emptyRecord = (): MotherWorkspaceRecord => ({ access: null, discovery: null, phase: null, notice: '' });
+const loginProblems: Record<string, string> = {
+  proxy_connection_unavailable: '代理连接暂不可用，账号登录尚未开始。请稍后点击“登录并发现空间”重试。',
+  network_timeout: '网页登录超时，请检查代理连接后点击“登录并发现空间”重试。',
+  network_error: '网页登录连接中断，请检查代理连接后重试。',
+  platform_browser_challenge: '平台要求浏览器验证，请检查代理或在官方网页确认账号状态后重试。',
+  platform_access_denied: '平台拒绝访问，请核对当前代理和账号状态后重试。',
+  platform_rate_limited: '平台暂时限制登录频率，请稍后重试。',
+  platform_unavailable: '平台登录服务暂不可用，请稍后重试。',
+  login_request_failed: '网页登录请求未完成，请检查连接后重试。',
+};
 
 export function useMotherWorkspaces(active: boolean) {
   const [items, setItems] = useState<MotherAccount[]>([]);
@@ -121,7 +131,7 @@ export function useMotherWorkspaces(active: boolean) {
       publish(account.id, sequence, { access, discovery, phase: null, notice: '' });
     } catch (error: unknown) {
       const problem = ownerProblem(error);
-      publish(account.id, sequence, { access, discovery: null, phase: null, notice: problem.status === 401 ? '登录已失效，请重新登录。' : problem.status === 409 ? '母号资料已变化，请刷新后重试。' : access ? '空间发现失败，请重试。' : '母号登录失败，请重试。' });
+      publish(account.id, sequence, { access, discovery: null, phase: null, notice: loginProblems[problem.code ?? ''] ?? (problem.status === 401 ? '登录已失效，请重新登录。' : problem.status === 409 ? '母号资料已变化，请刷新后重试。' : access ? '空间发现失败，请重试。' : '母号登录失败，请重试。') });
     } finally { locks.current.delete(account.id); }
   }
 

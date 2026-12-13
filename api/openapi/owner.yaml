@@ -173,6 +173,121 @@ paths:
                 $ref: '#/components/schemas/OperationDraft'
         default:
           $ref: '#/components/responses/Problem'
+  /api/owner/v1/batches/{batchId}/accept-invitations:
+    post:
+      operationId: acceptBatchInvitations
+      security:
+        - ownerSession: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfHeader'
+        - $ref: '#/components/parameters/BatchId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartAccountLogin'
+      responses:
+        '202':
+          description: Recipient acceptance queued without OAuth or delivery generation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProbeDeliveryResponse'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/owner/v1/batches/{batchId}/member-ownership:
+    get:
+      operationId: getBatchMemberOwnership
+      security:
+        - ownerSession: []
+      parameters:
+        - $ref: '#/components/parameters/BatchId'
+      responses:
+        '200':
+          description: Membership and owner roles for exactly this operation's selected accounts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchMemberOwnership'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/owner/v1/batches/{batchId}/accounts/{accountId}/logs:
+    get:
+      operationId: getBatchAccountLogs
+      security:
+        - ownerSession: []
+      parameters:
+        - $ref: '#/components/parameters/BatchId'
+        - name: accountId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Read-only account timeline scoped to the selected execution batch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchAccountLogs'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/owner/v1/batches/{batchId}/owner-grants/cancel-pending:
+    post:
+      operationId: cancelPendingBatchOwnerGrants
+      security:
+        - ownerSession: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfHeader'
+        - $ref: '#/components/parameters/BatchId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [confirmed]
+              properties:
+                confirmed: {type: boolean}
+      responses:
+        '200':
+          description: Only queued promotions whose request has never been sent are cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [cancelled]
+                properties:
+                  cancelled: {type: integer}
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/owner/v1/batches/{batchId}/owner-grants:
+    post:
+      operationId: createBatchOwnerGrant
+      security:
+        - ownerSession: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfHeader'
+        - $ref: '#/components/parameters/BatchId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OwnerGrantRequest'
+      responses:
+        '202':
+          description: Explicit owner promotion queued; existing owners are never downgraded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerGrantOperation'
+        default:
+          $ref: '#/components/responses/Problem'
   /api/owner/v1/operation-draft/prepare:
     post:
       operationId: prepareOperationDraft
@@ -1621,6 +1736,9 @@ paths:
         - $ref: '#/components/parameters/StandbyMembershipFilter'
         - $ref: '#/components/parameters/StandbyBatchFilter'
         - $ref: '#/components/parameters/ExcludedStandbyBatchFilter'
+        - in: query
+          name: invitation_available
+          schema: { type: boolean }
       responses:
         '200':
           description: Paginated target accounts without secret values
@@ -3885,10 +4003,121 @@ components:
         updatedAt:
           type: string
           format: date-time
+    BatchMemberOwnership:
+      type: object
+      additionalProperties: false
+      required: [batchId, motherRole, canGrant, targets, eligibleCount, ownerCount, joinedCount, pendingCount, activeCount]
+      properties:
+        queuedGrantCount: { type: integer }
+        runningGrantCount: { type: integer }
+        cancellableGrantCount: { type: integer }
+        canAccept: { type: boolean }
+        acceptanceActiveCount: { type: integer }
+
+        batchId: { type: string, format: uuid }
+        motherRole: { type: string }
+        canGrant: { type: boolean }
+        verificationId: { type: integer, format: int64 }
+        observedAt: { type: string, format: date-time }
+        eligibleCount: { type: integer }
+        ownerCount: { type: integer }
+        joinedCount: { type: integer }
+        pendingCount: { type: integer }
+        activeCount: { type: integer }
+        targets:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberOwnershipTarget'
+    MemberOwnershipTarget:
+      type: object
+      additionalProperties: false
+      required: [accountId, identifier, role, status]
+      properties:
+        ownerGrantQueuedAt: { type: string, format: date-time }
+        ownerGrantNextRetryAt: { type: string, format: date-time }
+        acceptanceStatus: { type: string, enum: [pending, queued, running, failed, unknown, joined] }
+        acceptanceDiagnostic: { type: string }
+
+        accountId: { type: string, format: uuid }
+        identifier: { type: string }
+        memberId: { type: string }
+        role: { type: string }
+        status:
+          type: string
+          enum: [not_joined, pending_invite, eligible, owner, queued, running, failed, unknown]
+        diagnosticCode: { type: string }
+        observedAt: { type: string, format: date-time }
+    BatchAccountLogEntry:
+      type: object
+      additionalProperties: false
+      required: [id, occurredAt, eventType, stage, status, correlationId]
+      properties:
+        id: { type: string }
+        occurredAt: { type: string, format: date-time }
+        eventType: { type: string }
+        stage: { type: string }
+        status: { type: string }
+        correlationId: { type: string }
+        diagnosticCode: { type: string }
+        httpStatus: { type: integer }
+        attemptNo: { type: integer }
+        maxAttempts: { type: integer }
+        durationMs: { type: integer, format: int64 }
+        taskId: { type: string }
+        nextRetryAt: { type: string, format: date-time }
+        requestSent: { type: boolean }
+        requestMayHaveEffect: { type: boolean }
+        membershipComplete: { type: boolean }
+        memberPresent: { type: boolean }
+        invitationPresent: { type: boolean }
+        recipientRequestSent: { type: boolean }
+        recipientRequestConfirmed: { type: boolean }
+        recipientAcceptSent: { type: boolean }
+    BatchAccountLogs:
+      type: object
+      additionalProperties: false
+      required: [batchId, accountId, identifier, batchName, workspaceName, motherIdentifier, items, total, page, pageSize, retentionDays, schemaVersion]
+      properties:
+        batchId: { type: string, format: uuid }
+        accountId: { type: string, format: uuid }
+        identifier: { type: string }
+        batchName: { type: string }
+        workspaceName: { type: string }
+        motherIdentifier: { type: string }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/BatchAccountLogEntry' }
+        total: { type: integer }
+        page: { type: integer }
+        pageSize: { type: integer }
+        retentionDays: { type: integer }
+        schemaVersion: { type: integer, format: int64 }
+    OwnerGrantRequest:
+      type: object
+      additionalProperties: false
+      required: [requestId, confirmed, verificationId, targetAccountIds]
+      properties:
+        requestId: { type: string, minLength: 8, maxLength: 64 }
+        confirmed: { type: boolean }
+        verificationId: { type: integer, format: int64 }
+        targetAccountIds:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          items: { type: string, format: uuid }
+    OwnerGrantOperation:
+      type: object
+      additionalProperties: false
+      required: [id, batchId, status, queuedCount]
+      properties:
+        id: { type: string, format: uuid }
+        batchId: { type: string, format: uuid }
+        status: { type: string }
+        queuedCount: { type: integer }
     PrepareOperationDraft:
       type: object
       additionalProperties: false
-      required: [bindingId, expectedVersion, plannedAt]
+      required: [bindingId, expectedVersion]
       properties:
         bindingId:
           type: string
@@ -4941,6 +5170,8 @@ components:
       additionalProperties: false
       required: [scope]
       properties:
+        invitationAvailable:
+          type: boolean
         scope:
           type: string
           enum: [selected, filtered, batch]
@@ -5033,6 +5264,15 @@ components:
         expectedVersion:
           type: integer
           format: int64
+    TargetWorkspaceAssignment:
+      type: object
+      required: [workspaceId, workspaceName, batchId, batchName, state]
+      properties:
+        workspaceId: { type: string, format: uuid }
+        workspaceName: { type: string }
+        batchId: { type: string, format: uuid }
+        batchName: { type: string }
+        state: { type: string, enum: [invited, joined, reserved] }
     TargetAccount:
       type: object
       additionalProperties: false
@@ -5049,6 +5289,12 @@ components:
         - version
         - updatedAt
       properties:
+        canInvite: { type: boolean }
+        workspaceAssignments:
+          type: array
+          items:
+            $ref: '#/components/schemas/TargetWorkspaceAssignment'
+
         id:
           type: string
           format: uuid
@@ -5201,7 +5447,6 @@ components:
         - batchId
         - sequenceNo
         - batchStatus
-        - plannedAt
       properties:
         workspaceId:
           type: string
@@ -5696,7 +5941,6 @@ components:
         - motherAccountName
         - sequenceNo
         - status
-        - plannedAt
         - targetCount
         - rotation
         - execution
@@ -5765,6 +6009,12 @@ components:
       additionalProperties: false
       required: [activeTaskCount, invitationConfirmedCount, invitationFailedCount, invitationUncertainCount, invitationWaitingSeatCount, readyCount, cardCount]
       properties:
+        acceptanceActiveCount: { type: integer, minimum: 0 }
+        membershipOnly: { type: boolean }
+        joinedCount: { type: integer, minimum: 0 }
+
+        ownerCount: { type: integer, minimum: 0 }
+        ownerGrantActiveCount: { type: integer, minimum: 0 }
         activeTaskCount: { type: integer, minimum: 0 }
         invitationConfirmedCount: { type: integer, minimum: 0 }
         invitationFailedCount: { type: integer, minimum: 0 }
@@ -5774,7 +6024,7 @@ components:
         cardCount: { type: integer, minimum: 0 }
     BatchRotationState:
       type: string
-      enum: [not_started, joining, not_due, pending_removal, removing, needs_attention, pending_check, completed]
+      enum: [not_started, joining, not_due, unscheduled, pending_removal, removing, needs_attention, pending_check, completed]
     BatchRotationSummary:
       type: object
       additionalProperties: false
@@ -5831,7 +6081,6 @@ components:
       additionalProperties: false
       required:
         - bindingId
-        - plannedAt
         - targetAccountIds
       properties:
         bindingId:
@@ -5851,7 +6100,6 @@ components:
       type: object
       additionalProperties: false
       required:
-        - plannedAt
         - targetAccountIds
       properties:
         plannedAt:
@@ -6052,7 +6300,7 @@ components:
       properties:
         targetSeatType:
           type: string
-          enum: [prolite]
+          enum: [default, prolite]
         id:
           type: string
           format: uuid
@@ -6121,6 +6369,15 @@ components:
         total:
           type: integer
           format: int64
+    InvitationSeatCapacity:
+      type: object
+      additionalProperties: false
+      required: [opened, occupied, reserved, remaining]
+      properties:
+        opened: {type: integer, minimum: 0}
+        occupied: {type: integer, minimum: 0}
+        reserved: {type: integer, minimum: 0}
+        remaining: {type: integer, minimum: 0}
     JoinPreview:
       type: object
       additionalProperties: false
@@ -6141,7 +6398,9 @@ components:
           type: string
         targetSeatType:
           type: string
-          enum: [prolite]
+          enum: [default, prolite]
+        seatCapacity:
+          $ref: '#/components/schemas/InvitationSeatCapacity'
         paidDefaultSeats:
           type: integer
           minimum: 0
@@ -7116,7 +7375,6 @@ components:
         - membershipId
         - status
         - displaySuffix
-        - redemptionDeadline
       properties:
         cardId:
           type: string

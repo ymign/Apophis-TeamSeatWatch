@@ -13,7 +13,7 @@ import (
 )
 
 // PasswordMinLength is the product policy measured in Unicode code points.
-const PasswordMinLength = 14
+const PasswordMinLength = 12
 
 const (
 	argonVersion    uint32 = 19

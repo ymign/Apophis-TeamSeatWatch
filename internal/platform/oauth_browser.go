@@ -93,6 +93,9 @@ func (t *workspaceOAuthBrowser) validate(req *http.Request) error {
 		return deny
 	}
 	u := req.URL
+	if err := authorizationInteractionError(u); err != nil {
+		return err
+	}
 	if req.Method == http.MethodGet {
 		if u.Hostname() == "chatgpt.com" && (u.Path == "/" || u.Path == "/api/auth/callback/openai" || u.Path == "/auth/login") {
 			return nil
@@ -148,6 +151,12 @@ func (t *workspaceOAuthBrowser) allowed(req *network.Request) bool {
 	}
 	parsed, err := url.Parse(req.URL)
 	if err != nil {
+		return false
+	}
+	if t.state.Load() != nil && req.Method == http.MethodGet && authorizationInteractionError(parsed) != nil {
+		// 截获需要人工验证的跳转，避免等待被拦截页面加载或再次尝试密码登录。
+		terminal := officialAuthBase + "/add-phone"
+		t.terminal.Store(&terminal)
 		return false
 	}
 	if parsed.Hostname() != "chatgpt.com" && parsed.Hostname() != "auth.openai.com" || strings.HasPrefix(parsed.Path, "/cdn-cgi/") {

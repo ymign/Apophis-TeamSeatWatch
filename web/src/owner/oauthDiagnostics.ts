@@ -4,7 +4,8 @@ export function oauthDiagnostic(code: string): string | undefined {
     oauth_generator_unavailable: '授权服务暂不可用',
     oauth_configuration_invalid: '授权服务暂不可用',
     oauth_probe_failed: '目标空间凭据尚未核验通过',
-    oauth_session_expired: '登录会话已失效，重新登录未完成，请重试',
+    oauth_session_expired: '网页登录会话失效，自动重新登录失败；请在账号管理重新获取 AT 后重试',
+    oauth_phone_verification_required: '此账号需要先在 OpenAI 官方页面完成手机号验证，完成后再重试',
     oauth_workspace_unavailable: '平台尚未允许此账号进入所选空间，邀请结果已保留',
     oauth_identity_failed: '授权账号或空间与本轮不一致，凭据未保存',
   };

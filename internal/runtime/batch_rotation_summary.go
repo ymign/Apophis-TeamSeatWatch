@@ -26,6 +26,7 @@ const batchRotationStateSQL = `CASE
  WHEN removal_facts.unknown>0 OR batch.status='ended' THEN 'pending_check'
  WHEN removal_facts.failed>0 OR (batch.status='removing' AND removal_operation.status IN ('failed','blocked')) THEN 'needs_attention'
  WHEN batch.status='removing' THEN 'removing'
+ WHEN batch.status='serving' AND batch.planned_at IS NULL THEN 'unscheduled'
  WHEN batch.status='serving' AND batch.planned_at<=now() THEN 'pending_removal'
  WHEN batch.status='serving' THEN 'not_due'
  WHEN batch.status='joining' THEN 'joining'

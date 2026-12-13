@@ -4,12 +4,33 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/chromedp/cdproto/network"
+	"github.com/xft0202/Apophis-TeamSeatWatch/internal/egress"
 )
+
+func TestPersonalRefreshConnectionUnavailableDoesNotStartLogin(t *testing.T) {
+	for _, connectionErr := range []error{egress.ErrLeaseExhausted, egress.ErrEgressDrift, egress.ErrSessionExpired, errors.Join(egress.ErrLeaseExhausted, context.DeadlineExceeded)} {
+		refresher := PersonalWebRefresher{
+			Client: func(context.Context) (*http.Client, func(), error) { return nil, nil, connectionErr },
+			Browser: func(context.Context, *http.Client, http.CookieJar) (http.RoundTripper, func(), error) {
+				t.Fatal("代理不可用时不能开始网页登录")
+				return nil, nil, nil
+			},
+		}
+		result, err := refresher.RefreshPersonal(t.Context(), MotherMaterial{LoginIdentifier: "fixture@example.test", Password: "fixture-password", TOTPSecret: "JBSWY3DPEHPK3PXP"})
+		if !errors.Is(err, connectionErr) || result.Failure != nil {
+			t.Fatal("连接准备失败不能被折叠成账号登录失败")
+		}
+	}
+}
 
 func personalFixtureToken(now time.Time, alter func(map[string]any)) string {
 	claims := map[string]any{"exp": now.Add(time.Hour).Unix(), "https://api.openai.com/auth": map[string]any{"client_id": personalWebClientID, "chatgpt_account_id": "personal-1", "chatgpt_plan_type": "free", "scp": strings.Fields(personalWebScopes), "amr": []string{"urn:openai:amr:otp_totp"}}, "https://api.openai.com/mfa": map[string]any{"required": "yes"}}
@@ -63,7 +84,7 @@ func (f *personalFlowFixture) RoundTrip(req *http.Request) (*http.Response, erro
 			return respond(200, `{"url":"`+f.signin+`"}`, nil)
 		}
 		return respond(200, `{"url":"https://auth.openai.com/login/start"}`, nil)
-	case "auth.openai.com/login/start":
+	case "auth.openai.com/login/start", "auth.openai.com/oauth/authorize":
 		if f.redirect != "" {
 			return respond(302, "", http.Header{"Location": []string{f.redirect}})
 		}
@@ -109,6 +130,98 @@ func (f *personalFlowFixture) RoundTrip(req *http.Request) (*http.Response, erro
 	default:
 		f.blocked = true
 		return respond(404, `{}`, nil)
+	}
+}
+
+func personalWebAuthorizeFixtureURL() string {
+	query := url.Values{
+		"client_id": {personalWebClientID}, "redirect_uri": {officialChatBase + "/api/auth/callback/openai"},
+		"response_type": {"code"}, "scope": {personalWebScopes}, "state": {"fixture-state"},
+	}
+	return officialAuthBase + "/oauth/authorize?" + query.Encode()
+}
+
+func TestPersonalWebRefreshFollowsWebClientAuthorization(t *testing.T) {
+	fixture := &personalFlowFixture{signin: personalWebAuthorizeFixtureURL(), token: personalFixtureToken(time.Now(), nil)}
+	adapter := PersonalWebRefresher{Browser: fixturePersonalBrowser, Client: func(context.Context) (*http.Client, func(), error) {
+		return &http.Client{Transport: fixture, Timeout: time.Second}, func() {}, nil
+	}}
+	result, err := adapter.RefreshPersonal(t.Context(), MotherMaterial{LoginIdentifier: "mother@example.test", Password: "password", TOTPSecret: "JBSWY3DPEHPK3PXP"})
+	if err != nil || result.Status != "ready" || fixture.blocked {
+		t.Fatalf("网页登录授权未完成: status=%s error=%v paths=%v", result.Status, err, fixture.paths)
+	}
+	found := false
+	for _, path := range fixture.paths {
+		found = found || path == "GET auth.openai.com/oauth/authorize"
+	}
+	if !found {
+		t.Fatal("没有跟随第一方网页登录授权地址")
+	}
+}
+
+func TestPersonalWebAuthorizationGuardRejectsOtherGrants(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*http.Request)
+	}{
+		{"codex_client", func(req *http.Request) {
+			query := req.URL.Query()
+			query.Set("client_id", CodexClientID)
+			req.URL.RawQuery = query.Encode()
+		}},
+		{"external_callback", func(req *http.Request) {
+			query := req.URL.Query()
+			query.Set("redirect_uri", "https://outside.test/callback")
+			req.URL.RawQuery = query.Encode()
+		}},
+		{"other_callback", func(req *http.Request) {
+			query := req.URL.Query()
+			query.Set("redirect_uri", officialChatBase+"/login")
+			req.URL.RawQuery = query.Encode()
+		}},
+		{"duplicate_client", func(req *http.Request) {
+			query := req.URL.Query()
+			query.Add("client_id", CodexClientID)
+			req.URL.RawQuery = query.Encode()
+		}},
+		{"token_response", func(req *http.Request) {
+			query := req.URL.Query()
+			query.Set("response_type", "token")
+			req.URL.RawQuery = query.Encode()
+		}},
+		{"missing_scopes", func(req *http.Request) {
+			query := req.URL.Query()
+			query.Set("scope", "openid")
+			req.URL.RawQuery = query.Encode()
+		}},
+		{"extra_scope", func(req *http.Request) {
+			query := req.URL.Query()
+			query.Set("scope", personalWebScopes+" api.connectors.invoke")
+			req.URL.RawQuery = query.Encode()
+		}},
+		{"workspace_bound", func(req *http.Request) {
+			query := req.URL.Query()
+			query.Set("allowed_workspace_id", "workspace")
+			req.URL.RawQuery = query.Encode()
+		}},
+		{"external_host", func(req *http.Request) { req.URL.Host, req.Host = "outside.test", "outside.test" }},
+		{"other_first_party_host", func(req *http.Request) { req.URL.Host, req.Host = "chatgpt.com", "chatgpt.com" }},
+		{"insecure", func(req *http.Request) { req.URL.Scheme = "http" }},
+		{"post", func(req *http.Request) { req.Method = http.MethodPost }},
+		{"token_endpoint", func(req *http.Request) { req.URL.Path = "/oauth/token" }},
+		{"fragment", func(req *http.Request) { req.URL.Fragment = "unexpected" }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodGet, personalWebAuthorizeFixtureURL(), nil)
+			test.change(req)
+			if validatePersonalRequest(req) == nil || allowedPersonalBrowserRequest(&network.Request{Method: req.Method, URL: req.URL.String()}) {
+				t.Fatal("网页登录允许了不匹配的授权请求")
+			}
+		})
+	}
+	req, _ := http.NewRequest(http.MethodGet, personalWebAuthorizeFixtureURL(), nil)
+	if validatePersonalRequest(req) != nil || !allowedPersonalBrowserRequest(&network.Request{Method: req.Method, URL: req.URL.String()}) {
+		t.Fatal("浏览器与 HTTP 请求必须同时允许已确认的网页登录授权")
 	}
 }
 

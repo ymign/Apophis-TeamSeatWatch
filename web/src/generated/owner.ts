@@ -132,6 +132,86 @@ export interface paths {
         patch: operations["changeOperationDraft"];
         trace?: never;
     };
+    "/api/owner/v1/batches/{batchId}/accept-invitations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["acceptBatchInvitations"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/owner/v1/batches/{batchId}/member-ownership": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getBatchMemberOwnership"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/owner/v1/batches/{batchId}/accounts/{accountId}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getBatchAccountLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/owner/v1/batches/{batchId}/owner-grants/cancel-pending": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["cancelPendingBatchOwnerGrants"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/owner/v1/batches/{batchId}/owner-grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["createBatchOwnerGrant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/owner/v1/operation-draft/prepare": {
         parameters: {
             query?: never;
@@ -2081,13 +2161,111 @@ export interface components {
             /** Format: date-time */
             updatedAt: string;
         };
+        BatchMemberOwnership: {
+            queuedGrantCount?: number;
+            runningGrantCount?: number;
+            cancellableGrantCount?: number;
+            canAccept?: boolean;
+            acceptanceActiveCount?: number;
+            /** Format: uuid */
+            batchId: string;
+            motherRole: string;
+            canGrant: boolean;
+            /** Format: int64 */
+            verificationId?: number;
+            /** Format: date-time */
+            observedAt?: string;
+            eligibleCount: number;
+            ownerCount: number;
+            joinedCount: number;
+            pendingCount: number;
+            activeCount: number;
+            targets: components["schemas"]["MemberOwnershipTarget"][];
+        };
+        MemberOwnershipTarget: {
+            /** Format: date-time */
+            ownerGrantQueuedAt?: string;
+            /** Format: date-time */
+            ownerGrantNextRetryAt?: string;
+            /** @enum {string} */
+            acceptanceStatus?: "pending" | "queued" | "running" | "failed" | "unknown" | "joined";
+            acceptanceDiagnostic?: string;
+            /** Format: uuid */
+            accountId: string;
+            identifier: string;
+            memberId?: string;
+            role: string;
+            /** @enum {string} */
+            status: "not_joined" | "pending_invite" | "eligible" | "owner" | "queued" | "running" | "failed" | "unknown";
+            diagnosticCode?: string;
+            /** Format: date-time */
+            observedAt?: string;
+        };
+        BatchAccountLogEntry: {
+            id: string;
+            /** Format: date-time */
+            occurredAt: string;
+            eventType: string;
+            stage: string;
+            status: string;
+            correlationId: string;
+            diagnosticCode?: string;
+            httpStatus?: number;
+            attemptNo?: number;
+            maxAttempts?: number;
+            /** Format: int64 */
+            durationMs?: number;
+            taskId?: string;
+            /** Format: date-time */
+            nextRetryAt?: string;
+            requestSent?: boolean;
+            requestMayHaveEffect?: boolean;
+            membershipComplete?: boolean;
+            memberPresent?: boolean;
+            invitationPresent?: boolean;
+            recipientRequestSent?: boolean;
+            recipientRequestConfirmed?: boolean;
+            recipientAcceptSent?: boolean;
+        };
+        BatchAccountLogs: {
+            /** Format: uuid */
+            batchId: string;
+            /** Format: uuid */
+            accountId: string;
+            identifier: string;
+            batchName: string;
+            workspaceName: string;
+            motherIdentifier: string;
+            items: components["schemas"]["BatchAccountLogEntry"][];
+            total: number;
+            page: number;
+            pageSize: number;
+            retentionDays: number;
+            /** Format: int64 */
+            schemaVersion: number;
+        };
+        OwnerGrantRequest: {
+            requestId: string;
+            confirmed: boolean;
+            /** Format: int64 */
+            verificationId: number;
+            targetAccountIds: string[];
+        };
+        OwnerGrantOperation: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            batchId: string;
+            status: string;
+            queuedCount: number;
+        };
         PrepareOperationDraft: {
             /** Format: uuid */
             bindingId: string;
             /** Format: int64 */
             expectedVersion: number;
             /** Format: date-time */
-            plannedAt: string;
+            plannedAt?: string;
         };
         StartAccountLogin: {
             concurrency?: number;
@@ -2527,6 +2705,7 @@ export interface components {
             domains: string[];
         };
         StandbyChildSelectionRequest: {
+            invitationAvailable?: boolean;
             /** @enum {string} */
             scope: "selected" | "filtered" | "batch";
             accountIds?: string[];
@@ -2571,7 +2750,19 @@ export interface components {
             /** Format: int64 */
             expectedVersion?: number;
         };
+        TargetWorkspaceAssignment: {
+            /** Format: uuid */
+            workspaceId: string;
+            workspaceName: string;
+            /** Format: uuid */
+            batchId: string;
+            batchName: string;
+            /** @enum {string} */
+            state: "invited" | "joined" | "reserved";
+        };
         TargetAccount: {
+            canInvite?: boolean;
+            workspaceAssignments?: components["schemas"]["TargetWorkspaceAssignment"][];
             /** Format: uuid */
             id: string;
             identifier: string;
@@ -2641,7 +2832,7 @@ export interface components {
             sequenceNo: number;
             batchStatus: string;
             /** Format: date-time */
-            plannedAt: string;
+            plannedAt?: string;
         };
         TargetAccountDetail: {
             targetAccount: components["schemas"]["TargetAccount"];
@@ -2835,7 +3026,7 @@ export interface components {
             sequenceNo: number;
             status: components["schemas"]["BatchStatus"];
             /** Format: date-time */
-            plannedAt: string;
+            plannedAt?: string;
             /** Format: date-time */
             serviceStartedAt?: string;
             /** Format: date-time */
@@ -2852,6 +3043,11 @@ export interface components {
             updatedAt: string;
         };
         BatchExecutionSummary: {
+            acceptanceActiveCount?: number;
+            membershipOnly?: boolean;
+            joinedCount?: number;
+            ownerCount?: number;
+            ownerGrantActiveCount?: number;
             activeTaskCount: number;
             invitationConfirmedCount: number;
             invitationFailedCount: number;
@@ -2861,7 +3057,7 @@ export interface components {
             cardCount: number;
         };
         /** @enum {string} */
-        BatchRotationState: "not_started" | "joining" | "not_due" | "pending_removal" | "removing" | "needs_attention" | "pending_check" | "completed";
+        BatchRotationState: "not_started" | "joining" | "not_due" | "unscheduled" | "pending_removal" | "removing" | "needs_attention" | "pending_check" | "completed";
         BatchRotationSummary: {
             state: components["schemas"]["BatchRotationState"];
             joinedCount: number;
@@ -2883,12 +3079,12 @@ export interface components {
             /** Format: uuid */
             bindingId: string;
             /** Format: date-time */
-            plannedAt: string;
+            plannedAt?: string;
             targetAccountIds: string[];
         };
         UpdateBatch: {
             /** Format: date-time */
-            plannedAt: string;
+            plannedAt?: string;
             targetAccountIds: string[];
         };
         BatchDetail: {
@@ -2955,7 +3151,7 @@ export interface components {
         };
         JoinOperation: {
             /** @enum {string} */
-            targetSeatType?: "prolite";
+            targetSeatType?: "default" | "prolite";
             /** Format: uuid */
             id: string;
             /** Format: uuid */
@@ -2989,13 +3185,20 @@ export interface components {
             /** Format: int64 */
             total: number;
         };
+        InvitationSeatCapacity: {
+            opened: number;
+            occupied: number;
+            reserved: number;
+            remaining: number;
+        };
         JoinPreview: {
             /** Format: uuid */
             activeBatchId?: string;
             batch: components["schemas"]["Batch"];
             operationalState: string;
             /** @enum {string} */
-            targetSeatType: "prolite";
+            targetSeatType: "default" | "prolite";
+            seatCapacity?: components["schemas"]["InvitationSeatCapacity"];
             paidDefaultSeats?: number;
             paidPremiumSeats?: number;
             availablePremiumSeats?: number;
@@ -3490,7 +3693,7 @@ export interface components {
             status: "active" | "revoked";
             displaySuffix: string;
             /** Format: date-time */
-            redemptionDeadline: string;
+            redemptionDeadline?: string;
         };
         AuditEvent: {
             /** Format: date-time */
@@ -3965,6 +4168,147 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OperationDraft"];
+                };
+            };
+            default: components["responses"]["Problem"];
+        };
+    };
+    acceptBatchInvitations: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": components["parameters"]["CsrfHeader"];
+            };
+            path: {
+                batchId: components["parameters"]["BatchId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartAccountLogin"];
+            };
+        };
+        responses: {
+            /** @description Recipient acceptance queued without OAuth or delivery generation */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeDeliveryResponse"];
+                };
+            };
+            default: components["responses"]["Problem"];
+        };
+    };
+    getBatchMemberOwnership: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batchId: components["parameters"]["BatchId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Membership and owner roles for exactly this operation's selected accounts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchMemberOwnership"];
+                };
+            };
+            default: components["responses"]["Problem"];
+        };
+    };
+    getBatchAccountLogs: {
+        parameters: {
+            query?: {
+                page?: components["parameters"]["Page"];
+                page_size?: components["parameters"]["PageSize"];
+            };
+            header?: never;
+            path: {
+                batchId: components["parameters"]["BatchId"];
+                accountId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read-only account timeline scoped to the selected execution batch */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchAccountLogs"];
+                };
+            };
+            default: components["responses"]["Problem"];
+        };
+    };
+    cancelPendingBatchOwnerGrants: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": components["parameters"]["CsrfHeader"];
+            };
+            path: {
+                batchId: components["parameters"]["BatchId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    confirmed: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description Only queued promotions whose request has never been sent are cancelled */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        cancelled: number;
+                    };
+                };
+            };
+            default: components["responses"]["Problem"];
+        };
+    };
+    createBatchOwnerGrant: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": components["parameters"]["CsrfHeader"];
+            };
+            path: {
+                batchId: components["parameters"]["BatchId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OwnerGrantRequest"];
+            };
+        };
+        responses: {
+            /** @description Explicit owner promotion queued; existing owners are never downgraded */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerGrantOperation"];
                 };
             };
             default: components["responses"]["Problem"];
@@ -5684,6 +6028,7 @@ export interface operations {
                 membership_status?: components["parameters"]["StandbyMembershipFilter"];
                 standby_batch_id?: components["parameters"]["StandbyBatchFilter"];
                 exclude_standby_batch_id?: components["parameters"]["ExcludedStandbyBatchFilter"];
+                invitation_available?: boolean;
             };
             header?: never;
             path?: never;

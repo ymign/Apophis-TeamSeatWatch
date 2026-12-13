@@ -5,7 +5,7 @@ import { formatDateTime } from '../shared/dateTime';
 type Label = { tone: StatusTone; label: string };
 export const rotationLabels: Record<RotationState, Label> = {
   not_started: { tone: 'gray', label: '未开始' }, joining: { tone: 'indigo', label: '邀请中' },
-  not_due: { tone: 'gray', label: '未到期' }, pending_removal: { tone: 'warning', label: '待清退' },
+  not_due: { tone: 'gray', label: '未到期' }, unscheduled: { tone: 'gray', label: '长期使用' }, pending_removal: { tone: 'warning', label: '待清退' },
   removing: { tone: 'indigo', label: '清退中' }, needs_attention: { tone: 'error', label: '需处理' },
   pending_check: { tone: 'warning', label: '待核验' }, completed: { tone: 'success', label: '已完成' },
 };

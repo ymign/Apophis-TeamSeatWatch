@@ -26,8 +26,9 @@ function OAuthResult({ target, started, diagnostic = false }: { target: Operatio
   const item = target.delivery;
   const running = oauthRunning(target, started);
   const failed = item?.status === 'unavailable' || ['blocked', 'unknown', 'failed'].includes(target.status);
+  const phoneRequired = (item?.unavailableReason ?? target.diagnosticCode) === 'oauth_phone_verification_required';
   return <Stack gap={4} align="center">
-    <StatusBadge tone={item?.status === 'ready' ? 'success' : running ? 'indigo' : failed ? 'warning' : 'gray'} label={item?.status === 'ready' ? '登录成功' : running ? '登录中' : failed ? '登录待处理' : '待登录'} />
+    <StatusBadge tone={item?.status === 'ready' ? 'success' : running ? 'indigo' : failed ? 'warning' : 'gray'} label={item?.status === 'ready' ? '登录成功' : running ? '登录中' : phoneRequired ? '需要手机号验证' : failed ? '登录待处理' : '待登录'} />
     {diagnostic && !running ? <OAuthDiagnostic target={target} /> : null}
   </Stack>;
 }
@@ -39,7 +40,9 @@ function OAuthDiagnostic({ target }: { target: OperationTarget }) {
 
 function invitationStatus(target: { status: string; invitationConfirmedAt?: string | undefined; diagnosticCode?: string | undefined }): { tone: StatusTone; label: string } {
   if (target.invitationConfirmedAt) return { tone: 'success', label: '邀请已确认' };
-  if (target.diagnosticCode === 'premium_capacity_exceeded') return { tone: 'warning', label: '等待席位' };
+  if (['queued', 'running'].includes(target.status) && target.diagnosticCode === 'invitation_confirming') return { tone: 'indigo', label: '正在自动确认邀请' };
+  if (['queued', 'running'].includes(target.status) && target.diagnosticCode === 'invitation_retrying') return { tone: 'indigo', label: '正在自动重试' };
+  if (['premium_capacity_exceeded', 'seat_capacity_exceeded'].includes(target.diagnosticCode ?? '')) return { tone: 'warning', label: '等待席位' };
   if (target.status === 'running') return { tone: 'indigo', label: '邀请处理中' };
   if (target.status === 'queued') return { tone: 'gray', label: '等待发送' };
   if (target.status === 'failed') return { tone: 'error', label: '邀请未完成' };
@@ -47,23 +50,25 @@ function invitationStatus(target: { status: string; invitationConfirmedAt?: stri
   return { tone: 'gray', label: '未发送' };
 }
 
-export default function BatchExecutionView({ task, step, onOpenOriginal, onReturnToOAuth }: { task: BatchOperationState; step: OperationStep; onOpenOriginal: (id: string) => void; onReturnToOAuth: () => void }) {
+export default function BatchExecutionView({ task, step, onOpenOriginal, onReturnToOAuth, onLogs }: { task: BatchOperationState; step: OperationStep; onOpenOriginal: (id: string) => void; onReturnToOAuth: () => void; onLogs: (accountId: string, identifier: string) => void }) {
   const copier = useRecordCopy();
   const { operationBatch: batch, detail, joinOperation: invitation, deliveries, pending, loading } = task;
   const editable = ['joining', 'serving'].includes(batch?.status ?? '') && !pending && !loading;
   const canJoin = task.progress.invited && ['joining', 'serving'].includes(batch?.status ?? '') && !pending && !loading && !invitation?.activeTaskCount;
   const targets = invitation?.targets ?? [];
   const cardHeading = step === 3 || step === 4;
-  const columnCount = step <= 2 ? 4 : 5;
+  const columnCount = step <= 1 ? 5 : step === 2 ? 4 : 5;
   const blockers = invitationBlockers(task.joinPreview);
+  const availableSeats = task.joinPreview?.seatCapacity?.remaining ?? task.joinPreview?.availablePremiumSeats;
+  const capacityCode = task.joinPreview?.targetSeatType === 'prolite' ? 'premium_capacity_exceeded' : 'seat_capacity_exceeded';
   return <Stack gap={16}>
     {step === 1 && batch?.motherAccountId && batch.workspaceId ? <WorkspaceSubscriptionNotice key={`${batch.motherAccountId}:${batch.workspaceId}`} motherAccountId={batch.motherAccountId} workspaceId={batch.workspaceId} preview={task.joinPreview} /> : null}
     <ActionNotice message={copier.notice} onClose={copier.dismissNotice} />
     <Paper withBorder radius={12} className="management-list-panel">
       <Group className="management-toolbar" justify="space-between"><Text fw={600}>{step === 0 ? '本次账号' : step === 1 ? '发送邀请' : step === 2 ? 'OAuth 登录' : step === 3 ? '生成卡密' : '本轮账号结果'}</Text>
         {step === 1 ? <Group gap={8}>
-          <TaskConcurrencyControl value={task.taskConcurrency.concurrency} limit={task.taskConcurrency.limit} disabled={!task.taskConcurrency.ready || Boolean(invitation) || Boolean(pending)} onChange={task.taskConcurrency.setConcurrency} />
-          {!invitation ? <Button disabled={!task.joinPreview?.canProceed || loading || Boolean(pending)} loading={pending === 'invite'} onClick={() => void task.invite()}>{task.joinPreview?.newInvitationCount && task.joinPreview.availablePremiumSeats === undefined ? '席位信息待同步' : task.joinPreview?.waitingSeatCount ? task.joinPreview.plannedInvitationCount ? `发送 ${task.joinPreview.plannedInvitationCount} 个邀请` : '暂无可邀请席位' : '发送全部邀请'}</Button> : <>
+          <Text size="sm" c="dimmed">同一空间按顺序发送</Text>
+          {!invitation ? <Button disabled={!task.joinPreview?.canProceed || loading || Boolean(pending)} loading={pending === 'invite'} onClick={() => void task.invite()}>{task.joinPreview?.newInvitationCount && availableSeats === undefined ? '席位信息待同步' : task.joinPreview?.waitingSeatCount ? task.joinPreview.plannedInvitationCount ? `发送 ${task.joinPreview.plannedInvitationCount} 个邀请` : '暂无可邀请席位' : '发送全部邀请'}</Button> : <>
             <Text size="sm">邀请已确认 {invitation.invitationConfirmedCount} / {batch?.targetCount ?? 0}</Text>
             {!task.progress.allInvited && !invitation.activeTaskCount ? <>
               {invitation.retryableInvitationCount > 0 ? <Button variant="default" loading={pending === 'retry'} disabled={Boolean(pending) || loading || !task.joinPreview?.canProceed} onClick={() => void task.continueInvitation('retry')}>继续邀请未发送账号</Button> : null}
@@ -78,16 +83,18 @@ export default function BatchExecutionView({ task, step, onOpenOriginal, onRetur
         </Group> : null}
         {cardHeading ? <Group gap={12}><Text size="sm">已生成 {deliveries?.cardCount ?? 0} / {batch?.targetCount ?? 0}</Text>{step === 3 && !task.progress.cardsSaved ? <Button disabled={!editable || !task.progress.canGenerateCards} loading={pending === 'cards'} onClick={() => void task.generateAllCards()}>生成成功账号卡密</Button> : null}<Button variant="default" disabled={Boolean(pending) || loading || !deliveries?.cardCount} loading={pending === 'export'} onClick={() => void task.exportCards()}>导出本轮卡密</Button></Group> : null}
       </Group>
+      {step === 1 && invitation?.activeTaskCount ? <Text px={24} py={12} size="sm" c="indigo" role="status">正在发送并自动核对邀请，页面会自动更新，无需手动同步。</Text> : null}
       {blockers.length > 0 && step === 1 ? <Box px={24} py={16}>{blockers.map(item => <Text key={item.code} size="sm" c="warning" role="status">{item.message}</Text>)}{task.joinPreview?.activeBatchId ? <Button variant="subtle" size="sm" mt={8} onClick={() => onOpenOriginal(task.joinPreview!.activeBatchId!)}>查看原操作</Button> : null}</Box> : null}
       {cardHeading && !task.progress.loggedIn ? <Group px={24} py={12} justify="space-between"><Text size="sm" role="status">OAuth 成功 {deliveries?.readyCount ?? 0} · 未完成 {Math.max(0, (batch?.targetCount ?? 0) - (deliveries?.readyCount ?? 0))}</Text><Button variant="subtle" size="sm" onClick={onReturnToOAuth}>返回 OAuth 登录</Button></Group> : null}
       {task.cardProgress && step === 3 ? <Text px={24} py={12} size="sm" role="status">处理 {task.cardProgress.done} / {task.cardProgress.total} · 待确认 {Object.keys(task.rowErrors).length}</Text> : null}
       <Table.ScrollContainer minWidth={cardHeading ? 850 : 650}><Table className="management-table" aria-busy={loading}>
-        <Table.Thead><Table.Tr><Table.Th className="account-identity-cell">账号</Table.Th>{step <= 1 ? <><Table.Th>席位类型</Table.Th><Table.Th>邀请状态</Table.Th><Table.Th>处理结果</Table.Th></> : step === 2 ? <><Table.Th>登录结果</Table.Th><Table.Th>处理结果</Table.Th><Table.Th>操作</Table.Th></> : <><Table.Th>登录结果</Table.Th>{cardHeading ? <><Table.Th>卡密</Table.Th><Table.Th>卡密状态</Table.Th></> : <Table.Th>处理结果</Table.Th>}<Table.Th>操作</Table.Th></>}</Table.Tr></Table.Thead>
-        <Table.Tbody>{step <= 1 ? (invitation?.targets ?? detail?.targets.map((item) => ({ id: item.id, identifier: item.identifier, targetAccountId: item.id, status: 'not_started', invitationConfirmedAt: undefined, diagnosticCode: task.joinPreview?.availablePremiumSeats === 0 ? 'premium_capacity_exceeded' : undefined })) ?? []).map((item) => <Table.Tr key={item.id}>
+        <Table.Thead><Table.Tr><Table.Th className="account-identity-cell">账号</Table.Th>{step <= 1 ? <><Table.Th>席位类型</Table.Th><Table.Th>邀请状态</Table.Th><Table.Th>处理结果</Table.Th><Table.Th>操作</Table.Th></> : step === 2 ? <><Table.Th>登录结果</Table.Th><Table.Th>处理结果</Table.Th><Table.Th>操作</Table.Th></> : <><Table.Th>登录结果</Table.Th>{cardHeading ? <><Table.Th>卡密</Table.Th><Table.Th>卡密状态</Table.Th></> : <Table.Th>处理结果</Table.Th>}<Table.Th>操作</Table.Th></>}</Table.Tr></Table.Thead>
+        <Table.Tbody>{step <= 1 ? (invitation?.targets ?? detail?.targets.map((item) => ({ id: item.id, identifier: item.identifier, targetAccountId: item.id, status: 'not_started', invitationConfirmedAt: undefined, diagnosticCode: availableSeats === 0 ? capacityCode : undefined })) ?? []).map((item) => <Table.Tr key={item.id}>
           <Table.Td className="account-identity-cell"><AccountIdentity identifier={item.identifier} /></Table.Td>
           <Table.Td><StatusBadge tone="indigo" label={seatTypeLabel(task.joinOperation?.targetSeatType ?? task.joinPreview?.targetSeatType)} /></Table.Td>
           <Table.Td><StatusBadge {...invitationStatus(item)} /></Table.Td>
           <Table.Td>{'stageResults' in item ? <JoinResult target={item} phase="invitation" /> : '—'}</Table.Td>
+          <Table.Td><Button variant="subtle" size="xs" aria-label={`查看 ${item.identifier} 的操作日志`} onClick={() => onLogs(item.targetAccountId, item.identifier)}>日志</Button></Table.Td>
         </Table.Tr>) : step === 2 ? (invitation?.targets ?? []).map((target) => {
           const running = oauthRunning(target, Boolean(batch?.loginStartedAt));
           return <Table.Tr key={target.id}>

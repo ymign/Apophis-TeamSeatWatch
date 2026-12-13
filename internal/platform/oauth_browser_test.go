@@ -6,6 +6,7 @@ import (
 	"github.com/chromedp/cdproto/network"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -75,6 +76,60 @@ func TestWorkspaceOAuthBrowserGuardsExactWorkspaceAndCallback(t *testing.T) {
 
 func fixtureWorkspaceOAuthBrowser(_ context.Context, source *http.Client, _ http.CookieJar, _ string) (http.RoundTripper, func(), error) {
 	return source.Transport, func() {}, nil
+}
+
+func TestDeliveryPhoneVerificationStopsWithoutReloginOrTokenRequests(t *testing.T) {
+	for _, stage := range []string{"authorize_redirect", "account_selection", "browser_document"} {
+		t.Run(stage, func(t *testing.T) {
+			protocol := &deliveryFlowTransport{}
+			client := &http.Client{Timeout: time.Second, Transport: accountsRoundTrip(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/add-phone" || req.URL.Path == "/oauth/token" || strings.Contains(req.URL.Path, "/verify") {
+					t.Fatalf("手机号验证应交还人工处理，意外请求：%s", req.URL.Path)
+				}
+				if stage == "authorize_redirect" && req.URL.Path == "/oauth/authorize" {
+					return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": []string{officialAuthBase + "/add-phone?private=never-persist"}}, Body: http.NoBody, Request: req}, nil
+				}
+				if stage == "browser_document" && req.URL.Path == "/oauth/authorize" {
+					final, _ := http.NewRequest(http.MethodGet, officialAuthBase+"/add-phone", nil)
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody, Request: final}, nil
+				}
+				if req.URL.Path == "/api/accounts/session/select" {
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"continue_url":"https://auth.openai.com/add-phone?private=never-persist"}`)), Request: req}, nil
+				}
+				return protocol.RoundTrip(req)
+			})}
+			config, _ := NewHTTPConfig(officialChatBase)
+			config.workspaceBrowser = fixtureWorkspaceOAuthBrowser
+			reader, _ := config.Reader(client, Credentials{LoginIdentifier: "member@example.com", Password: "pw"})
+			saved := PersonalSession{AccessToken: personalFixtureToken(time.Now(), nil), DeviceID: "device", ExpiresAt: time.Now().Add(time.Hour), Cookies: []SessionCookie{{Name: "__Secure-next-auth.session-token", Value: "saved-cookie"}}}
+			_, err := reader.CreateDeliveryCredentials(t.Context(), DeliveryCredentialRequest{Identifier: "member@example.com", Password: "pw", TOTPSecret: "JBSWY3DPEHPK3PXP", Workspace: "workspace-1", PersonalSession: &saved})
+			if !errors.Is(err, ErrOAuthPhoneVerificationRequired) || errors.Is(err, ErrBrowserSessionExpired) || OAuthFailureCode(err) != "oauth_phone_verification_required" || NormalizeDiagnostic(OAuthFailureCode(err)) != "oauth_phone_verification_required" {
+				t.Fatalf("手机号要求被错误分类：%v", err)
+			}
+			if protocol.loginRequests != 0 || protocol.workspaceSteps != 0 || strings.Contains(err.Error(), "never-persist") {
+				t.Fatal("手机号要求不应触发重新登录、空间选择或暴露上游参数")
+			}
+		})
+	}
+}
+
+func TestWorkspaceOAuthCapturesPhoneRedirectWithoutNavigatingToIt(t *testing.T) {
+	browser := &workspaceOAuthBrowser{workspace: "workspace-1"}
+	state := "expected"
+	browser.state.Store(&state)
+	request, _ := http.NewRequest(http.MethodGet, officialAuthBase+"/add-phone?private=never-persist", nil)
+	if !errors.Is(browser.validate(request), ErrOAuthPhoneVerificationRequired) {
+		t.Fatal("手机号页面应返回明确的人工验证要求")
+	}
+	if browser.allowed(&network.Request{Method: http.MethodGet, URL: request.URL.String()}) || browser.terminal.Load() == nil || *browser.terminal.Load() != officialAuthBase+"/add-phone" {
+		t.Fatal("浏览器必须截获验证跳转并去掉参数")
+	}
+	for _, raw := range []string{"https://example.com/add-phone", "http://auth.openai.com/add-phone", "https://user@auth.openai.com/add-phone", "https://auth.openai.com:443/add-phone", "https://auth.openai.com/error?next=/add-phone"} {
+		parsed, _ := url.Parse(raw)
+		if authorizationInteractionError(parsed) != nil {
+			t.Fatal("未确认的地址不能视为官方手机号验证要求")
+		}
+	}
 }
 
 func TestDeliveryOAuthKeepsBrowserContextAfterPersonalLogin(t *testing.T) {

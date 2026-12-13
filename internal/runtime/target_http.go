@@ -160,6 +160,9 @@ func (h *OwnerAuthHandler) listTargetAccounts(w http.ResponseWriter, r *http.Req
 		tokenWhere = targetTokenFilterSQL
 	}
 	args := []any{statusValue, probeValue, searchValue, domainValue, tokenValue, owner.OwnerID, membershipValue, params.StandbyBatchId, params.ExcludeStandbyBatchId}
+	if params.InvitationAvailable != nil && *params.InvitationAvailable {
+		where += ` AND target.status='active' AND NOT EXISTS(SELECT 1 FROM tsw_target_workspace_occupancy occupied WHERE occupied.target_account_id=target.id) `
+	}
 	countQuery, countArgs := `SELECT count(*)`+filteredFrom+where+tokenWhere+` AND $2::text='' AND $6::uuid IS NOT NULL`, args
 	if probeValue != "" {
 		countQuery, countArgs = `SELECT count(*)`+filteredFrom+targetListPersonalSQL+where+probeWhere+tokenWhere, args
@@ -205,6 +208,10 @@ func (h *OwnerAuthHandler) listTargetAccounts(w http.ResponseWriter, r *http.Req
 	}
 	rows.Close()
 	if err := h.loadPagePersonalAccess(r.Context(), response.Items); err != nil {
+		h.targetFailure(w, r, err)
+		return
+	}
+	if err := h.loadTargetOccupancy(r.Context(), response.Items); err != nil {
 		h.targetFailure(w, r, err)
 		return
 	}

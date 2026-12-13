@@ -22,6 +22,8 @@ var ErrChanged = errors.New("account session reservation superseded")
 // generation locks and a replacement advances verified_at atomically.
 const InvalidATSQL = `EXISTS (SELECT 1 FROM tsw_personal_probe_items item WHERE item.target_account_id=target.id AND item.outcome='credential_invalid' AND item.http_status=401 AND item.finished_at>=session.verified_at)`
 
+const AcquisitionTimeout = 90 * time.Second
+
 type Store struct {
 	Pool    *pgxpool.Pool
 	KeyRing auth.KeyRing
@@ -43,7 +45,7 @@ type reservation struct {
 // fresh is used only after a browser authorization explicitly rejects its session.
 // published runs in the successful publication transaction (e.g. Owner rotation).
 func (s Store) Ensure(ctx context.Context, id uuid.UUID, adapter platform.PersonalSessionRefresher, fresh bool, published func(pgx.Tx) error) (Result, error) {
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, AcquisitionTimeout)
 	defer cancel()
 	r, err := s.reserve(ctx, id, fresh)
 	if err != nil {
@@ -65,11 +67,18 @@ func (s Store) Ensure(ctx context.Context, id uuid.UUID, adapter platform.Person
 		switch {
 		case errors.Is(err, platform.ErrPersonalRefreshUnavailable):
 			result = platform.PersonalRefreshResult{Status: "unavailable"}
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+			if result.Failure == nil || !platform.ValidatePersonalRefresh(result, time.Now()) {
+				result = platform.PersonalRefreshResult{Status: "refresh_failed", Failure: &platform.PersonalRefreshFailure{Code: "network_timeout"}}
+			}
 		case err != nil || !platform.ValidatePersonalRefresh(result, time.Now()):
 			result = platform.PersonalRefreshResult{Status: "refresh_failed"}
 		}
 	}
-	if err = s.publish(ctx, id, r, result, published); err != nil {
+	// 登录超时后仍需发布失败事实，清理 verifying 状态并保留准确的重试原因。
+	final, stopFinal := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer stopFinal()
+	if err = s.publish(final, id, r, result, published); err != nil {
 		return Result{}, err
 	}
 	return Result{Status: result.Status, Session: result.Session, Failure: result.Failure}, nil
@@ -106,7 +115,7 @@ func (s Store) reserve(ctx context.Context, id uuid.UUID, fresh bool) (reservati
 	if err != nil {
 		return r, err
 	}
-	if status != nil && *status == "verifying" && checked != nil && checked.After(time.Now().Add(-time.Minute)) {
+	if status != nil && *status == "verifying" && checked != nil && checked.After(time.Now().Add(-AcquisitionTimeout-30*time.Second)) {
 		r.existing = "verifying"
 		return r, tx.Commit(ctx)
 	}

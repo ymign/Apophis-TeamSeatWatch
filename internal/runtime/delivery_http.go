@@ -280,7 +280,7 @@ func (h *OwnerAuthHandler) activateMembershipCard(w http.ResponseWriter, r *http
 	}
 	defer tx.Rollback(r.Context())
 	var workspaceID, batchStatus, assetStatus, materialStatus string
-	var deadline time.Time
+	var deadline *time.Time
 	err = tx.QueryRow(r.Context(), `SELECT binding.workspace_id,batch.status,asset.status,batch.planned_at,credential.material_status
 		FROM tsw_batch_memberships membership
 		JOIN tsw_batches batch ON batch.id=membership.batch_id
@@ -296,7 +296,7 @@ func (h *OwnerAuthHandler) activateMembershipCard(w http.ResponseWriter, r *http
 		h.deliveryFailure(w, r, err)
 		return
 	}
-	if (batchStatus != "joining" && batchStatus != "serving") || assetStatus != "ready" || materialStatus != "complete" || !deadline.After(time.Now()) {
+	if (batchStatus != "joining" && batchStatus != "serving") || assetStatus != "ready" || materialStatus != "complete" || (deadline != nil && !deadline.After(time.Now())) {
 		h.rejectOwnerMutation(w, r, owner, "card.activate", "conflict", http.StatusConflict, "delivery_not_ready", "Conflict", "The OAuth delivery is not ready for card activation")
 		return
 	}

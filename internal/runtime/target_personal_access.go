@@ -37,7 +37,7 @@ func (h *OwnerAuthHandler) RefreshTargetPersonalAccess(w http.ResponseWriter, r 
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), accountsession.AcquisitionTimeout)
 	defer cancel()
 	result, err := (accountsession.Store{Pool: h.pool, KeyRing: h.keyRing}).Ensure(ctx, id, h.personalRefresh, false, func(tx pgx.Tx) error {
 		// Acquiring business AT does not change Owner permissions. Recheck the
@@ -81,7 +81,7 @@ func (h *OwnerAuthHandler) RefreshTargetPersonalAccess(w http.ResponseWriter, r 
 	writeJSON(w, http.StatusOK, response)
 }
 
-const targetPersonalAccessProjectionSQL = `target.id,CASE WHEN (access.status='refresh_failed' AND session.target_account_id IS NOT NULL) OR access.status='ready' AND (session.target_account_id IS NULL OR session.expires_at<=now()+interval '1 minute' OR ` + accountsession.InvalidATSQL + `) THEN 'session_expired' WHEN access.status='verifying' AND access.checked_at<now()-interval '1 minute' THEN 'refresh_failed' ELSE access.status END,access.checked_at,session.expires_at,credential.secret_revision,session.key_version,session.nonce,session.sealed_session`
+const targetPersonalAccessProjectionSQL = `target.id,CASE WHEN (access.status='refresh_failed' AND session.target_account_id IS NOT NULL) OR access.status='ready' AND (session.target_account_id IS NULL OR session.expires_at<=now()+interval '1 minute' OR ` + accountsession.InvalidATSQL + `) THEN 'session_expired' WHEN access.status='verifying' AND access.checked_at<now()-interval '2 minutes' THEN 'refresh_failed' ELSE access.status END,access.checked_at,session.expires_at,credential.secret_revision,session.key_version,session.nonce,session.sealed_session`
 
 const targetPersonalAccessFromSQL = ` FROM tsw_target_accounts target JOIN tsw_target_credentials credential ON credential.target_account_id=target.id LEFT JOIN tsw_target_personal_access access ON access.target_account_id=target.id AND access.secret_revision=credential.secret_revision LEFT JOIN tsw_target_personal_sessions session ON session.target_account_id=target.id AND session.secret_revision=credential.secret_revision AND session.attempt=access.attempt `
 

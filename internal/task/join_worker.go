@@ -23,6 +23,9 @@ func (w *Worker) runJoin(ctx context.Context, item Task, lease *egress.Lease) er
 	if err != nil {
 		return w.finishJoinFailure(ctx, item, "platform_credential_unavailable", "credential_resolution", "failed")
 	}
+	if target.MembershipOnly && target.InvitationConfirmed && item.TaskType == "join" {
+		return w.runInvitationAcceptance(ctx, item, lease, target)
+	}
 	if target.OAuthAuthorized && target.InvitationConfirmed {
 		return w.runWorkspaceAuthorization(ctx, item, lease, target)
 	}
@@ -44,8 +47,9 @@ func (w *Worker) runJoin(ctx context.Context, item Task, lease *egress.Lease) er
 	if err := w.Store.MarkJoinSideEffectStarted(ctx, item, "send_invitation"); err != nil {
 		return err
 	}
+	invitationStarted := time.Now()
 	invitation, inviteErr := joiner.Invite(ctx, target.PlatformWorkspace, target.TargetIdentifier)
-	if err := w.recordJoinStage(ctx, item, "send_invitation", invitation, inviteErr); err != nil {
+	if err := w.recordJoinStage(ctx, item, "send_invitation", invitation, inviteErr, time.Since(invitationStarted)); err != nil {
 		return err
 	}
 	if inviteErr != nil || !invitation.Success {
@@ -53,9 +57,12 @@ func (w *Worker) runJoin(ctx context.Context, item Task, lease *egress.Lease) er
 		if code == "" {
 			code = "invitation_unconfirmed"
 		}
+		if !invitation.RequestSent && !invitation.RequestMayHaveEffect && (inviteErr != nil || code == "seat_capacity_unknown" || code == "premium_capacity_unknown") && item.AttemptNo < joinConfirmationAttempts {
+			return w.Store.RetryUnsentJoin(ctx, item, target, "invitation_retrying", true)
+		}
 		status := "failed"
 		if invitation.RequestMayHaveEffect {
-			status = "unknown"
+			return w.Store.FinishJoin(ctx, item, target, "unknown", code, code, "send_invitation", nil)
 		}
 		return w.finishJoin(ctx, item, target, status, code, code, "send_invitation", nil)
 	}
@@ -121,7 +128,7 @@ func (w *Worker) runWorkspaceAuthorization(ctx context.Context, item Task, lease
 	if err != nil || probe.Status != oauthdomain.ProbeOK || !validDeliveryCredentials(login, credentials, probe) {
 		return w.finishJoin(ctx, item, target, "blocked", "oauth_probe_failed", "oauth_probe_failed", "oauth_login", nil)
 	}
-	// Use the OAuth-confirmed subject to read the real premium member. This read
+	// Use the OAuth-confirmed subject to read the actual requested member seat. This read
 	// validates the resulting relationship; it does not authorize another join.
 	joiner, err := w.Joiner(ctx, lease.Client(), target)
 	if err != nil {
@@ -131,7 +138,7 @@ func (w *Worker) runWorkspaceAuthorization(ctx context.Context, item Task, lease
 	if err != nil || !member.Complete || !member.Present {
 		return w.finishJoin(ctx, item, target, "unknown", "member_not_confirmed", "member_not_confirmed", "oauth_login", nil)
 	}
-	if member.SeatType != "prolite" || member.PlatformMemberID != credentials.PlatformSubjectID {
+	if member.SeatType != target.SeatType || member.PlatformMemberID != credentials.PlatformSubjectID {
 		return w.finishJoin(ctx, item, target, "blocked", "seat_type_mismatch", "seat_type_mismatch", "oauth_login", nil)
 	}
 	if err = lease.Remeasure(ctx); err != nil {
@@ -155,10 +162,14 @@ func (w *Worker) runJoinReconcile(ctx context.Context, item Task, lease *egress.
 	if err := lease.Remeasure(ctx); err != nil {
 		return w.finishJoinReconcile(ctx, item, target, platform.MembershipResult{ErrorCode: "proxy_egress_drift"})
 	}
+	checkStarted := time.Now()
 	member, verifyErr := joiner.VerifyMembership(ctx, target.PlatformWorkspace, target.TargetIdentifier, target.PlatformSubjectID)
 	if verifyErr != nil || !member.Complete {
 		member.Complete = false
 		member.ErrorCode = "membership_unknown"
+	}
+	if err = w.recordMembershipCheck(ctx, item, target, member, checkStarted); err != nil {
+		return err
 	}
 	if err := lease.Remeasure(ctx); err != nil {
 		return w.finishJoinReconcile(ctx, item, target, platform.MembershipResult{ErrorCode: "proxy_egress_drift"})
@@ -166,7 +177,7 @@ func (w *Worker) runJoinReconcile(ctx context.Context, item Task, lease *egress.
 	return w.finishJoinReconcile(ctx, item, target, member)
 }
 
-func (w *Worker) recordJoinStage(ctx context.Context, item Task, stage string, receipt platform.JoinAttemptResult, attemptErr error) error {
+func (w *Worker) recordJoinStage(ctx context.Context, item Task, stage string, receipt platform.JoinAttemptResult, attemptErr error, duration time.Duration) error {
 	if attemptErr != nil {
 		receipt.Success = false
 		if receipt.ErrorCode == "" {
@@ -176,7 +187,7 @@ func (w *Worker) recordJoinStage(ctx context.Context, item Task, stage string, r
 			}
 		}
 	}
-	return w.Store.RecordJoinStageResult(ctx, item, stage, receipt)
+	return w.Store.recordJoinStageResult(ctx, item, stage, receipt, duration)
 }
 
 func (w *Worker) finishJoin(ctx context.Context, item Task, target JoinTarget, status, outcome, diagnostic, stage string, member *platform.MembershipResult) error {

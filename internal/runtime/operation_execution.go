@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/xft0202/Apophis-TeamSeatWatch/internal/audit"
 	"github.com/xft0202/Apophis-TeamSeatWatch/internal/generated/ownerapi"
+	"github.com/xft0202/Apophis-TeamSeatWatch/internal/platform"
 )
 
 // Reset detaches the selection only. Executed batches and their frozen targets survive.
@@ -54,7 +55,7 @@ func (h *OwnerAuthHandler) PrepareOperationDraft(w http.ResponseWriter, r *http.
 		return
 	}
 	var request ownerapi.PrepareOperationDraft
-	if !decodeJSON(w, r, &request) || request.ExpectedVersion < 1 || request.PlannedAt.IsZero() {
+	if !decodeJSON(w, r, &request) || request.ExpectedVersion < 1 {
 		writeProblem(w, r, 422, "invalid_operation_plan", "Invalid Request", "A valid plan is required", 0)
 		return
 	}
@@ -74,7 +75,7 @@ func (h *OwnerAuthHandler) PrepareOperationDraft(w http.ResponseWriter, r *http.
 		batchID = d.ExecutionBatchId.String()
 		var status string
 		var matches bool
-		err = tx.QueryRow(r.Context(), `SELECT status,binding_id=$2 AND planned_at=$3 AND source_standby_batch_id=$4 AND (SELECT count(*) FROM tsw_batch_targets WHERE batch_id=$1)=jsonb_array_length($5::jsonb) AND NOT EXISTS(SELECT 1 FROM tsw_batch_targets t WHERE t.batch_id=$1 AND NOT EXISTS(SELECT 1 FROM jsonb_to_recordset($5::jsonb) AS c("accountId" uuid) WHERE c."accountId"=t.target_account_id)) FROM tsw_batches WHERE id=$1 FOR UPDATE`, batchID, request.BindingId, request.PlannedAt, d.BatchId, mustDraftJSON(d.Children)).Scan(&status, &matches)
+		err = tx.QueryRow(r.Context(), `SELECT status,binding_id=$2 AND planned_at IS NOT DISTINCT FROM $3::timestamptz AND source_standby_batch_id IS NOT DISTINCT FROM $4::uuid AND (SELECT count(*) FROM tsw_batch_targets WHERE batch_id=$1)=jsonb_array_length($5::jsonb) AND NOT EXISTS(SELECT 1 FROM tsw_batch_targets t WHERE t.batch_id=$1 AND NOT EXISTS(SELECT 1 FROM jsonb_to_recordset($5::jsonb) AS c("accountId" uuid) WHERE c."accountId"=t.target_account_id)) FROM tsw_batches WHERE id=$1 FOR UPDATE`, batchID, request.BindingId, request.PlannedAt, d.BatchId, mustDraftJSON(d.Children)).Scan(&status, &matches)
 		if err != nil {
 			h.workspaceFailure(w, r, err)
 			return
@@ -97,7 +98,7 @@ func (h *OwnerAuthHandler) PrepareOperationDraft(w http.ResponseWriter, r *http.
 			return
 		}
 	}
-	if d.Version != request.ExpectedVersion || d.BatchId == nil || d.WorkspaceId == nil || d.MotherAccountId == nil || len(d.Children) == 0 {
+	if d.Version != request.ExpectedVersion || d.WorkspaceId == nil || d.MotherAccountId == nil || len(d.Children) == 0 {
 		h.draftChangeError(w, r, errDraftConflict)
 		return
 	}
@@ -107,12 +108,12 @@ func (h *OwnerAuthHandler) PrepareOperationDraft(w http.ResponseWriter, r *http.
 			h.workspaceFailure(w, r, e)
 			return
 		}
-		if previous.Rotation.State != ownerapi.BatchRotationStateCompleted || previous.BindingId != request.BindingId || (previous.SourceBatchId != nil && *previous.SourceBatchId == *d.BatchId) {
+		if previous.Rotation.State != ownerapi.BatchRotationStateCompleted || previous.BindingId != request.BindingId || d.BatchId == nil || (previous.SourceBatchId != nil && *previous.SourceBatchId == *d.BatchId) {
 			writeProblem(w, r, 409, "invalid_rotation_successor", "Conflict", "The previous rotation or selected source batch is invalid", 0)
 			return
 		}
 	}
-	if !request.PlannedAt.After(time.Now()) {
+	if request.PlannedAt != nil && !request.PlannedAt.After(time.Now()) {
 		writeProblem(w, r, 422, "invalid_planned_at", "Invalid Request", "Planned removal must be in the future", 0)
 		return
 	}
@@ -139,11 +140,13 @@ func (h *OwnerAuthHandler) PrepareOperationDraft(w http.ResponseWriter, r *http.
 		h.draftChangeError(w, r, err)
 		return
 	}
-	var sourceName string
-	err = tx.QueryRow(r.Context(), `SELECT name FROM tsw_standby_child_batches WHERE id=$1 AND deleted_at IS NULL AND version=$2 FOR SHARE`, d.BatchId, d.BatchVersion).Scan(&sourceName)
-	if err != nil {
-		h.draftChangeError(w, r, err)
-		return
+	sourceName := "自选账号"
+	if d.BatchId != nil {
+		err = tx.QueryRow(r.Context(), `SELECT name FROM tsw_standby_child_batches WHERE id=$1 AND deleted_at IS NULL AND version=$2 FOR SHARE`, d.BatchId, d.BatchVersion).Scan(&sourceName)
+		if err != nil {
+			h.draftChangeError(w, r, err)
+			return
+		}
 	}
 	selection := ownerapi.StandbyChildSelection{Members: []ownerapi.StandbyChildSelectionMember{}}
 	ids := make([]uuid.UUID, 0, len(d.Children))
@@ -156,8 +159,12 @@ func (h *OwnerAuthHandler) PrepareOperationDraft(w http.ResponseWriter, r *http.
 		h.draftChangeError(w, r, err)
 		return
 	}
+	if err = checkTargetOccupancy(r.Context(), tx, ids, d.ExecutionBatchId); err != nil {
+		h.draftChangeError(w, r, err)
+		return
+	}
 	for _, source := range memberships {
-		if source == nil || *source != *d.BatchId {
+		if d.BatchId != nil && (source == nil || *source != *d.BatchId) {
 			h.draftChangeError(w, r, errDraftConflict)
 			return
 		}
@@ -221,7 +228,7 @@ func (h *OwnerAuthHandler) StartBatchAccountLogin(w http.ResponseWriter, r *http
 		return
 	}
 	if !canStart {
-		writeProblem(w, r, 409, "invitation_incomplete", "Conflict", "尚无已确认的高级席位邀请，请先发送邀请；已确认账号可单独继续 OAuth 登录", 0)
+		writeProblem(w, r, 409, "invitation_incomplete", "Conflict", "尚无已确认的邀请，请先发送邀请；已确认账号可单独继续 OAuth 登录", 0)
 		return
 	}
 	if request.TargetAccountId != nil {
@@ -319,8 +326,8 @@ func (h *OwnerAuthHandler) RetryBatchInvitation(w http.ResponseWriter, r *http.R
 		writeProblem(w, r, 409, "retry_not_available", "Conflict", "This batch has no invitations to retry", 0)
 		return
 	}
-	var operationID, workspaceID string
-	err = tx.QueryRow(r.Context(), `SELECT id,workspace_id FROM tsw_operations WHERE batch_id=$1 AND operation_type='join' ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, batchID).Scan(&operationID, &workspaceID)
+	var operationID, workspaceID, seatType string
+	err = tx.QueryRow(r.Context(), `SELECT id,workspace_id,input_snapshot->>'seat_type' FROM tsw_operations WHERE batch_id=$1 AND operation_type='join' ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, batchID).Scan(&operationID, &workspaceID, &seatType)
 	if err != nil {
 		h.joinFailure(w, r, err)
 		return
@@ -367,13 +374,13 @@ func (h *OwnerAuthHandler) RetryBatchInvitation(w http.ResponseWriter, r *http.R
 	for i, target := range targets {
 		ids[i] = uuid.MustParse(target.account)
 	}
-	capacity, newTargets, err := invitationCapacityTx(r.Context(), tx, batch.WorkspaceId, verificationID, facts, ids)
+	capacity, newTargets, err := invitationCapacityTx(r.Context(), tx, batch.WorkspaceId, verificationID, facts, ids, seatType)
 	if err != nil {
 		h.joinFailure(w, r, err)
 		return
 	}
 	if !capacity.Known && len(newTargets) > 0 {
-		writeProblem(w, r, 409, "premium_capacity_unknown", "Conflict", "请同步高级席位开通数后继续邀请", 0)
+		writeProblem(w, r, 409, platform.InvitationCapacityCode(capacity, seatType), "Conflict", "请同步"+invitationSeatLabel(seatType)+"开通数后继续邀请", 0)
 		return
 	}
 	newTarget := map[string]bool{}
@@ -385,7 +392,7 @@ func (h *OwnerAuthHandler) RetryBatchInvitation(w http.ResponseWriter, r *http.R
 
 	for _, target := range targets {
 		if newTarget[target.account] && remaining == 0 {
-			_, err = tx.Exec(r.Context(), `UPDATE tsw_operation_targets SET status='blocked',outcome_code='invitation_waiting_for_seat',diagnostic_code='premium_capacity_exceeded' WHERE id=$1`, target.id)
+			_, err = tx.Exec(r.Context(), `UPDATE tsw_operation_targets SET status='blocked',outcome_code='invitation_waiting_for_seat',diagnostic_code=$2 WHERE id=$1`, target.id, invitationWaitingSeatCode(seatType))
 			if err != nil {
 				break
 			}

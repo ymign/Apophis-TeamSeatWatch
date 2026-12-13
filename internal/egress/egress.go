@@ -311,6 +311,10 @@ func (r *Router) AdmitEndpoints(ctx context.Context, endpoints []Endpoint) (Admi
 }
 
 func (r *Router) admitSelected(ctx context.Context, endpoints []Endpoint, refresh map[string]bool) (Admission, error) {
+	return r.admitSelectedProgress(ctx, endpoints, refresh, nil)
+}
+
+func (r *Router) admitSelectedProgress(ctx context.Context, endpoints []Endpoint, refresh map[string]bool, publish func(Candidate)) (Admission, error) {
 	validatedAt := time.Now().UTC()
 	known := make(map[string]Candidate)
 	r.mu.Lock()
@@ -328,6 +332,11 @@ func (r *Router) admitSelected(ctx context.Context, endpoints []Endpoint, refres
 		code      string
 		steps     []ProbeStep
 	}, len(endpoints))
+	// 按输入顺序发布已完成的前缀，保留重复出口的确定性判定，无需等待整批探测完成。
+	var progress sync.Mutex
+	ready := make([]bool, len(endpoints))
+	next := 0
+	published := make(map[string]bool)
 	r.mu.Lock()
 	workers := r.config.ProbeConcurrency
 	r.mu.Unlock()
@@ -347,11 +356,26 @@ func (r *Router) admitSelected(ctx context.Context, endpoints []Endpoint, refres
 				} else {
 					candidate, steps, code = r.VerifyEndpoint(ctx, endpoints[index])
 				}
+				progress.Lock()
 				results[index] = struct {
 					candidate Candidate
 					code      string
 					steps     []ProbeStep
 				}{candidate: candidate, code: code, steps: steps}
+				ready[index] = true
+				for next < len(results) && ready[next] {
+					result := results[next]
+					key := string(result.candidate.Fingerprint[:])
+					if publish != nil && result.code == "" && !published[key] && ctx.Err() == nil {
+						published[key] = true
+						r.mu.Lock()
+						r.candidates[key] = result.candidate
+						r.mu.Unlock()
+						publish(result.candidate)
+					}
+					next++
+				}
+				progress.Unlock()
 			}
 		}(worker)
 	}

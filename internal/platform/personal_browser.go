@@ -50,19 +50,17 @@ func NewPersonalBrowser(ctx context.Context, source *http.Client, jar http.Cooki
 	defer stopInitialization()
 	// Bootstrap before restoring a saved session, so initialization cannot perform
 	// authenticated Workspace operations. All later requests retain this browser.
-	for _, origin := range []string{officialChatBase + "/", officialAuthBase + "/log-in", officialChatBase + "/"} {
-		response, _, navigateErr := transport.navigate(initialization, origin)
-		err = navigateErr
-		if err == nil {
-			response.Body.Close()
-			if response.StatusCode < 200 || response.StatusCode >= 300 {
-				err = &authHTTPError{status: response.StatusCode, browserChallenge: response.Header.Get("Cf-Mitigated") == "challenge"}
-			}
+	// 登录入口位于 ChatGPT；认证站点在真实跳转时初始化，避免每次登录先空跑两次跨站导航。
+	response, _, err := transport.navigate(initialization, officialChatBase+"/")
+	if err == nil {
+		response.Body.Close()
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			err = &authHTTPError{status: response.StatusCode, browserChallenge: response.Header.Get("Cf-Mitigated") == "challenge"}
 		}
-		if err != nil {
-			closeBrowser()
-			return nil, nil, err
-		}
+	}
+	if err != nil {
+		closeBrowser()
+		return nil, nil, err
 	}
 	if err = transport.restoreCookies(initialization); err != nil {
 		closeBrowser()

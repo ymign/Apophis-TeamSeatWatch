@@ -161,7 +161,7 @@ func TestAccountListPaginationAndSavedPersonalFilters(t *testing.T) {
 	if !expired.Items[0].TokenStatus.HasAccessToken || list("domain=paging.test&token_status=has_at").Total != 1 {
 		t.Fatal("expiry must not erase saved AT presence")
 	}
-	if _, err = pool.Exec(ctx, `UPDATE tsw_target_personal_access SET status='verifying',checked_at=now()-interval '2 minutes' WHERE target_account_id=$1`, id); err != nil {
+	if _, err = pool.Exec(ctx, `UPDATE tsw_target_personal_access SET status='verifying',checked_at=now()-interval '3 minutes' WHERE target_account_id=$1`, id); err != nil {
 		t.Fatal(err)
 	}
 	interrupted := list("domain=paging.test&search=account00")

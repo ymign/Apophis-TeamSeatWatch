@@ -1,14 +1,12 @@
 import { useDebouncedValue } from '@mantine/hooks';
 import { useEffect, useRef, useState } from 'react';
 import type { components } from '../generated/owner';
-import { getMotherAccount, getMotherDiscovery, getSelectedWorkspaceAccess, getSelectedWorkspaceVerification, listChildMaterials, listMotherAccounts, ownerProblem } from './auth';
+import { exchangeSelectedWorkspaceToken, getMotherAccount, getMotherDiscovery, getMotherPersonalAccess, getSelectedWorkspaceAccess, getSelectedWorkspaceVerification, listChildMaterials, listMotherAccounts, ownerProblem, refreshMotherPersonalAccess, runMotherDiscovery, verifySelectedWorkspace } from './auth';
 import { operationDraftApi, type Draft, type DraftChange } from './operationDraft';
 import { batchOperationsApi } from './batchOperations';
 import { standbyApi, type Batch, type Selection } from './standbyBatches';
 import { standbyWriteSelection } from './standbySelection';
 import { selectedWorkspaceOperationState } from './workspaceVerification';
-import { defaultPlannedAt } from './useBatchOperation';
-import { formatDateTimeInput, parseDateTimeInput } from '../shared/dateTime';
 
 type Mother = components['schemas']['MotherAccount'];
 export function useOperationSelection(active: boolean, onNotice: (message: string) => void, onRestore: (batchId: string | null) => void) {
@@ -28,6 +26,9 @@ export function useOperationSelection(active: boolean, onNotice: (message: strin
   const [batchTotal, setBatchTotal] = useState(0);
   const [batches, setBatches] = useState<Batch[]>([]);
   const [source, setSource] = useState<Batch | null>(null);
+  const [allAccounts, setAllAccounts] = useState(true);
+  const [accountSearch, setAccountSearch] = useState('');
+  const [showAssigned, setShowAssigned] = useState(false);
   const [discovery, setDiscovery] = useState<components['schemas']['MotherDiscovery'] | null>(null);
   const [workspaceReady, setWorkspaceReady] = useState(false);
   const [workspaceStatus, setWorkspaceStatus] = useState('');
@@ -38,10 +39,10 @@ export function useOperationSelection(active: boolean, onNotice: (message: strin
   const [rowsLoading, setRowsLoading] = useState(false);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-  const [plannedAt, setPlannedAt] = useState(defaultPlannedAt);
   const [dirty, setDirty] = useState(false);
   const [debouncedMother] = useDebouncedValue(motherSearch, 300);
   const [debouncedBatch] = useDebouncedValue(batchSearch, 300);
+  const [debouncedAccount] = useDebouncedValue(accountSearch, 300);
   const notice = useRef(onNotice); notice.current = onNotice;
   const restore = useRef(onRestore); restore.current = onRestore;
   const scope = useRef(0);
@@ -56,7 +57,7 @@ export function useOperationSelection(active: boolean, onNotice: (message: strin
       value.motherAccountId ? getMotherAccount(value.motherAccountId, signal) : null,
       value.batchId ? standbyApi.get(value.batchId, signal) : null,
       value.motherAccountId ? getMotherDiscovery(value.motherAccountId, signal) : null,
-      value.batchId ? standbyApi.preview('batch', [], '', value.batchId, undefined, signal) : null,
+      value.batchId ? standbyApi.preview('batch', [], '', value.batchId, { invitationAvailable: !value.executionBatchId }, signal) : value.children.length ? standbyApi.preview('selected', value.children.map(child => child.accountId), '', undefined, undefined, signal) : null,
     ]);
     if (signal?.aborted) return;
     const unauthorized = values.find((item) => item.status === 'rejected' && ownerProblem(item.reason).status === 401);
@@ -64,10 +65,11 @@ export function useOperationSelection(active: boolean, onNotice: (message: strin
     const [savedMother, savedSource, savedDiscovery, savedSelection] = values;
     setMother(savedMother?.status === 'fulfilled' ? savedMother.value : null);
     setSource(savedSource?.status === 'fulfilled' ? savedSource.value : null);
+    setAllAccounts(!value.batchId);
     setDiscovery(savedDiscovery?.status === 'fulfilled' ? savedDiscovery.value : null);
     setSelection(savedSelection?.status === 'fulfilled' ? savedSelection.value : null);
     setSelected(new Set(value.children.map((child) => child.accountId)));
-    setPlannedAt(value.plannedAt ? formatDateTimeInput(value.plannedAt) : defaultPlannedAt()); setDirty(false);
+    setDirty(false);
     if (!value.executionBatchId && values.some((item) => item.status === 'rejected')) notice.current('部分选择无法读取，请重新选择对应对象。');
   }
 
@@ -115,15 +117,15 @@ export function useOperationSelection(active: boolean, onNotice: (message: strin
     return () => controller.abort();
   }, [active, draft?.motherAccountId, draft?.workspaceId, revision]);
   useEffect(() => {
-    if (!active || !source) { setRows([]); setRowTotal(0); setRowsLoading(false); return; }
+    if (!active || !source && !allAccounts) { setRows([]); setRowTotal(0); setRowsLoading(false); return; }
     const controller = new AbortController(); setRowsLoading(true);
-    void listChildMaterials(page, '', undefined, pageSize, '', controller.signal, undefined, { batchId: source.id }).then((value) => {
+    void listChildMaterials(page, debouncedAccount, undefined, pageSize, '', controller.signal, undefined, { ...(source ? { batchId: source.id } : {}), invitationAvailable: !showAssigned }).then((value) => {
       if (controller.signal.aborted) return;
       const last = Math.max(1, Math.ceil(value.total / pageSize)); if (page > last) { setPage(last); return; }
       setRows(value.items); setRowTotal(value.total);
     }).catch(() => { if (!controller.signal.aborted) notice.current('批次账号读取失败，请刷新重试。'); }).finally(() => { if (!controller.signal.aborted) setRowsLoading(false); });
     return () => controller.abort();
-  }, [active, source?.id, page, pageSize, revision]);
+  }, [active, draft?.motherAccountId, draft?.workspaceId, source?.id, allAccounts, showAssigned, debouncedAccount, page, pageSize, revision]);
 
   async function change(body: Omit<DraftChange, 'expectedVersion'>) {
     const value = currentDraft.current ?? await operationDraftApi.start();
@@ -143,62 +145,80 @@ export function useOperationSelection(active: boolean, onNotice: (message: strin
       const value = await change({ choice: 'mother', motherAccountId: id });
       // Clear dependent local state immediately after the server accepts the
       // scope change, before any optional metadata read can fail.
-      setSource(null); setSelection(null); setSelected(new Set()); setRows([]); setRowTotal(0); setPage(1); setRowsLoading(false); setWorkspaceReady(false); setWorkspaceStatus(''); setDirty(true);
+      setSource(null); setAllAccounts(true); setSelection(null); setSelected(new Set()); setRows([]); setRowTotal(0); setPage(1); setRowsLoading(false); setWorkspaceReady(false); setWorkspaceStatus(''); setDirty(true);
       const [nextMother, nextDiscovery] = await Promise.all([getMotherAccount(id), getMotherDiscovery(id)]);
       setMother(nextMother); setDiscovery(nextDiscovery);
       if (value.workspaceId || value.batchId) notice.current('母号已切换，请重新选择空间和批次。');
     });
   }
-  async function chooseWorkspace(id: string) {
-    if (id === draft?.workspaceId) return;
+  async function connectMother() {
+    if (!draft?.motherAccountId) return;
     await mutate(async () => {
+      const id = draft.motherAccountId!;
+      let access = await getMotherPersonalAccess(id);
+      if (access.status !== 'ready') access = await refreshMotherPersonalAccess(id);
+      if (access.status !== 'ready') { notice.current('母号登录未成功，请在账号管理检查登录资料。'); return; }
+      const next = await runMotherDiscovery(id); setDiscovery(next);
+      setWorkspaceReady(false); setWorkspaceStatus('空间列表已更新，请选择或同步目标空间');
+      notice.current(next.workspaces.length ? '空间列表已更新，请选择目标空间。' : '此母号尚未发现可用空间，请检查账号和团队状态。');
+    });
+  }
+  async function chooseWorkspace(id: string, force = false) {
+    if (!draft?.motherAccountId || id === draft.workspaceId && workspaceReady && !force) return;
+    await mutate(async () => {
+      const motherId = draft.motherAccountId!;
+      let access = await getSelectedWorkspaceAccess(id, motherId);
+      if (access.status !== 'ready' || !access.expiresAt || Date.parse(access.expiresAt) <= Date.now()) access = await exchangeSelectedWorkspaceToken(id, motherId);
+      if (access.status !== 'ready') { notice.current('空间连接未成功，请重试同步。'); return; }
+      const facts = await verifySelectedWorkspace(id, motherId);
+      const state = selectedWorkspaceOperationState(facts, access, Date.now());
+      if (!state.ready) { setWorkspaceReady(false); setWorkspaceStatus(state.status); notice.current(state.status); return; }
       await change({ choice: 'workspace', workspaceId: id });
+      if (force && id === draft.workspaceId) { setWorkspaceReady(state.ready); setWorkspaceStatus(state.status); setDirty(true); return; }
       // A workspace change also invalidates the selected batch and account rows
       // on the server. Keep the client at the same clean state.
-      selectionRead.current?.abort(); setSource(null); setSelection(null); setSelected(new Set()); setRows([]); setRowTotal(0); setPage(1); setRowsLoading(false); setWorkspaceReady(false); setWorkspaceStatus(''); setDirty(true);
+      selectionRead.current?.abort(); setSource(null); setAllAccounts(true); setSelection(null); setSelected(new Set()); setRows([]); setRowTotal(0); setPage(1); setRowsLoading(false); setWorkspaceReady(false); setWorkspaceStatus(''); setDirty(true);
     });
   }
   async function chooseBatch(id: string) {
     if (id && id === draft?.excludedSourceBatchId) { notice.current('下一轮请选择其他来源批次。'); return; }
     selectionRead.current?.abort(); const controller = new AbortController(); selectionRead.current = controller;
-    setSelection(null); setSelected(new Set()); setSource(null); setPage(1); setDirty(true); setRows([]);
+    setAllAccounts(!id); setSelection(null); setSelected(new Set()); setSource(null); setPage(1); setDirty(true); setRows([]);
     if (!id) { setRowsLoading(false); return; }
     setRowsLoading(true); notice.current('');
     try {
-      const [batch, exact] = await Promise.all([standbyApi.get(id, controller.signal), standbyApi.preview('batch', [], '', id, undefined, controller.signal)]);
+      const [batch, exact] = await Promise.all([standbyApi.get(id, controller.signal), standbyApi.preview('batch', [], '', id, { invitationAvailable: true }, controller.signal)]);
       if (controller.signal.aborted) return;
       setSource(batch); setSelection(exact); setSelected(new Set(exact.members.map((item) => item.accountId)));
     } catch (error: unknown) { if (!controller.signal.aborted) { setRowsLoading(false); notice.current(ownerProblem(error).status === 409 ? '批次已变化，请刷新后重新选择。' : '批次选择读取失败，请重试。'); } }
   }
   async function selectEntireBatch() {
-    if (!source) return;
     selectionRead.current?.abort(); const controller = new AbortController(); selectionRead.current = controller;
-    const [batch, exact] = await Promise.all([standbyApi.get(source.id, controller.signal), standbyApi.preview('batch', [], '', source.id, undefined, controller.signal)]);
+    const [batch, exact] = await Promise.all([source ? standbyApi.get(source.id, controller.signal) : null, source ? standbyApi.preview('batch', [], '', source.id, { invitationAvailable: true }, controller.signal) : standbyApi.preview('filtered', [], debouncedAccount, undefined, { invitationAvailable: true }, controller.signal)]);
     if (!controller.signal.aborted) { setSource(batch); setSelection(exact); setSelected(new Set(exact.members.map((item) => item.accountId))); setDirty(true); }
   }
   async function prepare() {
-    if (locked.current || !draft?.workspaceId || !draft.motherAccountId || !source || !selection || !selected.size || !workspaceReady) return null;
+    if (locked.current || !draft?.workspaceId || !draft.motherAccountId || !selected.size || !workspaceReady) return null;
     locked.current = true; setPending(true); notice.current('');
     try {
-      const planned = parseDateTimeInput(plannedAt);
-      if (!planned || planned.getTime() <= Date.now()) { notice.current('计划清退时间必须晚于当前时间。'); return null; }
-      const children = standbyWriteSelection(selection).members.filter((item) => selected.has(item.accountId));
+      const exact = await standbyApi.preview('selected', [...selected], '', undefined, { invitationAvailable: true });
+      const children = standbyWriteSelection(exact).members;
       if (children.length !== selected.size) { notice.current('批次已变化，请重新选择账号。'); return null; }
-      const value = await change({ choice: 'children', batchId: source.id, batchVersion: source.version, children });
+      const value = await change({ choice: 'children', ...(source ? { batchId: source.id, batchVersion: source.version } : {}), children });
       const facts = await batchOperationsApi.workspace(value.workspaceId!);
       const binding = facts.binding && facts.binding.motherAccountId === value.motherAccountId ? facts.binding : await batchOperationsApi.bind(value.motherAccountId!, value.workspaceId!);
-      const batch = await operationDraftApi.prepare({ bindingId: binding.id, expectedVersion: value.version, plannedAt: planned.toISOString() });
+      const batch = await operationDraftApi.prepare({ bindingId: binding.id, expectedVersion: value.version });
       adopt(await operationDraftApi.get()); setDirty(false); return batch;
     } catch (error: unknown) {
       const problem = ownerProblem(error);
-      notice.current(['rotation_same_source_batch', 'invalid_rotation_successor'].includes(problem.code ?? '') ? '下一轮请选择其他来源批次，并核对上一轮清退结果。' : problem.code === 'child_material_incomplete' ? '所选账号存在异常资料，请修复或取消选择后继续。' : problem.status === 409 ? '空间、批次或账号状态已变化，请重新核对。' : '本轮保存结果待确认，请刷新原操作后继续。'); return null;
+      notice.current(['account_already_assigned', 'selection_changed'].includes(problem.code ?? '') ? '部分账号已被邀请或已加入空间，请刷新后选择可邀请账号。' : ['rotation_same_source_batch', 'invalid_rotation_successor'].includes(problem.code ?? '') ? '下一轮请选择其他来源批次，并核对上一轮清退结果。' : problem.code === 'child_material_incomplete' ? '所选账号存在异常资料，请修复或取消选择后继续。' : problem.status === 409 ? '空间、批次或账号状态已变化，请重新核对。' : '本轮保存结果待确认，请刷新原操作后继续。'); return null;
     } finally { locked.current = false; setPending(false); }
   }
   async function newOperation(context?: { motherAccountId: string; workspaceId: string; previousBatchId?: string }) {
     return mutate(async () => {
       selectionRead.current?.abort(); setRowsLoading(false); setRowTotal(0);
       let value = await operationDraftApi.reset(context?.previousBatchId); restore.current(null);
-      adopt(value); setSource(null); setSelection(null); setSelected(new Set()); setRows([]); setPage(1); setDirty(false);
+      adopt(value); setSource(null); setAllAccounts(true); setSelection(null); setSelected(new Set()); setRows([]); setPage(1); setDirty(false);
       if (context) {
         value = await change({ choice: 'mother', motherAccountId: context.motherAccountId });
         const [access, facts] = await Promise.all([getSelectedWorkspaceAccess(context.workspaceId, context.motherAccountId), getSelectedWorkspaceVerification(context.workspaceId, context.motherAccountId)]);
@@ -207,10 +227,13 @@ export function useOperationSelection(active: boolean, onNotice: (message: strin
       await load(value); setLoading(false);
     });
   }
-  return { draft, loading, pending, dirty, mother, mothers, discovery, source, batches, motherSearch, batchSearch, motherTotal, batchTotal, motherOptionPage, batchOptionPage, workspaceReady, workspaceStatus, selection, selected, rows, rowTotal, rowsLoading, page, pageSize, plannedAt, chooseMother, chooseWorkspace, chooseBatch, prepare, newOperation, reload, selectEntireBatch,
+  const nextBlocker = !draft?.motherAccountId ? '请先选择母号' : !draft.workspaceId ? discovery?.workspaces.length ? '请选择目标空间' : '请先连接母号并发现空间' : !workspaceReady ? workspaceStatus || '请先同步目标空间' : !selected.size ? '请选择要邀请的账号' : '';
+  return { draft, loading, pending, dirty, mother, mothers, discovery, source, allAccounts, batches, motherSearch, batchSearch, accountSearch, showAssigned, motherTotal, batchTotal, motherOptionPage, batchOptionPage, workspaceReady, workspaceStatus, nextBlocker, selection, selected, rows, rowTotal, rowsLoading, page, pageSize, chooseMother, connectMother, chooseWorkspace, chooseBatch, prepare, newOperation, reload, selectEntireBatch,
     setMotherSearch: (text: string) => { setMotherSearch(text); setMotherOptionPage(1); }, setBatchSearch: (text: string) => { setBatchSearch(text); setBatchOptionPage(1); },
     moreMothers: () => setMotherOptionPage((value) => value + 1), moreBatches: () => setBatchOptionPage((value) => value + 1), setPage,
-    setPageSize: (size: number) => { setPageSize(size); setPage(1); }, setPlannedAt: (value: string) => { setPlannedAt(value); setDirty(true); },
+    setPageSize: (size: number) => { setPageSize(size); setPage(1); },
+    setAccountSearch: (value: string) => { setAccountSearch(value); setPage(1); },
+    setShowAssigned: (value: boolean) => { setShowAssigned(value); setPage(1); },
     setSelected: (value: Set<string>) => { setSelected(value); setDirty(true); },
   };
 }

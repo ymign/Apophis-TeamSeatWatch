@@ -60,6 +60,7 @@ type OwnerAuthHandler struct {
 	workspaceTokenExchanger    platform.WorkspaceTokenExchanger
 	rotationCapability         rotationCapability // read-only evidence adapter; never performs platform mutation
 	workspaceMemberRemover     platform.WorkspaceMemberRemoval
+	workspaceOwnerRoles        func(*http.Client) platform.WorkspaceOwnerRoles
 	rotationJoinEgress         func(context.Context) (rotationJoinEgress, error)
 	rotationJoinAdapters       func(platform.DiscoveryClient) rotationJoinAdapters
 	rotationCredentialAdapters func(platform.DiscoveryClient) platform.RotationCredentialAdapter
@@ -179,6 +180,11 @@ func NewOwnerAuthHandler(config OwnerAuthConfig) (*OwnerControl, func(), error) 
 		defer close(proxyDone)
 		handler.proxyPool.loop(proxyContext)
 	}()
+	ownerGrantsDone := make(chan struct{})
+	go func() {
+		defer close(ownerGrantsDone)
+		handler.runOwnerGrants(proxyContext)
+	}()
 	mux := http.NewServeMux()
 	ownerHandler := ownerapi.HandlerWithOptions(handler, ownerapi.StdHTTPServerOptions{
 		BaseRouter: mux,
@@ -199,6 +205,7 @@ func NewOwnerAuthHandler(config OwnerAuthConfig) (*OwnerControl, func(), error) 
 	return &OwnerControl{Handler: noStore, Joiner: handler.operationJoiner}, func() {
 		cancelProxy()
 		<-proxyDone
+		<-ownerGrantsDone
 		pool.Close()
 	}, nil
 }

@@ -41,7 +41,7 @@ func TestTargetPersonalNewerRefreshFencesOlderAttempt(t *testing.T) {
 	go func() { first <- call() }()
 	<-refresher.entered
 	// A live attempt is deduplicated; only an abandoned attempt may be superseded.
-	if _, err := pool.Exec(ctx, `UPDATE tsw_target_personal_access SET checked_at=now()-interval '2 minutes' WHERE target_account_id=$1`, id); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE tsw_target_personal_access SET checked_at=now()-interval '3 minutes' WHERE target_account_id=$1`, id); err != nil {
 		t.Fatal(err)
 	}
 	newer := call()

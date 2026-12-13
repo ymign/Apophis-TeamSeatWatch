@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/xft0202/Apophis-TeamSeatWatch/internal/auth"
+	"github.com/xft0202/Apophis-TeamSeatWatch/internal/egress"
 )
 
 type PersonalWebRefresher struct {
@@ -50,6 +51,43 @@ func personalRequestFailure(err error) PersonalRefreshResult {
 // helpers that resolve absolute redirect URLs without validating their host.
 type personalHostGuard struct{ next http.RoundTripper }
 
+// 网页登录与 Codex 共用授权路径，必须同时核对网页登录客户端、回调地址和权限范围。
+func personalWebAuthorizeRequest(req *http.Request) bool {
+	if req == nil || req.URL == nil || req.Method != http.MethodGet ||
+		req.URL.Scheme != "https" || req.URL.Host != "auth.openai.com" || req.URL.User != nil ||
+		req.URL.Path != "/oauth/authorize" || req.URL.Fragment != "" {
+		return false
+	}
+	query, err := url.ParseQuery(req.URL.RawQuery)
+	if err != nil {
+		return false
+	}
+	for key, expected := range map[string]string{
+		"client_id": personalWebClientID, "redirect_uri": officialChatBase + "/api/auth/callback/openai", "response_type": "code",
+	} {
+		if len(query[key]) != 1 || query.Get(key) != expected {
+			return false
+		}
+	}
+	for _, key := range []string{"allowed_workspace_id", "workspace_id", "organization_id", "organization", "codex_cli_simplified_flow", "originator"} {
+		if query.Has(key) {
+			return false
+		}
+	}
+	if len(query["scope"]) != 1 {
+		return false
+	}
+	expectedScopes, actualScopes := map[string]bool{}, map[string]bool{}
+	for _, scope := range strings.Fields(personalWebScopes) {
+		expectedScopes[scope] = true
+	}
+	values := strings.Fields(query.Get("scope"))
+	for _, scope := range values {
+		actualScopes[scope] = true
+	}
+	return len(values) == len(expectedScopes) && samePersonalScopeSet(expectedScopes, actualScopes)
+}
+
 func validatePersonalRequest(req *http.Request) error {
 	if req == nil {
 		return errors.New("personal login request missing")
@@ -61,7 +99,7 @@ func validatePersonalRequest(req *http.Request) error {
 		return errors.New("personal login URL is not first-party HTTPS")
 	}
 	path := u.Path
-	if personalChoiceRequest(req) {
+	if personalChoiceRequest(req) || personalWebAuthorizeRequest(req) {
 		return nil
 	}
 	if strings.Contains(path, "/workspace/select") || strings.Contains(path, "/session/select") ||
@@ -92,7 +130,13 @@ func (g personalHostGuard) RoundTrip(req *http.Request) (*http.Response, error) 
 // RefreshPersonal authenticates a fresh Personal-only session. It never calls
 // Team selection, consent, PKCE, account invite, or any Workspace action.
 // A multi-account login may select its independently identified Personal account.
-func (p PersonalWebRefresher) RefreshPersonal(ctx context.Context, material MotherMaterial) (PersonalRefreshResult, error) {
+func (p PersonalWebRefresher) RefreshPersonal(ctx context.Context, material MotherMaterial) (result PersonalRefreshResult, refreshErr error) {
+	stage := "connection"
+	defer func() {
+		if result.Failure != nil {
+			result.Failure.Stage = stage
+		}
+	}()
 	failed := PersonalRefreshResult{Status: "refresh_failed"}
 	if p.Client == nil || strings.TrimSpace(material.LoginIdentifier) == "" || material.Password == "" || material.TOTPSecret == "" {
 		return failed, nil
@@ -102,6 +146,9 @@ func (p PersonalWebRefresher) RefreshPersonal(ctx context.Context, material Moth
 	}
 	source, release, err := p.Client(ctx)
 	if err != nil {
+		if errors.Is(err, egress.ErrLeaseExhausted) || errors.Is(err, egress.ErrEgressDrift) || errors.Is(err, egress.ErrSessionExpired) {
+			return failed, err
+		}
 		return personalRequestFailure(err), nil
 	}
 	if release != nil {
@@ -118,6 +165,7 @@ func (p PersonalWebRefresher) RefreshPersonal(ctx context.Context, material Moth
 	if factory == nil {
 		factory = NewPersonalBrowser
 	}
+	stage = "browser_initialization"
 	transport, closeBrowser, err := factory(ctx, source, jar)
 	if err != nil {
 		return personalRequestFailure(err), nil
@@ -139,6 +187,7 @@ func (p PersonalWebRefresher) RefreshPersonal(ctx context.Context, material Moth
 	if err != nil {
 		return failed, nil
 	}
+	stage = "login_entry"
 	loginURL, err := r.beginAccountLogin(ctx, material.LoginIdentifier, deviceID, loggingID)
 	if err != nil {
 		return personalRequestFailure(err), nil
@@ -156,6 +205,7 @@ func (p PersonalWebRefresher) RefreshPersonal(ctx context.Context, material Moth
 			return failed, nil
 		}
 	}
+	stage = "password"
 	continueURL, err := r.submitPassword(ctx, jar, material.Password)
 	if err != nil {
 		var rejected *authHTTPError
@@ -189,6 +239,7 @@ func (p PersonalWebRefresher) RefreshPersonal(ctx context.Context, material Moth
 	if challenge == "" {
 		return failed, nil
 	}
+	stage = "two_factor"
 	code, err := auth.TOTPCode(material.TOTPSecret, time.Now())
 	if err != nil {
 		return failed, nil
@@ -210,6 +261,7 @@ func (p PersonalWebRefresher) RefreshPersonal(ctx context.Context, material Moth
 	if err = r.finishPersonalChoice(ctx, jar, pageURL); err != nil {
 		return personalRequestFailure(err), nil
 	}
+	stage = "session_confirmation"
 	return r.readPersonalSession(ctx, jar, deviceID, false)
 }
 

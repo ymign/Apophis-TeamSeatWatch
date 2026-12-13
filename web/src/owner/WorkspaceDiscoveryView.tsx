@@ -21,7 +21,7 @@ const accessLabels = { not_verified: '待登录', verifying: '登录中', ready:
 const discoveryLabels = { not_verified: '未发现', discovering: '发现中', discovered: '已发现', empty: '未发现空间', session_expired: '登录已失效', missing_credentials: '资料待补', discovery_failed: '发现失败', permission_denied: '权限不足', unavailable: '暂不可用' };
 function loginStatus(account: MotherAccount, record: MotherWorkspaceRecord | undefined): Status {
   if (account.status !== 'active') return { tone: 'gray', label: '已停用' };
-  if (record?.phase === 'login') return { tone: 'indigo', label: '登录中' };
+  if (record?.phase === 'login') return { tone: 'indigo', label: '准备连接并登录' };
   if (record?.access) return { tone: record.access.status === 'ready' ? 'success' : record.access.status === 'invalid_login' || record.access.status === 'refresh_failed' ? 'error' : 'warning', label: accessLabels[record.access.status] };
   if (record?.discovery?.status === 'session_expired') return { tone: 'warning', label: '登录已失效' };
   if (record?.discovery?.status === 'missing_credentials') return { tone: 'warning', label: '资料待补' };

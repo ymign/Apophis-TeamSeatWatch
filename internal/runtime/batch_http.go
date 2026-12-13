@@ -71,7 +71,7 @@ func (h *OwnerAuthHandler) listBatches(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	filter := batchFromSQL + ` WHERE ($1::uuid IS NULL OR batch.binding_id=$1)
- AND (NOT $2::boolean OR batch.source_standby_batch_id IS NOT NULL)
+ AND (NOT $2::boolean OR batch.source_batch_name IS NOT NULL)
  AND ($3='' OR strpos(lower(COALESCE(batch.source_batch_name,'')),lower($3))>0 OR batch.sequence_no::text=$3)
  AND ($4='' OR (` + batchRotationStateSQL + `)=$4)`
 	var total int64
@@ -112,7 +112,7 @@ func (h *OwnerAuthHandler) createBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request ownerapi.CreateBatchJSONRequestBody
-	if !decodeJSON(w, r, &request) || request.PlannedAt.IsZero() || !validUUIDList(request.TargetAccountIds) {
+	if !decodeJSON(w, r, &request) || !validUUIDList(request.TargetAccountIds) {
 		h.rejectOwnerMutation(w, r, owner, "batch.create", "invalid_request", 422, "invalid_batch", "Invalid Batch", "Batch fields are invalid")
 		return
 	}
@@ -256,7 +256,7 @@ func (h *OwnerAuthHandler) updateBatch(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	var request ownerapi.UpdateBatchJSONRequestBody
-	if !decodeJSON(w, r, &request) || request.PlannedAt.IsZero() || !validUUIDList(request.TargetAccountIds) {
+	if !decodeJSON(w, r, &request) || !validUUIDList(request.TargetAccountIds) {
 		h.rejectOwnerMutation(w, r, owner, "batch.update", "invalid_request", 422, "invalid_batch", "Invalid Batch", "Batch fields are invalid")
 		return
 	}

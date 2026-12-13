@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/xft0202/Apophis-TeamSeatWatch/internal/auth"
+	"github.com/xft0202/Apophis-TeamSeatWatch/internal/egress"
 	"github.com/xft0202/Apophis-TeamSeatWatch/internal/generated/ownerapi"
 	"github.com/xft0202/Apophis-TeamSeatWatch/internal/migrations"
 	"github.com/xft0202/Apophis-TeamSeatWatch/internal/mothersecret"
@@ -42,14 +43,19 @@ func (f *fixtureDiscovery) Discover(_ context.Context, session platform.Personal
 type fixturePersonalRefresh struct {
 	result platform.PersonalRefreshResult
 	calls  int
+	err    error
 }
 
 func (f *fixturePersonalRefresh) RefreshPersonal(_ context.Context, material platform.MotherMaterial) (platform.PersonalRefreshResult, error) {
+	if f.err != nil {
+		f.calls++
+		return f.result, f.err
+	}
 	if material.Password != "password" || material.TOTPSecret == "" {
 		panic("refresh did not receive saved mother material")
 	}
 	f.calls++
-	return f.result, nil
+	return f.result, f.err
 }
 
 type sequencedPersonalRefresh struct {
@@ -512,5 +518,23 @@ func TestMotherDiscoveryPersistsPerMotherVisibilityWithoutBindingOrImplicitSelec
 	}
 	if status, state := readDiscovery(http.MethodGet, firstID, true, false); status != 200 || state.Status != "not_verified" || len(state.Workspaces) != 0 {
 		t.Fatalf("rotated material still discoverable: %d %+v", status, state)
+	}
+	// 连接准备失败应保持可重试的服务状态，不能标记为账号登录失败。
+	if err := rotateMotherFixture(ctx, pool, secondID, "password"); err != nil {
+		t.Fatal(err)
+	}
+	handler.personalRefresh = &fixturePersonalRefresh{err: egress.ErrLeaseExhausted}
+	status, body := call(http.MethodPost, secondID.String()+"/personal-session", true, true)
+	var problem ownerapi.Problem
+	if status != http.StatusServiceUnavailable || json.Unmarshal(body, &problem) != nil || problem.Code != "proxy_connection_unavailable" {
+		t.Fatalf("连接失败未单独返回：%d %s", status, body)
+	}
+	if status, state := readAccess(http.MethodGet, secondID, true, false); status != 200 || state.Status != "unavailable" {
+		t.Fatalf("连接问题误判为账号失败：%d %+v", status, state)
+	}
+	handler.personalRefresh = &fixturePersonalRefresh{result: platform.PersonalRefreshResult{Status: "refresh_failed", Failure: &platform.PersonalRefreshFailure{Code: "network_timeout", Stage: "login_entry"}}}
+	status, body = call(http.MethodPost, secondID.String()+"/personal-session", true, true)
+	if status != http.StatusServiceUnavailable || json.Unmarshal(body, &problem) != nil || problem.Code != "network_timeout" {
+		t.Fatalf("网页登录超时未返回明确原因：%d %s", status, body)
 	}
 }

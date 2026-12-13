@@ -199,7 +199,7 @@ func removalPreview(ctx context.Context, query removalQuerier, batch ownerapi.Ba
 	if batch.Status != ownerapi.BatchStatusServing {
 		addRemovalBlocker(&preview, "batch_not_serving", "只有当前服务中的批次可以确认移除")
 	}
-	if batch.PlannedAt.After(time.Now()) {
+	if batch.PlannedAt != nil && batch.PlannedAt.After(time.Now()) {
 		addRemovalBlocker(&preview, "planned_time_not_reached", "计划处理时间尚未到达")
 	}
 	if operationalState != "operational" {

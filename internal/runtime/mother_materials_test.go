@@ -1,10 +1,28 @@
 package runtime
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/xft0202/Apophis-TeamSeatWatch/internal/generated/ownerapi"
 )
+
+func TestMotherMaterialsSupportBothSeparatorsWithoutChangingPasswords(t *testing.T) {
+	password := "  demo%Case*^_-  "
+	for _, separator := range []string{"---", "----"} {
+		t.Run(separator, func(t *testing.T) {
+			materials, rows := parseMotherMaterialTXT("\ufeff\r\n\r\nexample@example.test" + separator + password + separator + "JBSWY3DPEHPK3PXP\r\n\n")
+			if len(rows) != 1 || rows[0].Line != 3 || rows[0].Status != ownerapi.MotherAccountImportRowStatusImported || materials[0].password != password || materials[0].identifier != "example@example.test" {
+				t.Fatal("分隔格式、行号或密码未正确保留")
+			}
+			encoded, _ := json.Marshal(rows)
+			if strings.Contains(string(encoded), password) || strings.Contains(string(encoded), "JBSWY3DPEHPK3PXP") {
+				t.Fatal("导入结果泄露资料")
+			}
+		})
+	}
+}
 
 func TestParseMotherMaterialTXTReportsEveryLineWithoutSecrets(t *testing.T) {
 	materials, rows := parseMotherMaterialTXT("one@example.com----pw----JBSWY3DPEHPK3PXP\nmalformed\nwaiting@example.com----pw----\n")

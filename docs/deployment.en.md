@@ -12,7 +12,7 @@ cd Apophis-TeamSeatWatch
 python3 deploy/manage.py start
 ```
 
-The first run downloads build dependencies. Wait for the build, then set an admin password of at least **14 characters** at the prompts. Password entry is hidden. **“已就绪 / Ready”** confirms installation is complete.
+The first run downloads build dependencies. Wait for the build, then set an admin password of at least **12 characters** at the prompts. Password entry is hidden. **“已就绪 / Ready”** confirms installation is complete.
 
 The tool prepares the database, encryption material, certificates and two entry points. Later runs reuse your data and admin account. Installation material lives in `~/.local/share/apophis-teamseatwatch`, separate from the source. If you have a manual installation, retain its backup first: this entry creates a separate installation and does not adopt old containers or import their data automatically.
 

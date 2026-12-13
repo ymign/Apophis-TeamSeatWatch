@@ -27,7 +27,7 @@ func (h *OwnerAuthHandler) operationJoiner(ctx context.Context, client *http.Cli
 		return nil, errOperationAuthority
 	}
 	workspace, err := uuid.Parse(target.WorkspaceID)
-	if err != nil || target.SeatType != "prolite" {
+	if err != nil || !platform.ValidInvitationSeatType(target.SeatType) {
 		return nil, errOperationAuthority
 	}
 	adapter := &operationJoinAdapter{owner: h, client: client, target: target, mother: mother, workspace: workspace}
@@ -75,7 +75,7 @@ func (a *operationJoinAdapter) Invite(ctx context.Context, workspace, identifier
 		return platform.JoinAttemptResult{}, err
 	}
 
-	return (platform.WorkspaceInvitation{Client: a.client, Access: access, Workspace: workspace}).Send(ctx, identifier)
+	return (platform.WorkspaceInvitation{Client: a.client, Access: access, Workspace: workspace, SeatType: a.target.SeatType}).Send(ctx, identifier)
 }
 
 func (a *operationJoinAdapter) VerifyMembership(ctx context.Context, workspace, identifier, subject string) (platform.MembershipResult, error) {
@@ -86,5 +86,5 @@ func (a *operationJoinAdapter) VerifyMembership(ctx context.Context, workspace, 
 	if err != nil {
 		return platform.MembershipResult{}, err
 	}
-	return (platform.WorkspaceInvitation{Client: a.client, Access: access, Workspace: workspace, RecipientSubject: subject}).Membership(ctx, identifier)
+	return (platform.WorkspaceInvitation{Client: a.client, Access: access, Workspace: workspace, RecipientSubject: subject, SeatType: a.target.SeatType}).Membership(ctx, identifier)
 }

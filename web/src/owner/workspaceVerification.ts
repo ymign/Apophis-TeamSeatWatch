@@ -1,6 +1,5 @@
 import type { components } from '../generated/owner';
 import type { StatusTone } from '../shared/StatusBadge';
-import { workspaceSeatSummary } from './seatTypes.ts';
 
 type Verification = components['schemas']['SelectedWorkspaceVerification'];
 type WorkspaceAccessStatus = components['schemas']['SelectedWorkspaceAccessStatus'];
@@ -58,8 +57,6 @@ export function selectedWorkspaceOperationState(fact: Verification | null, acces
     if (access?.status !== 'ready' || !access.expiresAt || Date.parse(access.expiresAt) <= now) return { ready: false, status: '空间连接已失效，请在空间管理同步该空间' };
     return { ready: false, status: '空间信息未同步或已变化，请在空间管理同步该空间' };
   }
-  const premium = workspaceSeatSummary(fact).find(item => item.type === 'prolite');
-  if (fact?.canManage && premium?.remaining === 0) return { ready: true, status: '高级席位已满' };
   if (fact?.canManage) return { ready: true, status: workspaceSubscriptionState(fact, access, now).label === '账单逾期' ? '当前空间账单逾期，平台拒绝新增邀请' : '可以操作' };
   return { ready: false, status: fact?.motherRole === 'member' ? '当前母号是普通成员，无法管理该空间' : '未获取母号的管理身份，请在空间管理同步该空间' };
 }

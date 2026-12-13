@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 	"github.com/xft0202/Apophis-TeamSeatWatch/internal/auth"
+	"github.com/xft0202/Apophis-TeamSeatWatch/internal/egress"
 	"github.com/xft0202/Apophis-TeamSeatWatch/internal/generated/ownerapi"
 	"github.com/xft0202/Apophis-TeamSeatWatch/internal/mothersecret"
 	"github.com/xft0202/Apophis-TeamSeatWatch/internal/platform"
@@ -104,6 +106,8 @@ func (h *OwnerAuthHandler) RefreshMotherPersonalAccess(w http.ResponseWriter, r 
 		return
 	}
 	status := "missing_credentials"
+	connectionUnavailable := false
+	var loginFailure *platform.PersonalRefreshFailure
 	var session platform.PersonalSession
 	_, totpErr := auth.TOTPCode(attempt.material.TOTPSecret, time.Now())
 	if strings.TrimSpace(attempt.material.LoginIdentifier) != "" && attempt.material.Password != "" && totpErr == nil {
@@ -111,16 +115,25 @@ func (h *OwnerAuthHandler) RefreshMotherPersonalAccess(w http.ResponseWriter, r 
 		if adapter == nil {
 			adapter = platform.UnavailablePersonalRefresh{}
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+		// 连接预热最多等待30秒，网页初始化和密码、2FA登录保留独立的处理余量。
+		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 		result, refreshErr := adapter.RefreshPersonal(ctx, attempt.material)
 		cancel()
 		switch {
+		case errors.Is(refreshErr, egress.ErrLeaseExhausted) || errors.Is(refreshErr, egress.ErrEgressDrift) || errors.Is(refreshErr, egress.ErrSessionExpired):
+			status, connectionUnavailable = "unavailable", true
+			slog.WarnContext(r.Context(), "mother_personal_connection_unavailable", "mother_account_id", id, "code", "proxy_connection_unavailable")
 		case errors.Is(refreshErr, platform.ErrPersonalRefreshUnavailable):
 			status = "unavailable"
 		case refreshErr != nil || !platform.ValidatePersonalRefresh(result, time.Now()):
 			status = "refresh_failed"
 		default:
 			status, session = result.Status, result.Session
+			if result.Failure != nil {
+				loginFailure = result.Failure
+				slog.WarnContext(r.Context(), "mother_personal_login_failed", "mother_account_id", id,
+					"code", result.Failure.Code, "http_status", result.Failure.HTTPStatus, "stage", result.Failure.Stage)
+			}
 		}
 	}
 	tx, err := h.pool.Begin(r.Context())
@@ -173,6 +186,14 @@ func (h *OwnerAuthHandler) RefreshMotherPersonalAccess(w http.ResponseWriter, r 
 	if token != "" {
 		auth.SetSessionCookie(w, token, idle, h.secureCookies)
 	}
+	if connectionUnavailable {
+		writeProblem(w, r, http.StatusServiceUnavailable, "proxy_connection_unavailable", "Connection Unavailable", "代理连接尚未准备完成，账号登录尚未开始，请稍后重试", 5)
+		return
+	}
+	if loginFailure != nil {
+		writeProblem(w, r, http.StatusServiceUnavailable, loginFailure.Code, "Login Unavailable", "网页登录未完成，请根据失败原因核对后重试", 5)
+		return
+	}
 	response, err := h.motherPersonalAccess(r, id)
 	if err != nil {
 		h.workspaceFailure(w, r, err)
@@ -185,7 +206,7 @@ func (h *OwnerAuthHandler) motherPersonalAccess(r *http.Request, id uuid.UUID) (
 	response := ownerapi.MotherPersonalAccess{MotherAccountId: id, Status: ownerapi.MotherPersonalAccessStatusNotVerified}
 	var status *string
 	var checked *time.Time
-	err := h.pool.QueryRow(r.Context(), `SELECT CASE WHEN access.status='ready' AND (session.mother_account_id IS NULL OR session.expires_at<=now()) THEN NULL WHEN access.status='verifying' AND access.checked_at<now()-interval '1 minute' THEN 'refresh_failed' ELSE access.status END,access.checked_at FROM tsw_mother_accounts account JOIN tsw_mother_account_credentials credential ON credential.mother_account_id=account.id LEFT JOIN tsw_mother_personal_access access ON access.mother_account_id=account.id AND access.secret_revision=credential.secret_revision LEFT JOIN tsw_mother_personal_sessions session ON session.mother_account_id=account.id AND session.secret_revision=credential.secret_revision WHERE account.id=$1 AND account.status='active'`, id).Scan(&status, &checked)
+	err := h.pool.QueryRow(r.Context(), `SELECT CASE WHEN access.status='ready' AND (session.mother_account_id IS NULL OR session.expires_at<=now()) THEN NULL WHEN access.status='verifying' AND access.checked_at<now()-interval '2 minutes' THEN 'refresh_failed' ELSE access.status END,access.checked_at FROM tsw_mother_accounts account JOIN tsw_mother_account_credentials credential ON credential.mother_account_id=account.id LEFT JOIN tsw_mother_personal_access access ON access.mother_account_id=account.id AND access.secret_revision=credential.secret_revision LEFT JOIN tsw_mother_personal_sessions session ON session.mother_account_id=account.id AND session.secret_revision=credential.secret_revision WHERE account.id=$1 AND account.status='active'`, id).Scan(&status, &checked)
 	if err != nil {
 		return response, err
 	}

@@ -18,7 +18,7 @@ var oauthDiagnosticPattern = regexp.MustCompile(`^oauth_(browser|workspace_selec
 
 func normalizedOAuthDiagnostic(code string) string {
 	switch code {
-	case "oauth_session_expired", "oauth_workspace_unavailable", "oauth_identity_failed":
+	case "oauth_session_expired", "oauth_workspace_unavailable", "oauth_identity_failed", "oauth_phone_verification_required":
 		return code
 	}
 	if oauthDiagnosticPattern.MatchString(code) {
@@ -47,6 +47,9 @@ func oauthFailure(stage string, err error) *OAuthFailure {
 	if errors.Is(err, ErrOAuthWorkspaceUnavailable) {
 		code = "oauth_workspace_unavailable"
 	}
+	if errors.Is(err, ErrOAuthPhoneVerificationRequired) {
+		code = "oauth_phone_verification_required"
+	}
 	return &OAuthFailure{Code: code, HTTPStatus: status, cause: err}
 }
 func OAuthFailureCode(err error) string {
@@ -59,6 +62,9 @@ func OAuthFailureCode(err error) string {
 	}
 	if errors.Is(err, ErrPersonalIdentityUnavailable) {
 		return "oauth_identity_failed"
+	}
+	if errors.Is(err, ErrOAuthPhoneVerificationRequired) {
+		return "oauth_phone_verification_required"
 	}
 	return "oauth_generation_failed"
 }

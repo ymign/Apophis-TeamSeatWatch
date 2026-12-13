@@ -2,10 +2,27 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { operationActionFailure, operationProgress, operationSteps, invitationBlockers } from '../src/owner/operationWizardState.ts';
 import { operationRecordStatus } from '../src/owner/operationRecordStatus.ts';
+import { oauthDiagnostic } from '../src/owner/oauthDiagnostics.ts';
 
 const batch = { id: 'run', targetCount: 125 };
 const invitation = { status: 'awaiting_login', targetTotal: 125, invitationConfirmedCount: 125, succeededCount: 0 };
 const joined = { ...invitation, status: 'succeeded', succeededCount: 125 };
+
+test('phone verification requires official action and is distinct from an expired web session', () => {
+  assert.match(oauthDiagnostic('oauth_phone_verification_required'), /OpenAI 官方页面完成手机号验证/);
+  assert.match(oauthDiagnostic('oauth_session_expired'), /账号管理重新获取 AT/);
+  assert.equal(oauthDiagnostic('oauth_phone_verification_required private-upstream'), undefined);
+});
+
+test('owner grants have independent progress without requiring OAuth or cards', () => {
+  const batch = { status: 'joining', targetCount: 4, execution: { activeTaskCount: 0, invitationConfirmedCount: 4, readyCount: 0, cardCount: 0 } };
+  assert.equal(operationRecordStatus(batch).label, '邀请已确认，待加入或授权');
+  assert.equal(operationRecordStatus({ ...batch, execution: { ...batch.execution, ownerGrantActiveCount: 3 } }).label, '所有者授权中');
+  assert.equal(operationRecordStatus({ ...batch, execution: { ...batch.execution, ownerCount: 4 } }).label, '所有者授权完成');
+  assert.equal(operationRecordStatus({ ...batch, execution: { ...batch.execution, ownerCount: 1 } }).label, '所有者授权部分完成');
+  assert.equal(operationRecordStatus({ ...batch, loginStartedAt: 'legacy-oauth-attempt', execution: { ...batch.execution, membershipOnly: true, joinedCount: 4 } }).label, '已入群，待授予所有者');
+  assert.equal(operationRecordStatus({ ...batch, execution: { ...batch.execution, membershipOnly: true, acceptanceActiveCount: 3, activeTaskCount: 3 } }).label, '接受邀请入群中');
+});
 
 test('full and partial capacity expose one concise blocker without claiming OAuth eligibility', () => {
   const full = { blockers: [{ code: 'premium_capacity_exceeded', message: 'redundant capacity counters and OAuth advice' }], availablePremiumSeats: 0, waitingSeatCount: 1 };
@@ -17,6 +34,13 @@ test('full and partial capacity expose one concise blocker without claiming OAut
   assert.deepEqual(invitationBlockers(null), []);
 });
 const logins = { total: 125, readyCount: 125, cardCount: 0, items: [] };
+
+test('ordinary capacity is independent of premium capacity and uses ordinary explanations', () => {
+  const ordinary = { targetSeatType: 'default', blockers: [], seatCapacity: { opened: 5, occupied: 1, reserved: 0, remaining: 4 }, waitingSeatCount: 0 };
+  assert.deepEqual(invitationBlockers(ordinary), []);
+  assert.deepEqual(invitationBlockers({ ...ordinary, seatCapacity: { ...ordinary.seatCapacity, remaining: 0 }, waitingSeatCount: 4 }), [{ code: 'seat_capacity_exceeded', message: '普通席位已满，4 个账号等待席位' }]);
+  assert.match(operationActionFailure({ code: 'seat_capacity_unknown' }, 'failed'), /普通席位/);
+});
 
 test('whole-scope results advance five stages independently of the visible account page', () => {
   assert.deepEqual(operationSteps, ['选择对象', '发送邀请', 'OAuth 登录', '生成卡密', '本轮结果']);

@@ -12,14 +12,15 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o /out/apophis-teamseatwatch ./cmd/apophis-teamseatwatch
+RUN GOMAXPROCS=2 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -p=2 -trimpath -ldflags='-s -w' -o /out/apophis-teamseatwatch ./cmd/apophis-teamseatwatch
 
 FROM debian@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates chromium xvfb xauth fonts-liberation tini \
+COPY --from=go-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 update \
+    && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 install -y --no-install-recommends ca-certificates openssl chromium xvfb xauth fonts-liberation tini \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=go-builder /out/apophis-teamseatwatch /apophis-teamseatwatch
-COPY --from=go-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=web-builder /src/web/dist/owner /app/owner
 COPY --from=web-builder /src/web/dist/public /app/public
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "xvfb-run", "-a", "/apophis-teamseatwatch"]
