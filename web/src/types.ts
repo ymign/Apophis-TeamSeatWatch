@@ -84,7 +84,12 @@ export interface MotherWorkspaceSummary {
   seatUsed?: number | null;
   seatLimit?: number | null;
   ownerCount: number;
+  targetCount: number;
+  invitedCount: number;
+  failedCount: number;
   status: string;
+  errorCode?: string | null;
+  errorMsg?: string | null;
 }
 
 export interface MotherAccountView {
@@ -148,6 +153,7 @@ export interface WorkspaceRunView {
   seatLimit?: number | null;
   seatUsed?: number | null;
   targetCount: number;
+  seatMode: 'cap' | 'fill_all';
   runMode: 'full' | 'discover_only';
   step: MotherStep;
   status: RunStatus;
@@ -217,6 +223,65 @@ export interface ImportAccountsResult {
   withoutTotp: number;
   importedIds: string[];
   rows: ImportRowOutcome[];
+}
+
+export type BatchKind = 'discover' | 'invite_owner';
+export type SeatMode = 'cap' | 'fill_all';
+
+export interface StepTrailEntry {
+  stage: string;
+  level: 'info' | 'warn' | 'error';
+  message: string;
+  proxyTag?: string | null;
+  durationMs?: number | null;
+  createdAt: string;
+}
+
+export interface BatchTaskSummaryView {
+  id: string;
+  kind: BatchKind;
+  title: string;
+  status: 'running' | 'completed' | 'stopped';
+  seatMode: SeatMode;
+  targetSeats: number;
+  motherConcurrency: number;
+  childConcurrency: number;
+  totalCount: number;
+  runningCount: number;
+  queuedCount: number;
+  doneCount: number;
+  succeededCount: number;
+  partialCount: number;
+  skippedCount: number;
+  failedCount: number;
+  availableSeatMothers: number;
+  fullSeatMothers: number;
+  createdAt: string;
+  finishedAt?: string | null;
+  updatedAt: string;
+}
+
+export interface BatchTaskItemView {
+  itemId: string;
+  ordinal: number;
+  motherId: string;
+  run: WorkspaceRunView;
+  trail: StepTrailEntry[];
+}
+
+export interface BatchTaskDetailView {
+  summary: BatchTaskSummaryView;
+  items: BatchTaskItemView[];
+}
+
+export interface CreateBatchPayload {
+  kind: BatchKind;
+  title?: string | undefined;
+  motherIds: string[];
+  seatMode?: SeatMode | undefined;
+  targetSeats?: number | undefined;
+  motherConcurrency?: number | undefined;
+  childConcurrency?: number | undefined;
 }
 
 export type SseEvent =

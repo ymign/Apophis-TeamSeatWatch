@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS workspace_runs (
     seat_limit INTEGER,
     seat_used INTEGER,
     target_count INTEGER NOT NULL DEFAULT 4,
+    seat_mode TEXT NOT NULL DEFAULT 'cap',
     run_mode TEXT NOT NULL DEFAULT 'full',
     step TEXT NOT NULL DEFAULT 'pending',
     status TEXT NOT NULL DEFAULT 'queued',
@@ -84,6 +85,31 @@ CREATE TABLE IF NOT EXISTS workspace_runs (
     finished_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS batch_tasks (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    seat_mode TEXT NOT NULL DEFAULT 'cap',
+    target_seats INTEGER NOT NULL DEFAULT 4,
+    mother_concurrency INTEGER NOT NULL DEFAULT 3,
+    child_concurrency INTEGER NOT NULL DEFAULT 4,
+    total_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS batch_task_items (
+    id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL REFERENCES batch_tasks(id) ON DELETE CASCADE,
+    mother_id TEXT NOT NULL REFERENCES mother_accounts(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES workspace_runs(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(batch_id, run_id)
 );
 
 CREATE TABLE IF NOT EXISTS workspace_run_children (
@@ -127,6 +153,9 @@ CREATE INDEX IF NOT EXISTS idx_children_pool ON child_accounts(pool_status, crea
 CREATE INDEX IF NOT EXISTS idx_logs_run ON execution_logs(run_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_logs_mother ON execution_logs(mother_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_logs_child ON execution_logs(child_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_batches_created ON batch_tasks(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_batch_items_batch ON batch_task_items(batch_id, ordinal);
+CREATE INDEX IF NOT EXISTS idx_batch_items_run ON batch_task_items(run_id);
 "#;
 
 pub fn now_iso() -> String {
@@ -226,6 +255,21 @@ impl Database {
         .await
         .map_err(|e| format!("初始化默认代理配置失败: {e}"))?;
 
+        // 兼容老版本数据库：幂等补齐 workspace_runs.seat_mode 列
+        let run_cols = sqlx::query("PRAGMA table_info(workspace_runs)")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("检查 workspace_runs 表结构失败: {e}"))?;
+        let has_seat_mode = run_cols
+            .iter()
+            .any(|r| r.get::<String, _>("name") == "seat_mode");
+        if !has_seat_mode {
+            sqlx::query("ALTER TABLE workspace_runs ADD COLUMN seat_mode TEXT NOT NULL DEFAULT 'cap'")
+                .execute(&self.pool)
+                .await
+                .map_err(|e| format!("迁移 seat_mode 列失败: {e}"))?;
+        }
+
         Ok(())
     }
 
@@ -255,6 +299,16 @@ impl Database {
         .execute(&self.pool)
         .await
         .map_err(|e| format!("恢复母号状态失败: {e}"))?;
+
+        // 上次意外中断时停留在 running 的批次安全置为 stopped，保留已跑进度供用户一键续跑
+        sqlx::query(
+            "UPDATE batch_tasks SET status = 'stopped', finished_at = COALESCE(finished_at, ?), updated_at = ? WHERE status = 'running'",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("恢复中断批次状态失败: {e}"))?;
 
         Ok(())
     }
@@ -550,8 +604,11 @@ impl Database {
             r#"
             SELECT
                 r.id AS run_id, r.mother_id, r.platform_workspace_id, r.workspace_name,
-                r.mother_role, r.seat_used, r.seat_limit, r.status,
-                (SELECT COUNT(*) FROM workspace_run_children c WHERE c.run_id = r.id AND c.step = 'owner' AND c.status = 'succeeded') AS owner_count
+                r.mother_role, r.seat_used, r.seat_limit, r.target_count, r.status,
+                r.error_code, r.error_msg,
+                (SELECT COUNT(*) FROM workspace_run_children c WHERE c.run_id = r.id AND c.step = 'owner' AND c.status = 'succeeded') AS owner_count,
+                (SELECT COUNT(*) FROM workspace_run_children c WHERE c.run_id = r.id AND c.status != 'replaced' AND c.step IN ('invited', 'accepting', 'joined', 'owner')) AS invited_count,
+                (SELECT COUNT(*) FROM workspace_run_children c WHERE c.run_id = r.id AND c.status = 'failed') AS failed_count
             FROM workspace_runs r
             WHERE r.platform_workspace_id IS NOT NULL
             ORDER BY r.created_at ASC
@@ -582,7 +639,12 @@ impl Database {
                     seat_used: wr.get("seat_used"),
                     seat_limit: wr.get("seat_limit"),
                     owner_count: wr.get("owner_count"),
+                    target_count: wr.get("target_count"),
+                    invited_count: wr.get("invited_count"),
+                    failed_count: wr.get("failed_count"),
                     status: wr.get("status"),
+                    error_code: wr.get("error_code"),
+                    error_msg: wr.get("error_msg"),
                 });
         }
 
@@ -1707,18 +1769,22 @@ impl Database {
         Ok(())
     }
 
-    /// 当单个母号发现多个可管理空间时，为第 2 个及以后的空间创建独立流水线记录。
+    /// 当单个母号发现多个可管理空间时，为第 2 个及以后的空间创建独立流水线记录，并自动归入父任务所属活跃批次。
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_sibling_workspace_run(
         &self,
+        parent_run_id: &str,
         mother_id: &str,
         platform_workspace_id: &str,
         workspace_name: &str,
         mother_role: &str,
         target_count: i64,
+        seat_mode: &str,
         run_mode: &str,
     ) -> AppResult<String> {
-        // 若该母号+空间已存在记录则复用
-        if let Some(existing) = sqlx::query_scalar::<_, String>(
+        let now = now_iso();
+        // 若该母号+空间已存在记录则复用并刷新模式与席位策略
+        let sibling_id = if let Some(existing) = sqlx::query_scalar::<_, String>(
             "SELECT id FROM workspace_runs WHERE mother_id = ? AND platform_workspace_id = ? LIMIT 1",
         )
         .bind(mother_id)
@@ -1726,32 +1792,86 @@ impl Database {
         .fetch_optional(&self.pool)
         .await?
         {
-            return Ok(existing);
-        }
+            sqlx::query(
+                "UPDATE workspace_runs SET run_mode = ?, seat_mode = ?, target_count = ?, updated_at = ? WHERE id = ? AND status NOT IN ('running', 'queued')",
+            )
+            .bind(run_mode)
+            .bind(seat_mode)
+            .bind(target_count)
+            .bind(&now)
+            .bind(&existing)
+            .execute(&self.pool)
+            .await?;
+            existing
+        } else {
+            let id = Uuid::new_v4().to_string();
+            sqlx::query(
+                r#"
+                INSERT INTO workspace_runs (
+                    id, mother_id, platform_workspace_id, workspace_name, mother_role,
+                    target_count, seat_mode, run_mode, step, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'discover', 'queued', ?, ?)
+                "#,
+            )
+            .bind(&id)
+            .bind(mother_id)
+            .bind(platform_workspace_id)
+            .bind(workspace_name)
+            .bind(mother_role)
+            .bind(target_count)
+            .bind(seat_mode)
+            .bind(run_mode)
+            .bind(&now)
+            .bind(&now)
+            .execute(&self.pool)
+            .await?;
+            id
+        };
 
-        let id = Uuid::new_v4().to_string();
-        let now = now_iso();
-        sqlx::query(
+        // 同步挂载到父任务所在的所有运行中批次，确保 Studio 实时显示该母号的多空间
+        let active_batches: Vec<String> = sqlx::query_scalar(
             r#"
-            INSERT INTO workspace_runs (
-                id, mother_id, platform_workspace_id, workspace_name, mother_role,
-                target_count, run_mode, step, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'discover', 'queued', ?, ?)
+            SELECT DISTINCT b.id
+            FROM batch_tasks b
+            JOIN batch_task_items i ON i.batch_id = b.id
+            WHERE i.run_id = ? AND b.status = 'running'
             "#,
         )
-        .bind(&id)
-        .bind(mother_id)
-        .bind(platform_workspace_id)
-        .bind(workspace_name)
-        .bind(mother_role)
-        .bind(target_count)
-        .bind(run_mode)
-        .bind(&now)
-        .bind(&now)
-        .execute(&self.pool)
+        .bind(parent_run_id)
+        .fetch_all(&self.pool)
         .await?;
 
-        Ok(id)
+        for batch_id in active_batches {
+            let next_ord: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM batch_task_items WHERE batch_id = ?",
+            )
+            .bind(&batch_id)
+            .fetch_one(&self.pool)
+            .await?;
+            let inserted = sqlx::query(
+                "INSERT OR IGNORE INTO batch_task_items (id, batch_id, mother_id, run_id, ordinal, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&batch_id)
+            .bind(mother_id)
+            .bind(&sibling_id)
+            .bind(next_ord)
+            .bind(&now)
+            .execute(&self.pool)
+            .await?;
+            if inserted.rows_affected() > 0 {
+                sqlx::query(
+                    "UPDATE batch_tasks SET total_count = (SELECT COUNT(*) FROM batch_task_items WHERE batch_id = ?), updated_at = ? WHERE id = ?",
+                )
+                .bind(&batch_id)
+                .bind(&now)
+                .bind(&batch_id)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+
+        Ok(sibling_id)
     }
 
     /// 将指定 run 的执行模式升级为 `full`（用于「仅已发现空间」后点击「继续跑完整流程」）。
@@ -1931,6 +2051,7 @@ impl Database {
                 seat_limit: r.get("seat_limit"),
                 seat_used: r.get("seat_used"),
                 target_count: r.get("target_count"),
+                seat_mode: r.get("seat_mode"),
                 run_mode: r.get("run_mode"),
                 step: r.get("step"),
                 status,
@@ -2278,6 +2399,807 @@ impl Database {
             ));
         }
         Ok(out)
+    }
+
+    /// 按筛选/勾选 ID 导出母号（支持 `txt` 凭据或 `emails` 纯邮箱）。
+    pub async fn export_mothers_filtered(
+        &self,
+        ids: Option<&[String]>,
+        format: &str,
+    ) -> AppResult<String> {
+        if format != "emails" {
+            return self.export_mothers_txt(ids).await;
+        }
+        let rows = sqlx::query("SELECT id, email FROM mother_accounts ORDER BY created_at ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        let filter: Option<HashSet<&str>> =
+            ids.map(|list| list.iter().map(String::as_str).collect());
+        let mut out = String::new();
+        for row in rows {
+            let id: String = row.get("id");
+            if let Some(ref set) = filter {
+                if !set.contains(id.as_str()) {
+                    continue;
+                }
+            }
+            out.push_str(&row.get::<String, _>("email"));
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    /// 按筛选/勾选 ID 导出子号（支持 `txt` 凭据或 `emails` 纯邮箱）。
+    pub async fn export_children_filtered(
+        &self,
+        ids: Option<&[String]>,
+        pool_status: Option<&str>,
+        format: &str,
+    ) -> AppResult<String> {
+        let rows = sqlx::query(
+            "SELECT id, email, password_enc, totp_enc FROM child_accounts WHERE (? IS NULL OR pool_status = ?) ORDER BY created_at ASC",
+        )
+        .bind(pool_status)
+        .bind(pool_status)
+        .fetch_all(&self.pool)
+        .await?;
+        let filter: Option<HashSet<&str>> =
+            ids.map(|list| list.iter().map(String::as_str).collect());
+
+        let mut out = String::new();
+        for row in rows {
+            let id: String = row.get("id");
+            if let Some(ref set) = filter {
+                if !set.contains(id.as_str()) {
+                    continue;
+                }
+            }
+            let email: String = row.get("email");
+            if format == "emails" {
+                out.push_str(&email);
+                out.push('\n');
+                continue;
+            }
+            let pw = self
+                .vault
+                .open(&row.get::<String, _>("password_enc"))
+                .map_err(AppError::internal)?;
+            let totp_enc: Option<String> = row.get("totp_enc");
+            match totp_enc {
+                Some(enc) if !enc.is_empty() => {
+                    let totp = self.vault.open(&enc).map_err(AppError::internal)?;
+                    out.push_str(&format!("{email}----{pw}----{totp}\n"));
+                }
+                _ => out.push_str(&format!("{email}----{pw}\n")),
+            }
+        }
+        Ok(out)
+    }
+
+    // ==================== Batch Studio Tasks & Task Center ====================
+
+    /// 创建并入队一个批量 Studio 任务（发现空间 / 邀请并设所有者），持久化批次项以便后台续看与历史审计。
+    pub async fn create_batch_task(
+        &self,
+        req: CreateBatchRequest,
+        settings: &AppSettings,
+    ) -> AppResult<BatchTaskDetailView> {
+        let kind = match req.kind.as_str() {
+            "discover" => "discover",
+            "invite_owner" => "invite_owner",
+            _ => {
+                return Err(AppError::bad_request(
+                    "invalid_batch_kind",
+                    "批次类型仅支持 discover 或 invite_owner",
+                ));
+            }
+        };
+        let run_mode = if kind == "discover" {
+            "discover_only"
+        } else {
+            "full"
+        };
+        let seat_mode = if req.seat_mode == "fill_all" {
+            "fill_all"
+        } else {
+            "cap"
+        };
+        let target_seats = req
+            .target_seats
+            .unwrap_or(settings.default_seats_per_workspace)
+            .clamp(1, 20);
+        let mother_concurrency = req
+            .mother_concurrency
+            .unwrap_or(settings.mother_concurrency)
+            .clamp(1, 20);
+        let child_concurrency = req
+            .child_concurrency
+            .unwrap_or(settings.child_concurrency)
+            .clamp(1, 10);
+
+        // 去重并保序整理目标母号 ID
+        let mut unique_mothers = Vec::new();
+        let mut seen_mothers = HashSet::new();
+        for id in req.mother_ids {
+            let trimmed = id.trim().to_string();
+            if !trimmed.is_empty() && seen_mothers.insert(trimmed.clone()) {
+                unique_mothers.push(trimmed);
+            }
+        }
+        if unique_mothers.is_empty() {
+            return Err(AppError::bad_request(
+                "no_mothers_selected",
+                "请至少选择一个母号后再启动批量任务",
+            ));
+        }
+
+        let _guard = self.alloc_lock.lock().await;
+        let now = now_iso();
+        let mut tx = self.pool.begin().await?;
+
+        // 若用户在 Studio 参数卡里调整了并发数，同步更新设置供调度器立即生效
+        if req.mother_concurrency.is_some() || req.child_concurrency.is_some() {
+            sqlx::query(
+                "UPDATE app_settings SET mother_concurrency = ?, child_concurrency = ?, updated_at = ? WHERE id = 1",
+            )
+            .bind(mother_concurrency)
+            .bind(child_concurrency)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let batch_id = Uuid::new_v4().to_string();
+        let title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if kind == "discover" {
+                    format!("批量发现空间 · {} 个母号", unique_mothers.len())
+                } else {
+                    format!("批量邀请并设 Owner · {} 个母号", unique_mothers.len())
+                }
+            });
+
+        sqlx::query(
+            r#"
+            INSERT INTO batch_tasks (
+                id, kind, title, status, seat_mode, target_seats,
+                mother_concurrency, child_concurrency, total_count,
+                created_at, finished_at, updated_at
+            ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, 0, ?, NULL, ?)
+            "#,
+        )
+        .bind(&batch_id)
+        .bind(kind)
+        .bind(&title)
+        .bind(seat_mode)
+        .bind(target_seats)
+        .bind(mother_concurrency)
+        .bind(child_concurrency)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        let mut ordinal = 1i64;
+        for mother_id in &unique_mothers {
+            let exists: Option<String> =
+                sqlx::query_scalar("SELECT id FROM mother_accounts WHERE id = ?")
+                    .bind(mother_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if exists.is_none() {
+                continue;
+            }
+
+            let existing_runs = sqlx::query(
+                "SELECT id, status FROM workspace_runs WHERE mother_id = ? ORDER BY created_at ASC",
+            )
+            .bind(mother_id)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            if !existing_runs.is_empty() {
+                for row in existing_runs {
+                    let run_id: String = row.get("id");
+                    let status: String = row.get("status");
+                    if !matches!(status.as_str(), "queued" | "running") {
+                        // 显式入选新批次时，将历史已结束/已发现/失败/跳过任务重新入队刷新执行
+                        sqlx::query(
+                            r#"
+                            UPDATE workspace_runs
+                            SET status = 'queued',
+                                run_mode = ?,
+                                seat_mode = ?,
+                                target_count = ?,
+                                error_code = NULL,
+                                error_msg = NULL,
+                                started_at = NULL,
+                                finished_at = NULL,
+                                updated_at = ?
+                            WHERE id = ?
+                            "#,
+                        )
+                        .bind(run_mode)
+                        .bind(seat_mode)
+                        .bind(target_seats)
+                        .bind(&now)
+                        .bind(&run_id)
+                        .execute(&mut *tx)
+                        .await?;
+
+                        if run_mode == "full" {
+                            // 邀请模式下把先前失败但未成 Owner 的子号重置为 pending 以便继续完成
+                            sqlx::query(
+                                "UPDATE workspace_run_children SET status = 'pending', error_code = NULL, error_msg = NULL, updated_at = ? WHERE run_id = ? AND status = 'failed' AND step != 'owner'",
+                            )
+                            .bind(&now)
+                            .bind(&run_id)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                    }
+
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO batch_task_items (id, batch_id, mother_id, run_id, ordinal, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(Uuid::new_v4().to_string())
+                    .bind(&batch_id)
+                    .bind(mother_id)
+                    .bind(&run_id)
+                    .bind(ordinal)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await?;
+                    ordinal += 1;
+                }
+            } else {
+                let run_id = Uuid::new_v4().to_string();
+                sqlx::query(
+                    r#"
+                    INSERT INTO workspace_runs (
+                        id, mother_id, target_count, seat_mode, run_mode, step, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'pending', 'queued', ?, ?)
+                    "#,
+                )
+                .bind(&run_id)
+                .bind(mother_id)
+                .bind(target_seats)
+                .bind(seat_mode)
+                .bind(run_mode)
+                .bind(&now)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+
+                sqlx::query(
+                    "INSERT INTO batch_task_items (id, batch_id, mother_id, run_id, ordinal, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(Uuid::new_v4().to_string())
+                .bind(&batch_id)
+                .bind(mother_id)
+                .bind(&run_id)
+                .bind(ordinal)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+                ordinal += 1;
+            }
+        }
+
+        let item_total = (ordinal - 1) as i64;
+        if item_total <= 0 {
+            return Err(AppError::not_found(
+                "mothers_not_found",
+                "所选母号不存在或已被删除",
+            ));
+        }
+
+        sqlx::query("UPDATE batch_tasks SET total_count = ?, updated_at = ? WHERE id = ?")
+            .bind(item_total)
+            .bind(&now)
+            .bind(&batch_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        self.get_batch_detail(&batch_id).await
+    }
+
+    /// 获取任务中心与运行记录批次列表（按创建时间倒序，附带实时聚合统计）。
+    pub async fn list_batches(&self, limit: i64) -> AppResult<Vec<BatchTaskSummaryView>> {
+        let limit = limit.clamp(1, 200);
+        let batch_rows = sqlx::query(
+            r#"
+            SELECT id, kind, title, status, seat_mode, target_seats,
+                   mother_concurrency, child_concurrency, total_count,
+                   created_at, finished_at, updated_at
+            FROM batch_tasks
+            ORDER BY created_at DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        if batch_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let item_rows = sqlx::query(
+            r#"
+            SELECT
+                i.batch_id, r.status, r.platform_workspace_id, r.mother_role,
+                r.seat_used, r.seat_limit, r.error_code
+            FROM batch_task_items i
+            JOIN workspace_runs r ON r.id = i.run_id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        #[derive(Default)]
+        struct BatchStatAcc {
+            total: usize,
+            running: usize,
+            queued: usize,
+            succeeded: usize,
+            partial: usize,
+            skipped: usize,
+            failed: usize,
+            available_seat: usize,
+            full_seat: usize,
+        }
+
+        let mut stats_map: HashMap<String, BatchStatAcc> = HashMap::new();
+        let mut kind_map: HashMap<String, String> = HashMap::new();
+        for b in &batch_rows {
+            kind_map.insert(b.get("id"), b.get("kind"));
+        }
+
+        for r in item_rows {
+            let bid: String = r.get("batch_id");
+            let Some(kind) = kind_map.get(&bid) else {
+                continue;
+            };
+            let acc = stats_map.entry(bid).or_default();
+            acc.total += 1;
+            let status: String = r.get("status");
+            let ws_id: Option<String> = r.get("platform_workspace_id");
+            let role: Option<String> = r.get("mother_role");
+            let seat_used: Option<i64> = r.get("seat_used");
+            let seat_limit: Option<i64> = r.get("seat_limit");
+            let error_code: Option<String> = r.get("error_code");
+
+            let remaining = match (seat_limit, seat_used) {
+                (Some(limit), Some(used)) => Some((limit - used).max(0)),
+                _ => None,
+            };
+            let is_owner = role.as_deref() == Some("owner");
+            if ws_id.is_some() && is_owner {
+                if matches!(error_code.as_deref(), Some("workspace_full" | "seats_full"))
+                    || remaining == Some(0)
+                {
+                    acc.full_seat += 1;
+                } else if remaining.unwrap_or(1) > 0
+                    && matches!(status.as_str(), "discovered" | "completed" | "partial")
+                {
+                    acc.available_seat += 1;
+                }
+            }
+
+            match status.as_str() {
+                "running" => acc.running += 1,
+                "queued" => acc.queued += 1,
+                "completed" => acc.succeeded += 1,
+                "discovered" => {
+                    if kind == "discover" {
+                        acc.succeeded += 1;
+                    }
+                }
+                "partial" => acc.partial += 1,
+                "skipped" => acc.skipped += 1,
+                "failed" => acc.failed += 1,
+                _ => {}
+            }
+        }
+
+        let mut out = Vec::with_capacity(batch_rows.len());
+        for b in batch_rows {
+            let id: String = b.get("id");
+            let acc = stats_map.remove(&id).unwrap_or_default();
+            let total = acc.total.max(b.get::<i64, _>("total_count").max(0) as usize);
+            let done = total.saturating_sub(acc.running + acc.queued);
+            let raw_status: String = b.get("status");
+            let effective_status = if acc.running > 0 || acc.queued > 0 {
+                "running".to_string()
+            } else if raw_status == "running" {
+                "completed".to_string()
+            } else {
+                raw_status
+            };
+
+            out.push(BatchTaskSummaryView {
+                id,
+                kind: b.get("kind"),
+                title: b.get("title"),
+                status: effective_status,
+                seat_mode: b.get("seat_mode"),
+                target_seats: b.get("target_seats"),
+                mother_concurrency: b.get("mother_concurrency"),
+                child_concurrency: b.get("child_concurrency"),
+                total_count: total,
+                running_count: acc.running,
+                queued_count: acc.queued,
+                done_count: done,
+                succeeded_count: acc.succeeded,
+                partial_count: acc.partial,
+                skipped_count: acc.skipped,
+                failed_count: acc.failed,
+                available_seat_mothers: acc.available_seat,
+                full_seat_mothers: acc.full_seat,
+                created_at: b.get("created_at"),
+                finished_at: b.get("finished_at"),
+                updated_at: b.get("updated_at"),
+            });
+        }
+        Ok(out)
+    }
+
+    /// 获取单个批次的完整详情（含所有空间流水线与每条任务的步骤历史轨迹）。
+    pub async fn get_batch_detail(&self, batch_id: &str) -> AppResult<BatchTaskDetailView> {
+        let b = sqlx::query(
+            r#"
+            SELECT id, kind, title, status, seat_mode, target_seats,
+                   mother_concurrency, child_concurrency, total_count,
+                   created_at, finished_at, updated_at
+            FROM batch_tasks
+            WHERE id = ?
+            "#,
+        )
+        .bind(batch_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| AppError::not_found("batch_not_found", "批量任务不存在"))?;
+
+        let item_rows = sqlx::query(
+            "SELECT id, mother_id, run_id, ordinal FROM batch_task_items WHERE batch_id = ? ORDER BY ordinal ASC",
+        )
+        .bind(batch_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let all_runs = self.list_runs(None, None).await?;
+        let mut run_map: HashMap<String, WorkspaceRunView> =
+            all_runs.into_iter().map(|r| (r.id.clone(), r)).collect();
+
+        // 批量读取该批次内相关 run 的步骤轨迹（按时间正序）
+        let log_rows = sqlx::query(
+            r#"
+            SELECT l.run_id, l.stage, l.level, l.message, l.proxy_tag, l.duration_ms, l.created_at
+            FROM execution_logs l
+            WHERE l.run_id IN (SELECT run_id FROM batch_task_items WHERE batch_id = ?)
+            ORDER BY l.id ASC
+            "#,
+        )
+        .bind(batch_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut trail_by_run: HashMap<String, Vec<StepTrailEntry>> = HashMap::new();
+        for lr in log_rows {
+            if let Some(rid) = lr.get::<Option<String>, _>("run_id") {
+                let entry = trail_by_run.entry(rid).or_default();
+                entry.push(StepTrailEntry {
+                    stage: lr.get("stage"),
+                    level: lr.get("level"),
+                    message: lr.get("message"),
+                    proxy_tag: lr.get("proxy_tag"),
+                    duration_ms: lr.get("duration_ms"),
+                    created_at: lr.get("created_at"),
+                });
+            }
+        }
+        for trail in trail_by_run.values_mut() {
+            if trail.len() > 40 {
+                let drop_n = trail.len() - 40;
+                trail.drain(0..drop_n);
+            }
+        }
+
+        let kind: String = b.get("kind");
+        let mut items = Vec::with_capacity(item_rows.len());
+        let mut running = 0usize;
+        let mut queued = 0usize;
+        let mut succeeded = 0usize;
+        let mut partial = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+        let mut available_seat = 0usize;
+        let mut full_seat = 0usize;
+
+        for ir in item_rows {
+            let run_id: String = ir.get("run_id");
+            let Some(run) = run_map.remove(&run_id) else {
+                continue;
+            };
+            let remaining = match (run.seat_limit, run.seat_used) {
+                (Some(limit), Some(used)) => Some((limit - used).max(0)),
+                _ => None,
+            };
+            let is_owner = run.mother_role.as_deref() == Some("owner");
+            if run.platform_workspace_id.is_some() && is_owner {
+                if matches!(
+                    run.error_code.as_deref(),
+                    Some("workspace_full" | "seats_full")
+                ) || remaining == Some(0)
+                {
+                    full_seat += 1;
+                } else if remaining.unwrap_or(1) > 0
+                    && matches!(run.status.as_str(), "discovered" | "completed" | "partial")
+                {
+                    available_seat += 1;
+                }
+            }
+            match run.status.as_str() {
+                "running" => running += 1,
+                "queued" => queued += 1,
+                "completed" => succeeded += 1,
+                "discovered" => {
+                    if kind == "discover" {
+                        succeeded += 1;
+                    }
+                }
+                "partial" => partial += 1,
+                "skipped" => skipped += 1,
+                "failed" => failed += 1,
+                _ => {}
+            }
+            let trail = trail_by_run.remove(&run_id).unwrap_or_default();
+            items.push(BatchTaskItemView {
+                item_id: ir.get("id"),
+                ordinal: ir.get("ordinal"),
+                mother_id: ir.get("mother_id"),
+                run,
+                trail,
+            });
+        }
+
+        let total = items.len();
+        let done = total.saturating_sub(running + queued);
+        let raw_status: String = b.get("status");
+        let effective_status = if running > 0 || queued > 0 {
+            "running".to_string()
+        } else if raw_status == "running" {
+            "completed".to_string()
+        } else {
+            raw_status
+        };
+
+        Ok(BatchTaskDetailView {
+            summary: BatchTaskSummaryView {
+                id: b.get("id"),
+                kind,
+                title: b.get("title"),
+                status: effective_status,
+                seat_mode: b.get("seat_mode"),
+                target_seats: b.get("target_seats"),
+                mother_concurrency: b.get("mother_concurrency"),
+                child_concurrency: b.get("child_concurrency"),
+                total_count: total,
+                running_count: running,
+                queued_count: queued,
+                done_count: done,
+                succeeded_count: succeeded,
+                partial_count: partial,
+                skipped_count: skipped,
+                failed_count: failed,
+                available_seat_mothers: available_seat,
+                full_seat_mothers: full_seat,
+                created_at: b.get("created_at"),
+                finished_at: b.get("finished_at"),
+                updated_at: b.get("updated_at"),
+            },
+            items,
+        })
+    }
+
+    /// 停止指定批次尚未派发的排队任务（不强杀正在收尾的运行项）。
+    pub async fn stop_batch_task(&self, batch_id: &str) -> AppResult<BatchTaskDetailView> {
+        let now = now_iso();
+        let exists: Option<String> =
+            sqlx::query_scalar("SELECT id FROM batch_tasks WHERE id = ?")
+                .bind(batch_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        if exists.is_none() {
+            return Err(AppError::not_found("batch_not_found", "批量任务不存在"));
+        }
+
+        sqlx::query(
+            r#"
+            UPDATE workspace_runs
+            SET status = 'paused',
+                error_code = 'batch_stopped',
+                error_msg = '已手动停止派发，可随时重试续跑',
+                updated_at = ?
+            WHERE status = 'queued'
+              AND id IN (SELECT run_id FROM batch_task_items WHERE batch_id = ?)
+            "#,
+        )
+        .bind(&now)
+        .bind(batch_id)
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "UPDATE batch_tasks SET status = 'stopped', finished_at = COALESCE(finished_at, ?), updated_at = ? WHERE id = ?",
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(batch_id)
+        .execute(&self.pool)
+        .await?;
+
+        self.get_batch_detail(batch_id).await
+    }
+
+    /// 批量重试某批次下所有失败 / 部分完成 / 已暂停项。
+    pub async fn retry_batch_failed(&self, batch_id: &str) -> AppResult<BatchTaskDetailView> {
+        let _guard = self.alloc_lock.lock().await;
+        let now = now_iso();
+        let batch_row = sqlx::query(
+            "SELECT kind, seat_mode, target_seats FROM batch_tasks WHERE id = ?",
+        )
+        .bind(batch_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| AppError::not_found("batch_not_found", "批量任务不存在"))?;
+
+        let kind: String = batch_row.get("kind");
+        let seat_mode: String = batch_row.get("seat_mode");
+        let target_seats: i64 = batch_row.get("target_seats");
+        let run_mode = if kind == "discover" {
+            "discover_only"
+        } else {
+            "full"
+        };
+
+        let mut tx = self.pool.begin().await?;
+        let retry_runs: Vec<String> = sqlx::query_scalar(
+            r#"
+            SELECT r.id
+            FROM workspace_runs r
+            JOIN batch_task_items i ON i.run_id = r.id
+            WHERE i.batch_id = ? AND r.status IN ('failed', 'partial', 'paused')
+            "#,
+        )
+        .bind(batch_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if retry_runs.is_empty() {
+            return Err(AppError::conflict(
+                "no_failed_items",
+                "当前批次没有需要重试的失败、部分完成或已暂停项",
+            ));
+        }
+
+        for run_id in &retry_runs {
+            sqlx::query(
+                r#"
+                UPDATE workspace_runs
+                SET status = 'queued',
+                    run_mode = ?,
+                    seat_mode = ?,
+                    target_count = ?,
+                    error_code = NULL,
+                    error_msg = NULL,
+                    finished_at = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                "#,
+            )
+            .bind(run_mode)
+            .bind(&seat_mode)
+            .bind(target_seats)
+            .bind(&now)
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?;
+
+            if run_mode == "full" {
+                sqlx::query(
+                    "UPDATE workspace_run_children SET status = 'pending', error_code = NULL, error_msg = NULL, updated_at = ? WHERE run_id = ? AND status = 'failed' AND step != 'owner'",
+                )
+                .bind(&now)
+                .bind(run_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        sqlx::query(
+            "UPDATE batch_tasks SET status = 'running', finished_at = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(&now)
+        .bind(batch_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        self.get_batch_detail(batch_id).await
+    }
+
+    /// 当单个 run 结束或状态变化时，同步刷新包含该 run 的所有批次状态与结束时间。
+    pub async fn sync_batch_statuses_for_run(&self, run_id: &str) -> AppResult<()> {
+        let now = now_iso();
+        let batch_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT batch_id FROM batch_task_items WHERE run_id = ?",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        for batch_id in batch_ids {
+            let active: i64 = sqlx::query_scalar(
+                r#"
+                SELECT COUNT(*)
+                FROM workspace_runs r
+                JOIN batch_task_items i ON i.run_id = r.id
+                WHERE i.batch_id = ? AND r.status IN ('queued', 'running')
+                "#,
+            )
+            .bind(&batch_id)
+            .fetch_one(&self.pool)
+            .await?;
+
+            if active == 0 {
+                sqlx::query(
+                    r#"
+                    UPDATE batch_tasks
+                    SET status = CASE WHEN status = 'running' THEN 'completed' ELSE status END,
+                        finished_at = COALESCE(finished_at, ?),
+                        updated_at = ?
+                    WHERE id = ?
+                    "#,
+                )
+                .bind(&now)
+                .bind(&now)
+                .bind(&batch_id)
+                .execute(&self.pool)
+                .await?;
+            } else {
+                sqlx::query("UPDATE batch_tasks SET updated_at = ? WHERE id = ?")
+                    .bind(&now)
+                    .bind(&batch_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 当用户在 Studio 弹窗内对单个失败项点「单条重试」时，唤醒所属批次为 running 状态以便进度条与任务中心实时同步。
+    pub async fn reactivate_batches_for_run(&self, run_id: &str) -> AppResult<()> {
+        let now = now_iso();
+        sqlx::query(
+            r#"
+            UPDATE batch_tasks
+            SET status = 'running', finished_at = NULL, updated_at = ?
+            WHERE id IN (SELECT batch_id FROM batch_task_items WHERE run_id = ?)
+            "#,
+        )
+        .bind(&now)
+        .bind(run_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }
 

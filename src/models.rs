@@ -165,7 +165,12 @@ pub struct MotherWorkspaceSummary {
     pub seat_used: Option<i64>,
     pub seat_limit: Option<i64>,
     pub owner_count: i64,
+    pub target_count: i64,
+    pub invited_count: i64,
+    pub failed_count: i64,
     pub status: String,
+    pub error_code: Option<String>,
+    pub error_msg: Option<String>,
 }
 
 /// 母号池视图（不暴露密码与 2FA 明文）。
@@ -248,6 +253,8 @@ pub struct WorkspaceRunView {
     pub seat_limit: Option<i64>,
     pub seat_used: Option<i64>,
     pub target_count: i64,
+    /// cap | fill_all
+    pub seat_mode: String,
     /// full | discover_only
     pub run_mode: String,
     /// pending | login | discover | invite | accept | grant_owner | done
@@ -361,6 +368,105 @@ pub struct UpdateAccountMaterialRequest {
 #[serde(rename_all = "camelCase")]
 pub struct BatchIdsRequest {
     pub ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportAccountsRequest {
+    #[serde(default)]
+    pub ids: Vec<String>,
+    pub pool_status: Option<String>,
+    /// txt | emails
+    #[serde(default = "default_export_format")]
+    pub format: String,
+}
+
+fn default_export_format() -> String {
+    "txt".to_string()
+}
+
+fn default_seat_mode() -> String {
+    "cap".to_string()
+}
+
+/// 单个步骤历史事件（驱动 Studio 弹窗现代步骤轨迹与点击时间线浮层）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepTrailEntry {
+    pub stage: String,
+    pub level: String,
+    pub message: String,
+    pub proxy_tag: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub created_at: String,
+}
+
+/// 创建批量 Studio 任务的请求（支持批量发现空间与批量邀请设所有者）。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateBatchRequest {
+    /// discover | invite_owner
+    pub kind: String,
+    pub title: Option<String>,
+    pub mother_ids: Vec<String>,
+    /// cap | fill_all（仅 invite_owner 有效）
+    #[serde(default = "default_seat_mode")]
+    pub seat_mode: String,
+    /// cap 模式下每空间目标子号上限（留空则沿用全局默认）
+    pub target_seats: Option<i64>,
+    /// 可选：更新母号并发数
+    pub mother_concurrency: Option<i64>,
+    /// 可选：更新单空间子号并发数
+    pub child_concurrency: Option<i64>,
+}
+
+/// 批次汇总视图（驱动任务中心与运行记录页）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchTaskSummaryView {
+    pub id: String,
+    /// discover | invite_owner
+    pub kind: String,
+    pub title: String,
+    /// running | completed | stopped
+    pub status: String,
+    /// cap | fill_all
+    pub seat_mode: String,
+    pub target_seats: i64,
+    pub mother_concurrency: i64,
+    pub child_concurrency: i64,
+    pub total_count: usize,
+    pub running_count: usize,
+    pub queued_count: usize,
+    pub done_count: usize,
+    pub succeeded_count: usize,
+    pub partial_count: usize,
+    pub skipped_count: usize,
+    pub failed_count: usize,
+    pub available_seat_mothers: usize,
+    pub full_seat_mothers: usize,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+    pub updated_at: String,
+}
+
+/// 批次内的单个母号/空间任务项（含步骤历史轨迹）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchTaskItemView {
+    pub item_id: String,
+    pub ordinal: i64,
+    pub mother_id: String,
+    pub run: WorkspaceRunView,
+    pub trail: Vec<StepTrailEntry>,
+}
+
+/// 批次完整详情视图（驱动 Studio 弹窗实时渲染）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchTaskDetailView {
+    pub summary: BatchTaskSummaryView,
+    pub items: Vec<BatchTaskItemView>,
 }
 
 #[derive(Debug, Deserialize)]

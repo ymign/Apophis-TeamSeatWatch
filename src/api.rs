@@ -37,6 +37,11 @@ pub fn api_router(state: AppState) -> Router {
         .route("/dashboard", get(get_dashboard))
         .route("/events", get(sse_events))
         .route("/logs", get(list_logs))
+        // 批量 Studio 任务与任务中心
+        .route("/batches", get(list_batches).post(create_batch))
+        .route("/batches/{batch_id}", get(get_batch))
+        .route("/batches/{batch_id}/stop", post(stop_batch))
+        .route("/batches/{batch_id}/retry-failed", post(retry_batch_failed))
         // 流水线控制
         .route("/pipeline/start", post(start_pipeline))
         .route("/pipeline/pause", post(pause_pipeline))
@@ -55,6 +60,7 @@ pub fn api_router(state: AppState) -> Router {
         // 子号池
         .route("/children", get(list_children).delete(delete_children))
         .route("/children/import", post(import_children))
+        .route("/children/export", post(export_children))
         .route("/children/{id}", patch(update_child))
         // 结果导出
         .route("/exports/owner-children.txt", get(export_owner_children_txt))
@@ -213,6 +219,57 @@ async fn list_logs(
         )
         .await?;
     Ok(Json(items))
+}
+
+#[derive(Deserialize)]
+struct BatchListQuery {
+    limit: Option<i64>,
+}
+
+async fn list_batches(
+    State(state): State<AppState>,
+    Query(q): Query<BatchListQuery>,
+) -> AppResult<Json<Vec<BatchTaskSummaryView>>> {
+    let items = state.db.list_batches(q.limit.unwrap_or(80)).await?;
+    Ok(Json(items))
+}
+
+async fn create_batch(
+    State(state): State<AppState>,
+    Json(req): Json<CreateBatchRequest>,
+) -> AppResult<Json<BatchTaskDetailView>> {
+    let settings = state.db.get_settings().await?;
+    let detail = state.db.create_batch_task(req, &settings).await?;
+    state.pipeline.resume();
+    let _ = state.events.send(SseEvent::StatsChanged);
+    Ok(Json(detail))
+}
+
+async fn get_batch(
+    State(state): State<AppState>,
+    Path(batch_id): Path<String>,
+) -> AppResult<Json<BatchTaskDetailView>> {
+    let detail = state.db.get_batch_detail(&batch_id).await?;
+    Ok(Json(detail))
+}
+
+async fn stop_batch(
+    State(state): State<AppState>,
+    Path(batch_id): Path<String>,
+) -> AppResult<Json<BatchTaskDetailView>> {
+    let detail = state.db.stop_batch_task(&batch_id).await?;
+    let _ = state.events.send(SseEvent::StatsChanged);
+    Ok(Json(detail))
+}
+
+async fn retry_batch_failed(
+    State(state): State<AppState>,
+    Path(batch_id): Path<String>,
+) -> AppResult<Json<BatchTaskDetailView>> {
+    let detail = state.db.retry_batch_failed(&batch_id).await?;
+    state.pipeline.resume();
+    let _ = state.events.send(SseEvent::StatsChanged);
+    Ok(Json(detail))
 }
 
 #[derive(Serialize)]
@@ -382,15 +439,41 @@ async fn delete_mothers(
 
 async fn export_mothers(
     State(state): State<AppState>,
-    Json(req): Json<BatchIdsRequest>,
+    Json(req): Json<ExportAccountsRequest>,
 ) -> AppResult<Response> {
     let ids = if req.ids.is_empty() {
         None
     } else {
         Some(req.ids.as_slice())
     };
-    let text = state.db.export_mothers_txt(ids).await?;
-    Ok(download_response("mothers.txt", "text/plain; charset=utf-8", text))
+    let text = state.db.export_mothers_filtered(ids, &req.format).await?;
+    let filename = if req.format == "emails" {
+        "mothers-emails.txt"
+    } else {
+        "mothers.txt"
+    };
+    Ok(download_response(filename, "text/plain; charset=utf-8", text))
+}
+
+async fn export_children(
+    State(state): State<AppState>,
+    Json(req): Json<ExportAccountsRequest>,
+) -> AppResult<Response> {
+    let ids = if req.ids.is_empty() {
+        None
+    } else {
+        Some(req.ids.as_slice())
+    };
+    let text = state
+        .db
+        .export_children_filtered(ids, req.pool_status.as_deref(), &req.format)
+        .await?;
+    let filename = if req.format == "emails" {
+        "children-emails.txt"
+    } else {
+        "children.txt"
+    };
+    Ok(download_response(filename, "text/plain; charset=utf-8", text))
 }
 
 async fn list_children(
@@ -651,5 +734,85 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(allowed.status().as_u16(), 200);
+
+        // 6. 测试批量 Studio 批次创建、停止、重试失败与筛选导出
+        let mother_ids: Vec<String> = imp_m["importedIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let batch: serde_json::Value = client
+            .post(format!("{base}/batches"))
+            .header("X-TSW-Password", "secret-pass-123")
+            .json(&serde_json::json!({
+                "kind": "discover",
+                "motherIds": mother_ids,
+                "seatMode": "fill_all",
+                "targetSeats": 4,
+                "motherConcurrency": 4
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let batch_id = batch["summary"]["id"].as_str().unwrap().to_string();
+        assert_eq!(batch["summary"]["kind"], "discover");
+        assert_eq!(batch["summary"]["totalCount"], 2);
+        assert_eq!(batch["summary"]["queuedCount"], 2);
+        assert_eq!(batch["items"].as_array().unwrap().len(), 2);
+
+        // 停止批次派发 -> 所有 queued 变为 paused，批次变为 stopped
+        let stopped: serde_json::Value = client
+            .post(format!("{base}/batches/{batch_id}/stop"))
+            .header("X-TSW-Password", "secret-pass-123")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stopped["summary"]["status"], "stopped");
+        assert_eq!(stopped["summary"]["queuedCount"], 0);
+
+        // 批量重试失败/暂停项 -> 重新入队且批次恢复 running
+        let retried: serde_json::Value = client
+            .post(format!("{base}/batches/{batch_id}/retry-failed"))
+            .header("X-TSW-Password", "secret-pass-123")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(retried["summary"]["status"], "running");
+        assert_eq!(retried["summary"]["queuedCount"], 2);
+
+        // 批次列表返回刚创建的批次
+        let batch_list: serde_json::Value = client
+            .get(format!("{base}/batches"))
+            .header("X-TSW-Password", "secret-pass-123")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(batch_list.as_array().unwrap().len(), 1);
+
+        // 子号纯邮箱导出
+        let child_emails_txt = client
+            .post(format!("{base}/children/export"))
+            .header("X-TSW-Password", "secret-pass-123")
+            .json(&serde_json::json!({ "ids": [], "format": "emails" }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(child_emails_txt.lines().count(), 4);
     }
 }

@@ -138,6 +138,7 @@ impl PipelineEngine {
                     run_id: run_id.clone(),
                 };
                 engine.execute_run(&run_id).await;
+                let _ = engine.db.sync_batch_statuses_for_run(&run_id).await;
             });
         }
 
@@ -168,13 +169,15 @@ impl PipelineEngine {
                     .await?;
             }
         }
-        // 若原任务是「仅发现空间」模式，点击继续跑完整流程时自动升级为 full 模式
-        if run.status == "discovered" || run.run_mode == "discover_only" {
+        // 仅当任务已经发现成功（status == "discovered"）且用户点击继续时，升级为 full；
+        // 若是在「批量发现空间 Studio」中重试失败/暂停项，保留 discover_only 不误触邀请流程。
+        if run.status == "discovered" {
             self.db.set_run_mode(run_id, "full").await?;
         }
         self.db
             .update_run_progress(run_id, &run.step, "queued", None, None, None, false)
             .await?;
+        let _ = self.db.reactivate_batches_for_run(run_id).await;
         let _ = self.events.send(SseEvent::RunUpdated {
             run_id: run_id.to_string(),
         });
@@ -224,6 +227,7 @@ impl PipelineEngine {
         self.db
             .update_run_progress(run_id, &run.step, "queued", None, None, None, false)
             .await?;
+        let _ = self.db.reactivate_batches_for_run(run_id).await;
 
         self.emit_log(
             Some(run_id),
@@ -412,11 +416,19 @@ impl PipelineEngine {
             .count_claimable_pool_children(run_id, &existing_ws_emails)
             .await
             .unwrap_or(0);
-        let desired_default = settings.default_seats_per_workspace.max(1) as usize;
         let capacity_ceiling = current_bound_count
             .saturating_add(claimable_own_count)
             .saturating_add(snapshot.remaining_default_seats.max(0) as usize);
-        let target_seats = desired_default.min(capacity_ceiling);
+        let target_seats = if run.seat_mode == "fill_all" {
+            capacity_ceiling
+        } else {
+            let desired_cap = if run.target_count > 0 {
+                run.target_count as usize
+            } else {
+                settings.default_seats_per_workspace.max(1) as usize
+            };
+            desired_cap.min(capacity_ceiling)
+        };
 
         let allocated = match self
             .db
@@ -850,10 +862,25 @@ impl PipelineEngine {
             self.broadcast_run(run_id);
         }
 
-        // ====== 汇总最终状态并释放母号专属 Sticky IP（mother_lease 在函数返回时 Drop） ======
+        // ====== 汇总最终状态并回读最新席位占用（复用同一母号 Sticky IP，避免完成后席位仍显示邀请前旧数字） ======
         let final_children = self.db.list_run_children(run_id).await.unwrap_or_default();
         let owner_cnt = final_children.iter().filter(|c| c.step == "owner").count();
         let total_cnt = final_children.len();
+
+        if let Ok(latest_snap) = read_workspace_snapshot(&mother_http, &access).await {
+            let _ = self
+                .db
+                .update_run_workspace_info(
+                    run_id,
+                    &workspace_id,
+                    &workspace_name,
+                    "owner",
+                    Some(latest_snap.seat_limit),
+                    Some(latest_snap.seat_used),
+                    total_cnt as i64,
+                )
+                .await;
+        }
 
         let (final_step, final_status, final_code, final_msg) = if total_cnt > 0 && owner_cnt == total_cnt {
             (
@@ -1196,16 +1223,23 @@ impl PipelineEngine {
                 return Ok(None);
             }
 
-            // 若有多个可管理空间，自动为第 2 个及以后的空间拆分出独立流水线入队
+            // 若有多个可管理空间，自动为第 2 个及以后的空间拆分出独立流水线入队并挂载到同一活跃批次
             for extra in manageable.iter().skip(1) {
+                let sibling_target = if run.target_count > 0 {
+                    run.target_count
+                } else {
+                    settings.default_seats_per_workspace
+                };
                 let _ = self
                     .db
                     .create_sibling_workspace_run(
+                        run_id,
                         &material.id,
                         &extra.platform_id,
                         &extra.name,
                         &extra.role,
-                        settings.default_seats_per_workspace,
+                        sibling_target,
+                        &run.seat_mode,
                         &run.run_mode,
                     )
                     .await;
@@ -1227,6 +1261,11 @@ impl PipelineEngine {
             .map_err(|err| (err.code().to_string(), err.to_string()))?;
 
         let confirmed_role = snapshot.member_role_for_email(&material.email);
+        let preserved_target = if run.target_count > 0 {
+            run.target_count
+        } else {
+            settings.default_seats_per_workspace
+        };
         let _ = self
             .db
             .update_run_workspace_info(
@@ -1236,9 +1275,7 @@ impl PipelineEngine {
                 &confirmed_role,
                 Some(snapshot.seat_limit),
                 Some(snapshot.seat_used),
-                settings
-                    .default_seats_per_workspace
-                    .min(snapshot.remaining_default_seats.max(0)),
+                preserved_target,
             )
             .await;
 

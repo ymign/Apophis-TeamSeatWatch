@@ -1,0 +1,235 @@
+import type { MotherAccountView, MotherWorkspaceSummary, RunStatus } from '../types';
+
+/** 阶段中文标签（用于步骤轨迹、日志终端与状态说明）。 */
+export const STAGE_LABELS: Record<string, string> = {
+  pending: '等待开始',
+  login: '登录认证',
+  discover: '发现空间',
+  invite: '发送邀请',
+  accept: '接受邀请',
+  grant_owner: '授予所有者',
+  done: '流程完结',
+  retry: '单号重试',
+  replace: '补位换号',
+};
+
+/** 流水线与母号状态配色语义表。 */
+export const RUN_STATUS_META: Record<string, { label: string; colorVar: string; badgeColor: string }> = {
+  pending: { label: '待运行', colorVar: 'var(--tsw-muted)', badgeColor: 'gray' },
+  queued: { label: '排队中', colorVar: 'var(--tsw-muted)', badgeColor: 'gray' },
+  running: { label: '执行中', colorVar: 'var(--tsw-primary)', badgeColor: 'blue' },
+  discovered: { label: '已发现空间', colorVar: 'var(--tsw-celadon)', badgeColor: 'cyan' },
+  completed: { label: '全部成Owner', colorVar: 'var(--tsw-bamboo)', badgeColor: 'teal' },
+  partial: { label: '部分完成', colorVar: 'var(--tsw-amber)', badgeColor: 'yellow' },
+  failed: { label: '异常失败', colorVar: 'var(--tsw-cinnabar)', badgeColor: 'red' },
+  skipped: { label: '已跳过', colorVar: 'var(--tsw-amber)', badgeColor: 'orange' },
+  paused: { label: '已停止', colorVar: 'var(--tsw-muted)', badgeColor: 'gray' },
+};
+
+/** 写入剪贴板（兼容无 HTTPS localhost 场景）。 */
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const el = document.createElement('textarea');
+    el.value = text;
+    el.style.position = 'fixed';
+    el.style.opacity = '0';
+    document.body.appendChild(el);
+    el.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(el);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export function formatShortTime(iso?: string | null): string {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+}
+
+export function formatClockOnly(iso?: string | null): string {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+}
+
+export function formatClockMs(iso?: string | null): string {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  const pad = (n: number, len = 2) => String(n).padStart(len, '0');
+  return `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}.${pad(dt.getMilliseconds(), 3)}`;
+}
+
+export function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  const totalSec = Math.floor(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  if (min < 60) return `${min}m ${String(sec).padStart(2, '0')}s`;
+  const hr = Math.floor(min / 60);
+  return `${hr}h ${String(min % 60).padStart(2, '0')}m`;
+}
+
+export function formatRunDuration(
+  startedAt?: string | null,
+  finishedAt?: string | null,
+  nowMs?: number,
+): string {
+  if (!startedAt) return '—';
+  const start = new Date(startedAt).getTime();
+  if (Number.isNaN(start)) return '—';
+  const end = finishedAt ? new Date(finishedAt).getTime() : (nowMs ?? Date.now());
+  if (Number.isNaN(end)) return '—';
+  return formatDurationMs(Math.max(0, end - start));
+}
+
+export function workspaceRemainingSeats(ws: {
+  seatLimit?: number | null;
+  seatUsed?: number | null;
+}): number | null {
+  if (ws.seatLimit == null || ws.seatUsed == null) return null;
+  return Math.max(0, ws.seatLimit - ws.seatUsed);
+}
+
+export type MotherDiscoveryCategory =
+  | 'undiscovered'
+  | 'available'
+  | 'full'
+  | 'no_workspace'
+  | 'not_owner'
+  | 'inactive'
+  | 'failed';
+
+export type MotherOwnerCategory = 'none' | 'partial' | 'completed';
+
+export interface MotherComputedMeta {
+  discoveredCount: number;
+  ownerWorkspaces: MotherWorkspaceSummary[];
+  /** 所有 Owner 空间剩余空位总和（未知席位不计入） */
+  totalRemainingSeats: number;
+  hasAvailableSeat: boolean;
+  isFullSeat: boolean;
+  discoveryCategory: MotherDiscoveryCategory;
+  ownerCategory: MotherOwnerCategory;
+}
+
+/**
+ * 统一计算母号的空间发现分类、剩余空位汇总与 Owner 进度分类，
+ * 供「母号管理」顶部标签、折叠多维筛选器与邀请前空闲池预估复用。
+ */
+export function computeMotherMeta(m: MotherAccountView): MotherComputedMeta {
+  const workspaces = m.workspaces ?? [];
+  const ownerWorkspaces = workspaces.filter((w) => w.role === 'owner');
+  let totalRemainingSeats = 0;
+  let knownSeatOwnerWs = 0;
+  let hasAvailableSeat = false;
+  let allOwnerFull = ownerWorkspaces.length > 0;
+
+  for (const ws of ownerWorkspaces) {
+    const rem = workspaceRemainingSeats(ws);
+    if (rem != null) {
+      knownSeatOwnerWs += 1;
+      totalRemainingSeats += rem;
+      if (rem > 0 && ws.errorCode !== 'subscription_inactive') {
+        hasAvailableSeat = true;
+        allOwnerFull = false;
+      }
+    } else if (ws.errorCode === 'workspace_full' || ws.errorCode === 'seats_full') {
+      // 满席跳过
+    } else if (ws.errorCode !== 'subscription_inactive') {
+      allOwnerFull = false;
+    }
+  }
+
+  const isFullSeat =
+    ownerWorkspaces.length > 0 &&
+    ((knownSeatOwnerWs > 0 && totalRemainingSeats === 0) ||
+      allOwnerFull ||
+      m.lastErrorCode === 'workspace_full' ||
+      m.lastErrorCode === 'seats_full');
+
+  let discoveryCategory: MotherDiscoveryCategory;
+  if (workspaces.length > 0) {
+    if (ownerWorkspaces.length === 0) {
+      discoveryCategory = 'not_owner';
+    } else if (ownerWorkspaces.every((w) => w.errorCode === 'subscription_inactive')) {
+      discoveryCategory = 'inactive';
+    } else if (hasAvailableSeat) {
+      discoveryCategory = 'available';
+    } else if (isFullSeat) {
+      discoveryCategory = 'full';
+    } else {
+      discoveryCategory = 'available';
+    }
+  } else if (m.lastErrorCode === 'no_workspace') {
+    discoveryCategory = 'no_workspace';
+  } else if (m.lastErrorCode === 'not_owner') {
+    discoveryCategory = 'not_owner';
+  } else if (m.lastErrorCode === 'subscription_inactive') {
+    discoveryCategory = 'inactive';
+  } else if (m.status === 'failed') {
+    discoveryCategory = 'failed';
+  } else {
+    discoveryCategory = 'undiscovered';
+  }
+
+  let ownerCategory: MotherOwnerCategory = 'none';
+  if (m.status === 'completed' || (m.ownerChildrenCount > 0 && ownerWorkspaces.every((w) => w.status === 'completed'))) {
+    ownerCategory = 'completed';
+  } else if (m.ownerChildrenCount > 0 || m.status === 'partial') {
+    ownerCategory = 'partial';
+  }
+
+  return {
+    discoveredCount: workspaces.length,
+    ownerWorkspaces,
+    totalRemainingSeats,
+    hasAvailableSeat,
+    isFullSeat,
+    discoveryCategory,
+    ownerCategory,
+  };
+}
+
+/** 判断某条流水线在「发现空间」视角下的归类，驱动 Discovery Studio KPI 筛选卡。 */
+export function classifyDiscoverRun(run: {
+  status: RunStatus;
+  platformWorkspaceId?: string | null;
+  motherRole?: string | null;
+  seatLimit?: number | null;
+  seatUsed?: number | null;
+  errorCode?: string | null;
+}): 'running' | 'queued' | 'available' | 'full' | 'unusable' | 'failed' {
+  if (run.status === 'running') return 'running';
+  if (run.status === 'queued') return 'queued';
+  if (run.status === 'failed' || run.status === 'paused') return 'failed';
+  const rem = workspaceRemainingSeats(run);
+  const isOwner = run.motherRole === 'owner';
+  if (run.platformWorkspaceId && isOwner) {
+    if (run.errorCode === 'workspace_full' || run.errorCode === 'seats_full' || rem === 0) {
+      return 'full';
+    }
+    if (run.errorCode === 'subscription_inactive') {
+      return 'unusable';
+    }
+    return 'available';
+  }
+  return 'unusable';
+}

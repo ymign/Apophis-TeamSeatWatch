@@ -95,11 +95,11 @@ export function ImportModal({
   kind: 'mother' | 'child';
   opened: boolean;
   onClose: () => void;
-  onImported: (result: ImportAccountsResult) => void;
+  onImported: (result: ImportAccountsResult, openDiscoverStudio?: boolean) => void;
 }) {
   const [text, setText] = useState('');
   const [file, setFile] = useState<File | null>(null);
-  const [autoStart, setAutoStart] = useState(true);
+  const [openDiscoverAfter, setOpenDiscoverAfter] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -139,11 +139,11 @@ export function ImportModal({
     try {
       const result =
         kind === 'mother'
-          ? await api.importMothers(text, autoStart)
+          ? await api.importMothers(text, false)
           : await api.importChildren(text);
       setText('');
       setFile(null);
-      onImported(result);
+      onImported(result, kind === 'mother' && openDiscoverAfter);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : '导入失败');
@@ -197,10 +197,10 @@ export function ImportModal({
 
         {kind === 'mother' ? (
           <Switch
-            label="导入后立即加入全自动流水线运行"
-            description="开启后，新导入的母号将直接进入后台并发队列执行「登录→发现→邀子号→接受→设所有者」"
-            checked={autoStart}
-            onChange={(e) => setAutoStart(e.currentTarget.checked)}
+            label="导入完成后立即打开「批量发现空间工作台」"
+            description="开启后，新导入的母号会自动带入发现空间 Studio 弹窗，确认参数即可扫描 Team 空间与剩余席位"
+            checked={openDiscoverAfter}
+            onChange={(e) => setOpenDiscoverAfter(e.currentTarget.checked)}
           />
         ) : null}
 
@@ -270,8 +270,8 @@ export function ImportModal({
             取消
           </Button>
           <Button loading={submitting} disabled={validCount === 0} onClick={() => void submit()}>
-            {kind === 'mother' && autoStart
-              ? `导入 ${validCount} 个母号并启动`
+            {kind === 'mother' && openDiscoverAfter
+              ? `导入 ${validCount} 个母号并打开工作台`
               : `确认导入 (${validCount})`}
           </Button>
         </Group>

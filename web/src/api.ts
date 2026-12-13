@@ -1,7 +1,10 @@
 import type {
   ActiveProxyLeaseView,
   AppSettings,
+  BatchTaskDetailView,
+  BatchTaskSummaryView,
   ChildAccountView,
+  CreateBatchPayload,
   DashboardResponse,
   ExecutionLogView,
   ImportAccountsResult,
@@ -97,6 +100,27 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<DashboardResponse>(`/dashboard${suffix}`);
   },
+
+  listBatches: (limit = 80) => request<BatchTaskSummaryView[]>(`/batches?limit=${limit}`),
+
+  createBatch: (payload: CreateBatchPayload) =>
+    request<BatchTaskDetailView>('/batches', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getBatch: (batchId: string) =>
+    request<BatchTaskDetailView>(`/batches/${encodeURIComponent(batchId)}`),
+
+  stopBatch: (batchId: string) =>
+    request<BatchTaskDetailView>(`/batches/${encodeURIComponent(batchId)}/stop`, {
+      method: 'POST',
+    }),
+
+  retryBatchFailed: (batchId: string) =>
+    request<BatchTaskDetailView>(`/batches/${encodeURIComponent(batchId)}/retry-failed`, {
+      method: 'POST',
+    }),
 
   startPipeline: (payload: { scope: 'all_pending' | 'selected'; mode: 'full' | 'discover_only'; motherIds?: string[] }) =>
     request<{ queuedCount: number; runIds: string[] }>('/pipeline/start', {

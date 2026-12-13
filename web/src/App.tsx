@@ -14,47 +14,59 @@ import {
   useComputedColorScheme,
   useMantineColorScheme,
 } from '@mantine/core';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiError,
   api,
   setSavedRemotePassword,
   subscribeEvents,
 } from './api';
+import { BatchStudioModal, type BatchStudioSession } from './components/BatchStudioModal';
 import { EditMaterialModal, type EditMaterialTarget } from './components/EditMaterialModal';
 import { Icon, type IconName } from './components/Icons';
 import { ImportModal } from './components/ImportModal';
-import { LogDrawer, type LogTarget } from './components/LogDrawer';
+import type { LogTarget } from './components/LogDrawer';
+import { MotherDetailModal } from './components/MotherDetailModal';
+import { TaskCenterDrawer } from './components/TaskCenterDrawer';
+import { TerminalLogModal } from './components/TerminalLogModal';
 import { ChildrenPage } from './pages/ChildrenPage';
 import { MothersPage } from './pages/MothersPage';
-import { PipelineWorkbenchPage } from './pages/PipelineWorkbenchPage';
 import { ProxySettingsPage } from './pages/ProxySettingsPage';
+import { RunsHistoryPage } from './pages/RunsHistoryPage';
 import BrandIdentity from './shared/BrandIdentity';
 import { appTheme } from './shared/theme';
-import type { DashboardResponse, ExecutionLogView, ImportAccountsResult } from './types';
+import type {
+  AppSettings,
+  BatchKind,
+  BatchTaskSummaryView,
+  DashboardResponse,
+  ExecutionLogView,
+  ImportAccountsResult,
+  MotherAccountView,
+} from './types';
 
-type PageId = 'workbench' | 'mothers' | 'children' | 'proxy';
+type PageId = 'mothers' | 'children' | 'history' | 'proxy';
 
 interface NavGroup {
   groupLabel: string;
   items: { id: PageId; label: string; icon: IconName }[];
 }
 
-// 参考主流工作台左侧分组结构，清爽直观
+// 3+1 清爽分组菜单：以母号管理为默认首页和操作中枢，彻底移除冗余的流水线工作台页面
 const NAV_GROUPS: NavGroup[] = [
   {
-    groupLabel: '流水线',
-    items: [{ id: 'workbench', label: '流水线工作台', icon: 'workflow' }],
-  },
-  {
-    groupLabel: '账号池',
+    groupLabel: '账号资产',
     items: [
       { id: 'mothers', label: '母号管理', icon: 'mothers' },
       { id: 'children', label: '子号管理', icon: 'children' },
     ],
   },
   {
-    groupLabel: '配置',
+    groupLabel: '任务审计',
+    items: [{ id: 'history', label: '运行记录', icon: 'history' }],
+  },
+  {
+    groupLabel: '系统配置',
     items: [{ id: 'proxy', label: '代理与设置', icon: 'proxy' }],
   },
 ];
@@ -63,9 +75,18 @@ const ALL_NAV_ITEMS = NAV_GROUPS.flatMap((g) =>
   g.items.map((item) => ({ ...item, groupLabel: g.groupLabel })),
 );
 
+const DEFAULT_SETTINGS: AppSettings = {
+  defaultSeatsPerWorkspace: 4,
+  motherConcurrency: 3,
+  childConcurrency: 4,
+  proxyMaxRetries: 3,
+  remoteAuthEnabled: false,
+  remotePasswordSet: false,
+};
+
 function readPageFromHash(): PageId {
   const id = window.location.hash.replace(/^#\/?/, '');
-  return ALL_NAV_ITEMS.find((item) => item.id === id)?.id ?? 'workbench';
+  return ALL_NAV_ITEMS.find((item) => item.id === id)?.id ?? 'mothers';
 }
 
 function ThemeToggle() {
@@ -147,13 +168,18 @@ function WorkbenchShell() {
   const [locked, setLocked] = useState(false);
 
   const [dashboard, setDashboard] = useState<DashboardResponse | null>(null);
-  const [dashLoading, setDashLoading] = useState(false);
-  const [runStatusFilter, setRunStatusFilter] = useState('');
-  const [runSearch, setRunSearch] = useState('');
+  const [mothers, setMothers] = useState<MotherAccountView[]>([]);
+  const [batches, setBatches] = useState<BatchTaskSummaryView[]>([]);
+  const [loadingCore, setLoadingCore] = useState(false);
 
   const [dataRevision, setDataRevision] = useState(0);
   const [proxyRevision, setProxyRevision] = useState(0);
   const [liveLogs, setLiveLogs] = useState<ExecutionLogView[]>([]);
+
+  // 各类全局弹窗与抽屉状态
+  const [studioSession, setStudioSession] = useState<BatchStudioSession | null>(null);
+  const [taskCenterOpen, setTaskCenterOpen] = useState(false);
+  const [detailMotherId, setDetailMotherId] = useState<string | null>(null);
   const [logTarget, setLogTarget] = useState<LogTarget | null>(null);
   const [importKind, setImportKind] = useState<'mother' | 'child' | null>(null);
   const [editTarget, setEditTarget] = useState<EditMaterialTarget | null>(null);
@@ -161,12 +187,17 @@ function WorkbenchShell() {
 
   const refreshTimer = useRef<number | null>(null);
 
-  const loadDashboard = useCallback(async () => {
-    setDashLoading(true);
+  const loadCoreData = useCallback(async () => {
+    setLoadingCore(true);
     try {
-      // 拉取全量流水线供前端毫秒级切换 Tab、精确计数与分页，不再受单状态筛选遮蔽全局统计
-      const data = await api.dashboard();
-      setDashboard(data);
+      const [dash, motherList, batchList] = await Promise.all([
+        api.dashboard(),
+        api.listMothers({}),
+        api.listBatches(80),
+      ]);
+      setDashboard(dash);
+      setMothers(motherList);
+      setBatches(batchList);
       setLocked(false);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -174,7 +205,7 @@ function WorkbenchShell() {
         setLocked(true);
       }
     } finally {
-      setDashLoading(false);
+      setLoadingCore(false);
     }
   }, []);
 
@@ -182,14 +213,14 @@ function WorkbenchShell() {
     if (refreshTimer.current !== null) return;
     refreshTimer.current = window.setTimeout(() => {
       refreshTimer.current = null;
-      void loadDashboard();
+      void loadCoreData();
       setDataRevision((v) => v + 1);
     }, 180);
-  }, [loadDashboard]);
+  }, [loadCoreData]);
 
   useEffect(() => {
-    void loadDashboard();
-  }, [loadDashboard]);
+    void loadCoreData();
+  }, [loadCoreData]);
 
   useEffect(() => {
     const onHash = () => setPage(readPageFromHash());
@@ -197,12 +228,12 @@ function WorkbenchShell() {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
-  // SSE 实时监听后端流水线步骤变更、日志追加与代理链路变动
+  // SSE 实时监听后端步骤推进、日志追加与代理变动
   useEffect(() => {
     if (locked) return;
     const unsubscribe = subscribeEvents((event) => {
       if (event.type === 'log_appended') {
-        setLiveLogs((prev) => [event.payload, ...prev].slice(0, 400));
+        setLiveLogs((prev) => [event.payload, ...prev].slice(0, 500));
       } else if (event.type === 'proxy_changed') {
         setProxyRevision((v) => v + 1);
         scheduleRefresh();
@@ -225,26 +256,47 @@ function WorkbenchShell() {
     window.location.hash = next;
   }
 
-  function handleImported(kind: 'mother' | 'child', res: ImportAccountsResult) {
+  function openNewStudio(kind: BatchKind, motherIds: string[]) {
+    setStudioSession({ kind, motherIds, batchId: null });
+  }
+
+  function openExistingBatch(batch: BatchTaskSummaryView) {
+    setStudioSession({ kind: batch.kind, motherIds: [], batchId: batch.id });
+  }
+
+  function handleImported(
+    kind: 'mother' | 'child',
+    res: ImportAccountsResult,
+    openDiscoverAfter?: boolean,
+  ) {
     const label = kind === 'mother' ? '母号' : '子号';
     setImportToast(
       `已导入 ${res.imported} 个${label}（重复 ${res.duplicate} · 无效 ${res.invalid}${res.withoutTotp ? ` · 无 2FA ${res.withoutTotp}` : ''}）`,
     );
-    void loadDashboard();
+    void loadCoreData();
     setDataRevision((v) => v + 1);
+    if (kind === 'mother' && openDiscoverAfter && res.importedIds.length > 0) {
+      openNewStudio('discover', res.importedIds);
+    }
   }
 
+  const detailMother = useMemo(
+    () => (detailMotherId ? mothers.find((m) => m.id === detailMotherId) ?? null : null),
+    [detailMotherId, mothers],
+  );
+
   if (locked) {
-    return <RemotePasswordGate onUnlocked={() => void loadDashboard()} />;
+    return <RemotePasswordGate onUnlocked={() => void loadCoreData()} />;
   }
 
   const activeNav = ALL_NAV_ITEMS.find((i) => i.id === page) ?? ALL_NAV_ITEMS[0]!;
   const stats = dashboard?.stats;
-  const runningCount = stats?.runningRuns ?? 0;
+  const settings = dashboard?.settings ?? DEFAULT_SETTINGS;
+  const runningBatchCount = batches.filter((b) => b.status === 'running').length;
 
   return (
     <div className="tsw-shell" data-collapsed={collapsed || undefined}>
-      {/* 左侧分组菜单栏（完全对标参考图结构，底部支持一键收起） */}
+      {/* 左侧 3+1 分组菜单栏（100vh 锁高 + 底部收起按钮） */}
       <aside className="tsw-sidebar">
         <div className="tsw-sidebar-header">
           <BrandIdentity compact={collapsed} />
@@ -255,29 +307,30 @@ function WorkbenchShell() {
             <div key={group.groupLabel} className="tsw-nav-group">
               <div className="tsw-nav-group-label">{group.groupLabel}</div>
               {group.items.map((item) => {
-                const active = page === item.id;
-                const btn = (
-                  <button
+                const isActive = page === item.id;
+                const badge =
+                  item.id === 'history' && runningBatchCount > 0 ? runningBatchCount : null;
+                return (
+                  <Tooltip
                     key={item.id}
-                    type="button"
-                    className="tsw-nav-item"
-                    data-active={active || undefined}
-                    aria-current={active ? 'page' : undefined}
-                    onClick={() => navigate(item.id)}
+                    label={item.label}
+                    position="right"
+                    disabled={!collapsed}
+                    withArrow
                   >
-                    <Icon name={item.icon} size={16} />
-                    {!collapsed ? <span>{item.label}</span> : null}
-                    {!collapsed && item.id === 'workbench' && runningCount > 0 ? (
-                      <span className="tsw-nav-badge">{runningCount}</span>
-                    ) : null}
-                  </button>
-                );
-                return collapsed ? (
-                  <Tooltip key={item.id} label={item.label} position="right" withArrow>
-                    {btn}
+                    <button
+                      type="button"
+                      className="tsw-nav-item"
+                      data-active={isActive || undefined}
+                      onClick={() => navigate(item.id)}
+                    >
+                      <Icon name={item.icon} size={16} />
+                      {!collapsed ? <span>{item.label}</span> : null}
+                      {!collapsed && badge !== null ? (
+                        <span className="tsw-nav-badge">{badge}</span>
+                      ) : null}
+                    </button>
                   </Tooltip>
-                ) : (
-                  btn
                 );
               })}
             </div>
@@ -297,60 +350,57 @@ function WorkbenchShell() {
         </div>
       </aside>
 
-      {/* 右侧视口锁高主工作区 */}
+      {/* 右侧弹性锁高工作区 */}
       <div className="tsw-workspace">
         <header className="tsw-topbar">
-          <Group gap={10} wrap="nowrap">
-            <ActionIcon
-              variant="subtle"
-              color="gray"
-              size={28}
-              aria-label="切换侧边栏"
-              onClick={() => setCollapsed((v) => !v)}
-            >
-              <Icon name="sidebar" size={15} />
-            </ActionIcon>
-            <div className="tsw-breadcrumb">
-              <span className="tsw-breadcrumb-root">{activeNav.groupLabel}</span>
-              <span className="tsw-breadcrumb-sep">/</span>
-              <span className="tsw-breadcrumb-current">{activeNav.label}</span>
-            </div>
-          </Group>
+          <div className="tsw-breadcrumb">
+            <Icon name="sidebar" size={14} style={{ color: 'var(--tsw-muted)' }} />
+            <span className="tsw-breadcrumb-root">{activeNav.groupLabel}</span>
+            <span className="tsw-breadcrumb-sep">/</span>
+            <span className="tsw-breadcrumb-current">{activeNav.label}</span>
+          </div>
 
           <Group gap={8} wrap="nowrap">
-            <span className="tsw-stat-pill" title="母号总数 / 待处理数">
-              母号 <strong>{stats?.totalMothers ?? 0}</strong>
-            </span>
-            <span className="tsw-stat-pill" title="空闲可用子号 / 已成所有者">
-              空闲子号 <strong style={{ color: 'var(--tsw-primary)' }}>{stats?.idleChildren ?? 0}</strong>
-              <span style={{ color: 'var(--tsw-border-strong)' }}>|</span>
-              Owner <strong style={{ color: 'var(--tsw-bamboo)' }}>{stats?.ownerChildren ?? 0}</strong>
-            </span>
-            <span
-              className="tsw-stat-pill"
-              style={{ cursor: 'pointer' }}
-              onClick={() => navigate('proxy')}
-              title="点击配置按需代理"
-            >
-              活跃代理 <strong>{stats?.activeProxyCount ?? 0}</strong>
-            </span>
+            {stats ? (
+              <>
+                <span className="tsw-stat-pill" title="已导入母号总数">
+                  母号 <strong>{stats.totalMothers}</strong>
+                </span>
+                <span className="tsw-stat-pill" title="空闲可用子号 / 已成所有者子号">
+                  空闲子号 <strong style={{ color: 'var(--tsw-primary)' }}>{stats.idleChildren}</strong>
+                  <span style={{ opacity: 0.35 }}>|</span>
+                  Owner <strong style={{ color: 'var(--tsw-bamboo)' }}>{stats.ownerChildren}</strong>
+                </span>
+                <span className="tsw-stat-pill" title="当前活跃按需 Sticky 代理链路数">
+                  活跃代理 <strong>{stats.activeProxyCount}</strong>
+                </span>
+              </>
+            ) : null}
+
             <Button
-              variant="default"
               size="xs"
-              leftSection={<Icon name="logs" size={13} />}
-              onClick={() => setLogTarget({ title: '全局实时执行日志' })}
+              variant={runningBatchCount > 0 ? 'light' : 'default'}
+              color={runningBatchCount > 0 ? 'blue' : 'gray'}
+              leftSection={
+                runningBatchCount > 0 ? (
+                  <span className="tsw-live-dot" />
+                ) : (
+                  <Icon name="layers" size={13} />
+                )
+              }
+              onClick={() => setTaskCenterOpen(true)}
             >
-              运行日志
+              任务中心{runningBatchCount > 0 ? ` (${runningBatchCount})` : ''}
             </Button>
+
             <ThemeToggle />
           </Group>
         </header>
 
-        {/* 主内容区（flex: 1 + overflow: hidden，内部表格自滚，分页永久固定底部） */}
         <main className="tsw-main">
           {importToast ? (
             <Alert
-              color="bamboo"
+              color="teal"
               variant="light"
               py={6}
               withCloseButton
@@ -361,29 +411,18 @@ function WorkbenchShell() {
             </Alert>
           ) : null}
 
-          {page === 'workbench' ? (
-            <PipelineWorkbenchPage
-              dashboard={dashboard}
-              loading={dashLoading}
-              statusFilter={runStatusFilter}
-              search={runSearch}
-              onStatusFilterChange={setRunStatusFilter}
-              onSearchChange={setRunSearch}
-              onRefresh={() => void loadDashboard()}
-              onOpenLogs={setLogTarget}
-              onEditMaterial={setEditTarget}
-              onOpenImport={setImportKind}
-              onNavigateProxy={() => navigate('proxy')}
-            />
-          ) : null}
-
           {page === 'mothers' ? (
             <MothersPage
-              revision={dataRevision}
+              mothers={mothers}
+              loading={loadingCore}
+              runningBatchCount={runningBatchCount}
+              onReload={() => void loadCoreData()}
               onOpenImport={() => setImportKind('mother')}
+              onOpenStudio={openNewStudio}
+              onOpenTaskCenter={() => setTaskCenterOpen(true)}
+              onOpenDetail={(m) => setDetailMotherId(m.id)}
               onOpenLogs={setLogTarget}
               onEditMaterial={setEditTarget}
-              onJumpWorkbench={() => navigate('workbench')}
             />
           ) : null}
 
@@ -396,36 +435,97 @@ function WorkbenchShell() {
             />
           ) : null}
 
+          {page === 'history' ? (
+            <RunsHistoryPage
+              batches={batches}
+              loadingBatches={loadingCore}
+              revision={dataRevision}
+              onReloadBatches={() => void loadCoreData()}
+              onOpenBatch={openExistingBatch}
+            />
+          ) : null}
+
           {page === 'proxy' ? (
             <ProxySettingsPage
               proxyRevision={proxyRevision}
-              onChanged={() => void loadDashboard()}
+              onChanged={() => {
+                void loadCoreData();
+                setDataRevision((v) => v + 1);
+              }}
             />
           ) : null}
         </main>
       </div>
 
-      {/* 全局共享模态框与右侧实时日志抽屉 */}
+      {/* 宽屏批量执行 Studio 弹窗（发现空间 / 邀请并设所有者） */}
+      <BatchStudioModal
+        session={studioSession}
+        mothers={mothers}
+        settings={settings}
+        idleChildrenCount={stats?.idleChildren ?? 0}
+        proxyMode={stats?.proxyMode ?? 'direct'}
+        revision={dataRevision}
+        onClose={() => setStudioSession(null)}
+        onBatchMutated={() => {
+          void loadCoreData();
+          setDataRevision((v) => v + 1);
+        }}
+        onHandoffToInvite={(motherIds) => {
+          setStudioSession({ kind: 'invite_owner', motherIds, batchId: null });
+        }}
+        onOpenLogs={setLogTarget}
+        onEditMaterial={setEditTarget}
+      />
+
+      {/* 后台任务中心抽屉 */}
+      <TaskCenterDrawer
+        opened={taskCenterOpen}
+        batches={batches}
+        loading={loadingCore}
+        onClose={() => setTaskCenterOpen(false)}
+        onRefresh={() => void loadCoreData()}
+        onOpenBatch={openExistingBatch}
+      />
+
+      {/* 母号空间与子号明细弹窗 */}
+      <MotherDetailModal
+        mother={detailMother}
+        runs={dashboard?.runs ?? []}
+        onClose={() => setDetailMotherId(null)}
+        onMutated={() => {
+          void loadCoreData();
+          setDataRevision((v) => v + 1);
+        }}
+        onLaunchDiscover={(id) => openNewStudio('discover', [id])}
+        onLaunchInvite={(id) => openNewStudio('invite_owner', [id])}
+        onOpenLogs={setLogTarget}
+        onEditMaterial={setEditTarget}
+      />
+
+      {/* macOS 风格实时终端日志弹窗 */}
+      <TerminalLogModal
+        target={logTarget}
+        liveLogs={liveLogs}
+        onClose={() => setLogTarget(null)}
+      />
+
+      {/* 导入与凭据修正弹窗 */}
       <ImportModal
         kind={importKind ?? 'mother'}
         opened={importKind !== null}
         onClose={() => setImportKind(null)}
-        onImported={(res) => handleImported(importKind ?? 'mother', res)}
+        onImported={(res, openDiscover) =>
+          handleImported(importKind ?? 'mother', res, openDiscover)
+        }
       />
 
       <EditMaterialModal
         target={editTarget}
         onClose={() => setEditTarget(null)}
         onSaved={() => {
-          void loadDashboard();
+          void loadCoreData();
           setDataRevision((v) => v + 1);
         }}
-      />
-
-      <LogDrawer
-        target={logTarget}
-        liveLogs={liveLogs}
-        onClose={() => setLogTarget(null)}
       />
     </div>
   );

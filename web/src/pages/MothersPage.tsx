@@ -1,15 +1,18 @@
 import {
+  ActionIcon,
   Alert,
   Badge,
   Button,
   Checkbox,
   Group,
+  Menu,
+  Modal,
+  Select,
   Stack,
   Table,
   Text,
   TextInput,
   Tooltip,
-  ActionIcon,
 } from '@mantine/core';
 import { useEffect, useMemo, useState } from 'react';
 import { api, downloadFile } from '../api';
@@ -17,86 +20,216 @@ import type { EditMaterialTarget } from '../components/EditMaterialModal';
 import { Icon } from '../components/Icons';
 import type { LogTarget } from '../components/LogDrawer';
 import { PaginationFooter } from '../components/PaginationFooter';
-import { MotherStepBar } from '../components/StepProgress';
-import type { MotherAccountView } from '../types';
+import {
+  computeMotherMeta,
+  copyToClipboard,
+  RUN_STATUS_META,
+  workspaceRemainingSeats,
+  type MotherComputedMeta,
+} from '../shared/format';
+import type { BatchKind, MotherAccountView } from '../types';
 
-const STATUS_META: Record<string, { label: string; colorVar: string }> = {
-  pending: { label: '待运行', colorVar: 'var(--tsw-muted)' },
-  running: { label: '执行中', colorVar: 'var(--tsw-primary)' },
-  discovered: { label: '已发现空间', colorVar: 'var(--tsw-celadon)' },
-  completed: { label: '已完成', colorVar: 'var(--tsw-bamboo)' },
-  partial: { label: '部分完成', colorVar: 'var(--tsw-amber)' },
-  failed: { label: '失败', colorVar: 'var(--tsw-cinnabar)' },
-  skipped: { label: '已跳过', colorVar: 'var(--tsw-amber)' },
-};
+type PresetTab =
+  | 'all'
+  | 'undiscovered'
+  | 'available'
+  | 'full'
+  | 'running'
+  | 'partial'
+  | 'completed'
+  | 'unusable'
+  | 'failed';
 
-const MOTHER_TABS: { value: string; label: string }[] = [
-  { value: '', label: '全部母号' },
-  { value: 'pending', label: '待运行' },
+const PRESET_TABS: { value: PresetTab; label: string }[] = [
+  { value: 'all', label: '全部母号' },
+  { value: 'undiscovered', label: '未发现' },
+  { value: 'available', label: '有空位可邀' },
+  { value: 'full', label: '已满席' },
   { value: 'running', label: '执行中' },
-  { value: 'discovered', label: '已发现' },
-  { value: 'completed', label: '已完成' },
   { value: 'partial', label: '部分完成' },
+  { value: 'completed', label: '已成Owner' },
+  { value: 'unusable', label: '无可用空间' },
   { value: 'failed', label: '异常失败' },
-  { value: 'skipped', label: '已跳过' },
 ];
 
+const DISCOVERY_OPTIONS = [
+  { value: 'all', label: '全部发现状态' },
+  { value: 'undiscovered', label: '尚未发现空间' },
+  { value: 'available', label: '已发现 · 有空位可用' },
+  { value: 'full', label: '已发现 · 已满席' },
+  { value: 'no_workspace', label: '无 Team 空间' },
+  { value: 'not_owner', label: '非空间所有者' },
+  { value: 'inactive', label: '空间订阅异常' },
+  { value: 'failed', label: '发现/登录失败' },
+];
+
+const SEAT_OPTIONS = [
+  { value: 'all', label: '全部席位情况' },
+  { value: 'has_seat', label: '有剩余空位 (余 ≥ 1)' },
+  { value: 'ge_4', label: '空位充足 (余 ≥ 4)' },
+  { value: 'full', label: '已满席 (余 0)' },
+];
+
+const OWNER_OPTIONS = [
+  { value: 'all', label: '全部 Owner 进度' },
+  { value: 'none', label: '尚未设置 Owner' },
+  { value: 'partial', label: '部分完成' },
+  { value: 'completed', label: '全部已成 Owner' },
+];
+
+const TOTP_OPTIONS = [
+  { value: 'all', label: '全部安全配置' },
+  { value: 'has_2fa', label: '已配置 2FA' },
+  { value: 'no_2fa', label: '未配置 2FA' },
+];
+
+const SESSION_OPTIONS = [
+  { value: 'all', label: '全部会话状态' },
+  { value: 'valid', label: '网页会话有效' },
+  { value: 'need_login', label: '需要重新登录' },
+];
+
+function optionLabel(options: { value: string; label: string }[], value: string): string {
+  return options.find((o) => o.value === value)?.label ?? value;
+}
+
+/**
+ * 母号管理主工作台（默认首页，对标「少司命」账号管理 + Studio 批量执行范式）：
+ * - 一母号一行，直显已发现空间、角色、已用/剩余席位与 Owner 进度；
+ * - 顶部快捷状态标签 + 可折叠多维筛选器 + 激活筛选胶囊；
+ * - 勾选母号后点击「发现空间」或「邀请并设 Owner」在宽屏 Studio 弹窗中执行；未勾选时弹窗确认按当前筛选全量带入。
+ */
 export function MothersPage({
-  revision,
+  mothers,
+  loading,
+  runningBatchCount,
+  onReload,
   onOpenImport,
+  onOpenStudio,
+  onOpenTaskCenter,
+  onOpenDetail,
   onOpenLogs,
   onEditMaterial,
-  onJumpWorkbench,
 }: {
-  revision: number;
+  mothers: MotherAccountView[];
+  loading: boolean;
+  runningBatchCount: number;
+  onReload: () => void;
   onOpenImport: () => void;
+  onOpenStudio: (kind: BatchKind, motherIds: string[]) => void;
+  onOpenTaskCenter: () => void;
+  onOpenDetail: (mother: MotherAccountView) => void;
   onOpenLogs: (target: LogTarget) => void;
   onEditMaterial: (target: EditMaterialTarget) => void;
-  onJumpWorkbench: () => void;
 }) {
-  const [allItems, setAllItems] = useState<MotherAccountView[]>([]);
+  const [preset, setPreset] = useState<PresetTab>('all');
   const [search, setSearch] = useState('');
-  const [status, setStatus] = useState('');
+  const [filterOpen, setFilterOpen] = useState(false);
+
+  // 结构化多维筛选条件
+  const [filterDiscovery, setFilterDiscovery] = useState('all');
+  const [filterSeat, setFilterSeat] = useState('all');
+  const [filterOwner, setFilterOwner] = useState('all');
+  const [filterTotp, setFilterTotp] = useState('all');
+  const [filterSession, setFilterSession] = useState('all');
+
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<{ tone: 'bamboo' | 'cinnabar'; text: string } | null>(null);
+  const [notice, setNotice] = useState<{ tone: 'teal' | 'red' | 'blue'; text: string } | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<{ kind: BatchKind; ids: string[] } | null>(null);
+
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
 
-  async function load() {
-    setLoading(true);
-    try {
-      const data = await api.listMothers({});
-      setAllItems(data);
-    } catch (err) {
-      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '读取母号失败' });
-    } finally {
-      setLoading(false);
-    }
-  }
+  // 预先为每个母号计算空间发现分类与剩余席位汇总，避免重复遍历
+  const enriched = useMemo(
+    () => mothers.map((item) => ({ item, meta: computeMotherMeta(item) })),
+    [mothers],
+  );
 
+  // 清理已被删除母号的勾选 ID
   useEffect(() => {
-    void load();
-  }, [revision]);
+    const valid = new Set(mothers.map((m) => m.id));
+    setSelected((prev) => {
+      if (!prev.size) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [mothers]);
 
   useEffect(() => {
     setPage(1);
-  }, [search, status]);
+  }, [preset, search, filterDiscovery, filterSeat, filterOwner, filterTotp, filterSession]);
 
-  // 统计各状态数量供顶部 Tab 展示
-  const counts = useMemo(() => {
-    const map: Record<string, number> = { '': allItems.length };
-    for (const item of allItems) {
-      map[item.status] = (map[item.status] ?? 0) + 1;
+  function matchesPreset(item: MotherAccountView, meta: MotherComputedMeta, tab: PresetTab): boolean {
+    switch (tab) {
+      case 'all':
+        return true;
+      case 'undiscovered':
+        return meta.discoveryCategory === 'undiscovered' && item.status !== 'running';
+      case 'available':
+        return meta.hasAvailableSeat && item.status !== 'completed';
+      case 'full':
+        return meta.isFullSeat;
+      case 'running':
+        return item.status === 'running';
+      case 'partial':
+        return item.status === 'partial' || meta.ownerCategory === 'partial';
+      case 'completed':
+        return item.status === 'completed' || meta.ownerCategory === 'completed';
+      case 'unusable':
+        return ['no_workspace', 'not_owner', 'inactive'].includes(meta.discoveryCategory);
+      case 'failed':
+        return item.status === 'failed';
+      default:
+        return true;
+    }
+  }
+
+  // 顶部各预设标签实时计数
+  const tabCounts = useMemo(() => {
+    const map: Record<PresetTab, number> = {
+      all: enriched.length,
+      undiscovered: 0,
+      available: 0,
+      full: 0,
+      running: 0,
+      partial: 0,
+      completed: 0,
+      unusable: 0,
+      failed: 0,
+    };
+    for (const { item, meta } of enriched) {
+      for (const tab of PRESET_TABS) {
+        if (tab.value !== 'all' && matchesPreset(item, meta, tab.value)) {
+          map[tab.value] += 1;
+        }
+      }
     }
     return map;
-  }, [allItems]);
+  }, [enriched]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return allItems.filter((item) => {
-      if (status && item.status !== status) return false;
+    return enriched.filter(({ item, meta }) => {
+      if (!matchesPreset(item, meta, preset)) return false;
+
+      if (filterDiscovery !== 'all' && meta.discoveryCategory !== filterDiscovery) return false;
+      if (filterSeat === 'has_seat' && !meta.hasAvailableSeat) return false;
+      if (filterSeat === 'ge_4' && meta.totalRemainingSeats < 4) return false;
+      if (filterSeat === 'full' && !meta.isFullSeat) return false;
+      if (filterOwner !== 'all' && meta.ownerCategory !== filterOwner) return false;
+      if (filterTotp === 'has_2fa' && !item.hasTotp) return false;
+      if (filterTotp === 'no_2fa' && item.hasTotp) return false;
+      if (filterSession === 'valid' && !item.hasValidSession) return false;
+      if (filterSession === 'need_login' && item.hasValidSession) return false;
+
       if (q) {
         const hitEmail = item.email.toLowerCase().includes(q);
         const hitWs = (item.workspaces ?? []).some((w) => w.name.toLowerCase().includes(q));
@@ -104,7 +237,57 @@ export function MothersPage({
       }
       return true;
     });
-  }, [allItems, search, status]);
+  }, [enriched, preset, filterDiscovery, filterSeat, filterOwner, filterTotp, filterSession, search]);
+
+  const activeFilterChips = useMemo(() => {
+    const chips: { key: string; label: string; clear: () => void }[] = [];
+    if (filterDiscovery !== 'all') {
+      chips.push({
+        key: 'discovery',
+        label: `发现状态：${optionLabel(DISCOVERY_OPTIONS, filterDiscovery)}`,
+        clear: () => setFilterDiscovery('all'),
+      });
+    }
+    if (filterSeat !== 'all') {
+      chips.push({
+        key: 'seat',
+        label: `剩余席位：${optionLabel(SEAT_OPTIONS, filterSeat)}`,
+        clear: () => setFilterSeat('all'),
+      });
+    }
+    if (filterOwner !== 'all') {
+      chips.push({
+        key: 'owner',
+        label: `Owner 进度：${optionLabel(OWNER_OPTIONS, filterOwner)}`,
+        clear: () => setFilterOwner('all'),
+      });
+    }
+    if (filterTotp !== 'all') {
+      chips.push({
+        key: 'totp',
+        label: `安全：${optionLabel(TOTP_OPTIONS, filterTotp)}`,
+        clear: () => setFilterTotp('all'),
+      });
+    }
+    if (filterSession !== 'all') {
+      chips.push({
+        key: 'session',
+        label: `会话：${optionLabel(SESSION_OPTIONS, filterSession)}`,
+        clear: () => setFilterSession('all'),
+      });
+    }
+    return chips;
+  }, [filterDiscovery, filterSeat, filterOwner, filterTotp, filterSession]);
+
+  function resetAllFilters() {
+    setPreset('all');
+    setSearch('');
+    setFilterDiscovery('all');
+    setFilterSeat('all');
+    setFilterOwner('all');
+    setFilterTotp('all');
+    setFilterSession('all');
+  }
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -113,107 +296,79 @@ export function MothersPage({
     return filtered.slice(start, start + pageSize);
   }, [filtered, safePage, pageSize]);
 
-  const pageAllSelected = pageItems.length > 0 && pageItems.every((i) => selected.has(i.id));
-  const pageSomeSelected = pageItems.some((i) => selected.has(i.id)) && !pageAllSelected;
+  const pageAllSelected = pageItems.length > 0 && pageItems.every((r) => selected.has(r.item.id));
+  const pageSomeSelected = pageItems.some((r) => selected.has(r.item.id)) && !pageAllSelected;
 
   function togglePageAll() {
     setSelected((prev) => {
       const next = new Set(prev);
       if (pageAllSelected) {
-        for (const i of pageItems) next.delete(i.id);
+        for (const r of pageItems) next.delete(r.item.id);
       } else {
-        for (const i of pageItems) next.add(i.id);
+        for (const r of pageItems) next.add(r.item.id);
       }
       return next;
     });
   }
 
-  async function batchRun(mode: 'full' | 'discover_only') {
-    if (!selected.size) return;
+  /** 触发批量发现或批量邀请 Studio：有勾选即跑所选，无勾选则弹窗确认带入当前筛选全部母号。 */
+  function triggerBatchStudio(kind: BatchKind) {
+    if (selected.size > 0) {
+      onOpenStudio(kind, [...selected]);
+      return;
+    }
+    if (!filtered.length) {
+      setNotice({ tone: 'red', text: '当前筛选视图下没有可操作的母号，请先导入母号或调整筛选条件。' });
+      return;
+    }
+    setConfirmAction({ kind, ids: filtered.map((r) => r.item.id) });
+  }
+
+  async function handleExport(format: 'txt' | 'emails', useSelectedOnly: boolean) {
+    const ids = useSelectedOnly ? [...selected] : filtered.map((r) => r.item.id);
+    if (!ids.length) {
+      setNotice({ tone: 'red', text: '没有可导出的母号记录' });
+      return;
+    }
     setBusy(true);
-    setNotice(null);
     try {
-      const res = await api.startPipeline({
-        scope: 'selected',
-        mode,
-        motherIds: [...selected],
-      });
-      setNotice({
-        tone: 'bamboo',
-        text: `已将 ${res.queuedCount} 个母号加入${mode === 'full' ? '全自动流水线' : '仅发现空间'}队列`,
-      });
-      setSelected(new Set());
-      onJumpWorkbench();
+      await downloadFile(
+        '/mothers/export',
+        format === 'emails' ? 'mothers-emails.txt' : 'mothers.txt',
+        {
+          method: 'POST',
+          body: JSON.stringify({ ids, format }),
+        },
+      );
     } catch (err) {
-      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '启动失败' });
+      setNotice({ tone: 'red', text: err instanceof Error ? err.message : '导出失败' });
     } finally {
       setBusy(false);
     }
   }
 
-  async function runSingleMother(motherId: string, mode: 'full' | 'discover_only' = 'full') {
-    setBusy(true);
-    setNotice(null);
-    try {
-      const res = await api.startPipeline({
-        scope: 'selected',
-        mode,
-        motherIds: [motherId],
-      });
-      if (res.queuedCount === 0) {
-        setNotice({ tone: 'cinnabar', text: '该母号当前已在运行或排队队列中' });
-      } else {
-        onJumpWorkbench();
-      }
-    } catch (err) {
-      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '启动失败' });
-    } finally {
-      setBusy(false);
+  async function handleCopyFilteredEmails() {
+    const list = selected.size
+      ? mothers.filter((m) => selected.has(m.id)).map((m) => m.email)
+      : filtered.map((r) => r.item.email);
+    if (!list.length) return;
+    const ok = await copyToClipboard(list.join('\n'));
+    if (ok) {
+      setNotice({ tone: 'teal', text: `已复制 ${list.length} 个母号邮箱到剪贴板` });
     }
   }
 
-  async function runAllPending() {
-    setBusy(true);
-    setNotice(null);
-    try {
-      const res = await api.startPipeline({ scope: 'all_pending', mode: 'full' });
-      if (res.queuedCount === 0) {
-        setNotice({ tone: 'cinnabar', text: '当前没有可启动的母号（或均已在运行/已完成）' });
-      } else {
-        onJumpWorkbench();
-      }
-    } catch (err) {
-      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '启动失败' });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function batchDelete() {
+  async function handleBatchDelete() {
     if (!selected.size) return;
     setBusy(true);
     setNotice(null);
     try {
       const res = await api.deleteMothers([...selected]);
-      setNotice({ tone: 'bamboo', text: `已删除 ${res.deleted} 个母号` });
+      setNotice({ tone: 'teal', text: `已删除 ${res.deleted} 个母号` });
       setSelected(new Set());
-      await load();
+      onReload();
     } catch (err) {
-      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '删除失败' });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function exportSelected() {
-    setBusy(true);
-    try {
-      await downloadFile('/mothers/export', 'mothers.txt', {
-        method: 'POST',
-        body: JSON.stringify({ ids: [...selected] }),
-      });
-    } catch (err) {
-      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '导出失败' });
+      setNotice({ tone: 'red', text: err instanceof Error ? err.message : '删除失败' });
     } finally {
       setBusy(false);
     }
@@ -221,110 +376,242 @@ export function MothersPage({
 
   return (
     <div className="tsw-page-fill">
-      {/* 顶部状态数字 Tab + 导入导出操作 */}
+      {/* 顶部快捷状态预设标签 + 导入导出 */}
       <div className="tsw-tab-strip">
-        <div className="tsw-status-tabs" role="tablist" aria-label="母号状态筛选">
-          {MOTHER_TABS.map((tab) => (
+        <div className="tsw-status-tabs" role="tablist" aria-label="母号状态快捷筛选">
+          {PRESET_TABS.map((tab) => (
             <button
-              key={tab.value || 'all'}
+              key={tab.value}
               type="button"
               role="tab"
               className="tsw-status-tab"
-              data-active={status === tab.value || undefined}
-              onClick={() => setStatus(tab.value)}
+              data-active={preset === tab.value || undefined}
+              onClick={() => setPreset(tab.value)}
             >
               <span>{tab.label}</span>
-              <span className="tsw-status-tab-count">{counts[tab.value] ?? 0}</span>
+              <span className="tsw-status-tab-count">{tabCounts[tab.value] ?? 0}</span>
             </button>
           ))}
         </div>
 
         <Group gap={8}>
-          <Button
-            variant="default"
-            size="xs"
-            leftSection={<Icon name="download" size={13} />}
-            loading={busy}
-            onClick={() => void exportSelected()}
-          >
-            {selected.size ? `导出已选 (${selected.size})` : '导出母号'}
-          </Button>
-          <Button variant="default" size="xs" leftSection={<Icon name="upload" size={13} />} onClick={onOpenImport}>
+          <Menu shadow="md" width={220} position="bottom-end">
+            <Menu.Target>
+              <Button
+                variant="default"
+                size="xs"
+                loading={busy}
+                leftSection={<Icon name="download" size={13} />}
+                rightSection={<Icon name="chevron-down" size={12} />}
+              >
+                导出母号
+              </Button>
+            </Menu.Target>
+            <Menu.Dropdown>
+              <Menu.Label>按当前筛选导出 ({filtered.length})</Menu.Label>
+              <Menu.Item onClick={() => void handleExport('txt', false)}>
+                导出当前筛选凭据 (TXT)
+              </Menu.Item>
+              <Menu.Item onClick={() => void handleExport('emails', false)}>
+                导出当前筛选纯邮箱 (TXT)
+              </Menu.Item>
+              {selected.size > 0 ? (
+                <>
+                  <Menu.Divider />
+                  <Menu.Label>按已勾选导出 ({selected.size})</Menu.Label>
+                  <Menu.Item onClick={() => void handleExport('txt', true)}>
+                    仅导出勾选母号凭据 (TXT)
+                  </Menu.Item>
+                </>
+              ) : null}
+            </Menu.Dropdown>
+          </Menu>
+          <Button size="xs" leftSection={<Icon name="upload" size={13} />} onClick={onOpenImport}>
             导入母号
-          </Button>
-          <Button
-            size="xs"
-            leftSection={<Icon name="play" size={12} />}
-            loading={busy}
-            disabled={allItems.length === 0}
-            onClick={() => void runAllPending()}
-          >
-            一键运行全部
           </Button>
         </Group>
       </div>
 
-      {/* 搜索与批量操作条 */}
+      {/* 可折叠多维结构化筛选卡片（对标「少司命」筛选网格） */}
+      {filterOpen ? (
+        <div className="tsw-filter-panel">
+          <div className="tsw-filter-grid">
+            <Select
+              label="空间发现状态"
+              size="xs"
+              data={DISCOVERY_OPTIONS}
+              value={filterDiscovery}
+              onChange={(v) => setFilterDiscovery(v ?? 'all')}
+            />
+            <Select
+              label="剩余席位条件"
+              size="xs"
+              data={SEAT_OPTIONS}
+              value={filterSeat}
+              onChange={(v) => setFilterSeat(v ?? 'all')}
+            />
+            <Select
+              label="所有者完成进度"
+              size="xs"
+              data={OWNER_OPTIONS}
+              value={filterOwner}
+              onChange={(v) => setFilterOwner(v ?? 'all')}
+            />
+            <Select
+              label="2FA 安全配置"
+              size="xs"
+              data={TOTP_OPTIONS}
+              value={filterTotp}
+              onChange={(v) => setFilterTotp(v ?? 'all')}
+            />
+            <Select
+              label="网页登录会话"
+              size="xs"
+              data={SESSION_OPTIONS}
+              value={filterSession}
+              onChange={(v) => setFilterSession(v ?? 'all')}
+            />
+          </div>
+          <Group justify="flex-end" mt={8}>
+            <Button
+              size="compact-xs"
+              variant="subtle"
+              color="gray"
+              leftSection={<Icon name="x" size={12} />}
+              onClick={resetAllFilters}
+            >
+              重置全部筛选
+            </Button>
+          </Group>
+        </div>
+      ) : null}
+
+      {/* 核心操作工具栏 */}
       <div className="tsw-toolbar-card">
         <Group justify="space-between" align="center" wrap="wrap" gap="sm">
           <Group gap={8} wrap="wrap">
             <TextInput
-              placeholder="搜索母号邮箱或空间名称"
+              placeholder="搜索母号邮箱或空间名称..."
               size="xs"
-              w={260}
+              w={236}
               leftSection={<Icon name="search" size={13} />}
               value={search}
               onChange={(e) => setSearch(e.currentTarget.value)}
             />
-            {status || search ? (
-              <Button
-                variant="subtle"
-                size="xs"
-                onClick={() => {
-                  setStatus('');
-                  setSearch('');
-                }}
-              >
-                重置筛选
-              </Button>
-            ) : null}
-          </Group>
-
-          <Group gap={8} wrap="wrap">
-            {selected.size > 0 ? (
-              <>
-                <Button size="xs" loading={busy} leftSection={<Icon name="play" size={12} />} onClick={() => void batchRun('full')}>
-                  运行已选 ({selected.size})
-                </Button>
-                <Button variant="default" size="xs" loading={busy} onClick={() => void batchRun('discover_only')}>
-                  仅发现空间
-                </Button>
-                <Button
-                  variant="light"
-                  color="cinnabar"
-                  size="xs"
-                  loading={busy}
-                  leftSection={<Icon name="trash" size={12} />}
-                  onClick={() => void batchDelete()}
-                >
-                  删除 ({selected.size})
-                </Button>
-              </>
-            ) : null}
-            <Tooltip label="刷新母号池">
-              <ActionIcon variant="default" size={30} loading={loading} onClick={() => void load()}>
+            <Button
+              size="xs"
+              variant={filterOpen || activeFilterChips.length > 0 ? 'light' : 'default'}
+              color={activeFilterChips.length > 0 ? 'blue' : 'gray'}
+              leftSection={<Icon name="filter" size={13} />}
+              onClick={() => setFilterOpen((v) => !v)}
+            >
+              筛选{activeFilterChips.length ? ` (${activeFilterChips.length})` : ''}
+            </Button>
+            <Button
+              size="xs"
+              variant={runningBatchCount > 0 ? 'light' : 'default'}
+              color={runningBatchCount > 0 ? 'blue' : 'gray'}
+              leftSection={<Icon name="layers" size={13} />}
+              onClick={onOpenTaskCenter}
+            >
+              任务中心
+              {runningBatchCount > 0 ? (
+                <span className="tsw-inline-running-badge">{runningBatchCount}</span>
+              ) : null}
+            </Button>
+            <Tooltip label="刷新母号与空间快照">
+              <ActionIcon variant="default" size={30} loading={loading} onClick={onReload}>
                 <Icon name="refresh" size={14} />
               </ActionIcon>
             </Tooltip>
           </Group>
+
+          <Group gap={8} wrap="wrap">
+            <Button
+              size="xs"
+              variant="light"
+              color="cyan"
+              leftSection={<Icon name="compass" size={13} />}
+              onClick={() => triggerBatchStudio('discover')}
+            >
+              {selected.size > 0 ? `发现空间 (${selected.size})` : '发现空间'}
+            </Button>
+            <Button
+              size="xs"
+              leftSection={<Icon name="play" size={13} />}
+              onClick={() => triggerBatchStudio('invite_owner')}
+            >
+              {selected.size > 0 ? `邀请并设 Owner (${selected.size})` : '邀请并设 Owner'}
+            </Button>
+
+            <Menu shadow="md" width={190} position="bottom-end">
+              <Menu.Target>
+                <Button
+                  size="xs"
+                  variant="default"
+                  rightSection={<Icon name="chevron-down" size={12} />}
+                >
+                  更多操作
+                </Button>
+              </Menu.Target>
+              <Menu.Dropdown>
+                <Menu.Item
+                  leftSection={<Icon name="copy" size={13} />}
+                  onClick={() => void handleCopyFilteredEmails()}
+                >
+                  {selected.size > 0 ? `复制已选邮箱 (${selected.size})` : `复制筛选邮箱 (${filtered.length})`}
+                </Menu.Item>
+                <Menu.Item
+                  leftSection={<Icon name="download" size={13} />}
+                  onClick={() =>
+                    void downloadFile('/exports/workspace-summary.csv', 'workspace-summary.csv')
+                  }
+                >
+                  导出空间归属汇总 (CSV)
+                </Menu.Item>
+                <Menu.Divider />
+                <Menu.Item
+                  color="red"
+                  disabled={selected.size === 0 || busy}
+                  leftSection={<Icon name="trash" size={13} />}
+                  onClick={() => void handleBatchDelete()}
+                >
+                  删除已选母号 ({selected.size})
+                </Menu.Item>
+              </Menu.Dropdown>
+            </Menu>
+          </Group>
         </Group>
+
+        {/* 已激活的多维筛选胶囊条 */}
+        {activeFilterChips.length > 0 ? (
+          <div className="tsw-active-chips">
+            <span className="tsw-chips-prefix">当前筛选 {activeFilterChips.length}</span>
+            {activeFilterChips.map((chip) => (
+              <span key={chip.key} className="tsw-filter-chip">
+                <span>{chip.label}</span>
+                <button
+                  type="button"
+                  className="tsw-chip-close"
+                  onClick={chip.clear}
+                  aria-label={`移除 ${chip.label}`}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+            <button type="button" className="tsw-chips-clear" onClick={resetAllFilters}>
+              清空筛选
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {notice ? (
         <Alert
           color={notice.tone}
           variant="light"
-          py={6}
+          py={5}
           withCloseButton
           onClose={() => setNotice(null)}
           style={{ flexShrink: 0 }}
@@ -333,14 +620,14 @@ export function MothersPage({
         </Alert>
       ) : null}
 
-      {/* 吸顶表格卡片 + 底部固定分页 */}
+      {/* 主表格卡片 + 底部永久固定分页（100vh 锁高） */}
       <div className="tsw-table-card">
         <div className="tsw-table-scroll">
           {pageItems.length > 0 ? (
-            <Table highlightOnHover verticalSpacing={9} horizontalSpacing={14} miw={980}>
+            <Table highlightOnHover verticalSpacing={8} horizontalSpacing={12} miw={980}>
               <Table.Thead>
                 <Table.Tr>
-                  <Table.Th w={42}>
+                  <Table.Th w={40}>
                     <Checkbox
                       checked={pageAllSelected}
                       indeterminate={pageSomeSelected}
@@ -348,19 +635,27 @@ export function MothersPage({
                       aria-label="全选当前页母号"
                     />
                   </Table.Th>
-                  <Table.Th>母号邮箱</Table.Th>
-                  <Table.Th w={110}>安全 / 会话</Table.Th>
-                  <Table.Th w={96}>状态</Table.Th>
-                  <Table.Th miw={220}>已发现空间与席位</Table.Th>
-                  <Table.Th>5 步流水线进度</Table.Th>
-                  <Table.Th w={210} ta="right">
+                  <Table.Th w={248}>母号邮箱 / 安全</Table.Th>
+                  <Table.Th>已发现空间与席位</Table.Th>
+                  <Table.Th w={132}>Owner 进度</Table.Th>
+                  <Table.Th w={170}>当前状态</Table.Th>
+                  <Table.Th w={236} ta="right">
                     操作
                   </Table.Th>
                 </Table.Tr>
               </Table.Thead>
               <Table.Tbody>
-                {pageItems.map((m) => {
-                  const meta = STATUS_META[m.status] ?? { label: m.status, colorVar: 'var(--tsw-muted)' };
+                {pageItems.map(({ item: m, meta }) => {
+                  const st = RUN_STATUS_META[m.status] ?? {
+                    label: m.status,
+                    colorVar: 'var(--tsw-muted)',
+                    badgeColor: 'gray',
+                  };
+                  const failedChildTotal = (m.workspaces ?? []).reduce(
+                    (acc, w) => acc + (w.failedCount || 0),
+                    0,
+                  );
+
                   return (
                     <Table.Tr key={m.id}>
                       <Table.Td>
@@ -377,126 +672,185 @@ export function MothersPage({
                           aria-label={`选择 ${m.email}`}
                         />
                       </Table.Td>
+
                       <Table.Td>
-                        <Stack gap={2}>
-                          <Text size="sm" fw={600} ff="monospace">
-                            {m.email}
-                          </Text>
-                          {m.lastErrorMsg ? (
-                            <Text size="xs" c="cinnabar">
-                              {m.lastErrorMsg}
-                            </Text>
-                          ) : null}
+                        <Stack gap={3}>
+                          <button
+                            type="button"
+                            className="tsw-email-copy-btn"
+                            title={`点击复制 ${m.email}`}
+                            onClick={() => {
+                              void copyToClipboard(m.email).then((ok) => {
+                                if (ok) {
+                                  setCopiedId(m.id);
+                                  window.setTimeout(() => setCopiedId(null), 1200);
+                                }
+                              });
+                            }}
+                          >
+                            <span className="tsw-mono-ellipsis">{m.email}</span>
+                            <Icon name={copiedId === m.id ? 'check' : 'copy'} size={12} />
+                          </button>
+                          <Group gap={5}>
+                            <Badge size="xs" variant="light" color={m.hasTotp ? 'teal' : 'gray'}>
+                              {m.hasTotp ? '2FA' : '无 2FA'}
+                            </Badge>
+                            {m.hasValidSession ? (
+                              <Badge size="xs" variant="light" color="blue">
+                                会话有效
+                              </Badge>
+                            ) : (
+                              <Text size="xs" c="dimmed">
+                                需登录
+                              </Text>
+                            )}
+                          </Group>
                         </Stack>
                       </Table.Td>
-                      <Table.Td>
-                        <Group gap={5} wrap="nowrap">
-                          <Badge size="xs" color={m.hasTotp ? 'bamboo' : 'gray'} variant="light">
-                            {m.hasTotp ? '2FA' : '无2FA'}
-                          </Badge>
-                          {m.hasValidSession ? (
-                            <Badge size="xs" color="celadon" variant="light">
-                              有效会话
-                            </Badge>
-                          ) : null}
-                        </Group>
-                      </Table.Td>
-                      <Table.Td>
-                        <span className="tsw-status-dot" style={{ color: meta.colorVar }}>
-                          {meta.label}
-                        </span>
-                      </Table.Td>
+
                       <Table.Td>
                         {m.workspaces && m.workspaces.length > 0 ? (
-                          <Stack gap={4}>
+                          <div className="tsw-ws-stack">
                             {m.workspaces.map((ws) => {
-                              const remaining =
-                                ws.seatLimit != null && ws.seatUsed != null
-                                  ? Math.max(0, ws.seatLimit - ws.seatUsed)
-                                  : null;
+                              const rem = workspaceRemainingSeats(ws);
+                              const isOwner = ws.role === 'owner';
                               return (
-                                <Group
-                                  key={ws.runId}
-                                  gap={6}
-                                  wrap="wrap"
-                                  style={{ cursor: 'pointer' }}
-                                  onClick={onJumpWorkbench}
-                                  title="点击前往流水线工作台查看该空间子号详情"
-                                >
-                                  <Text size="xs" fw={600}>
+                                <div key={ws.runId} className="tsw-ws-row">
+                                  <span className="tsw-ws-name" title={ws.name}>
                                     {ws.name}
-                                  </Text>
+                                  </span>
                                   <Badge
                                     size="xs"
-                                    color={ws.role === 'owner' ? 'bamboo' : 'gray'}
                                     variant="light"
+                                    color={isOwner ? 'teal' : 'gray'}
                                   >
-                                    {ws.role === 'owner' ? 'Owner' : ws.role}
+                                    {isOwner ? 'Owner' : ws.role}
                                   </Badge>
-                                  {ws.seatLimit != null ? (
-                                    <Text size="xs" ff="monospace" c="dimmed">
-                                      席位 {ws.seatUsed ?? 0}/{ws.seatLimit}
-                                      {remaining !== null ? (
-                                        <span
-                                          style={{
-                                            color: remaining > 0 ? 'var(--tsw-primary)' : 'var(--tsw-cinnabar)',
-                                            fontWeight: 600,
-                                          }}
-                                        >
-                                          {` (余 ${remaining})`}
-                                        </span>
-                                      ) : null}
-                                    </Text>
+                                  {ws.seatLimit != null && ws.seatUsed != null ? (
+                                    <span
+                                      className="tsw-ws-seat-pill"
+                                      data-available={rem && rem > 0 ? 'true' : undefined}
+                                    >
+                                      {ws.seatUsed}/{ws.seatLimit}
+                                      {rem != null ? (rem > 0 ? ` · 余 ${rem}` : ' · 已满') : ''}
+                                    </span>
                                   ) : null}
-                                  {ws.ownerCount > 0 ? (
-                                    <Badge size="xs" color="azure" variant="light">
-                                      已设 {ws.ownerCount} Owner
-                                    </Badge>
-                                  ) : null}
-                                </Group>
+                                </div>
                               );
                             })}
-                          </Stack>
+                          </div>
                         ) : (
                           <Text size="xs" c="dimmed">
-                            未发现空间（点击「发现」或「运行」）
+                            {meta.discoveryCategory === 'no_workspace'
+                              ? '已扫描 · 无 Team 空间'
+                              : meta.discoveryCategory === 'not_owner'
+                                ? '已扫描 · 非空间所有者'
+                                : '尚未发现空间'}
                           </Text>
                         )}
                       </Table.Td>
+
                       <Table.Td>
-                        <MotherStepBar step={m.currentStep} status={m.status} compact />
+                        {m.workspaceCount > 0 ? (
+                          <button
+                            type="button"
+                            className="tsw-child-summary-btn"
+                            onClick={() => onOpenDetail(m)}
+                            title="点击查看空间与子号明细"
+                          >
+                            <Badge
+                              size="xs"
+                              variant="light"
+                              color={
+                                failedChildTotal > 0
+                                  ? 'red'
+                                  : m.ownerChildrenCount > 0
+                                    ? 'teal'
+                                    : 'gray'
+                              }
+                            >
+                              {m.ownerChildrenCount} Owner
+                            </Badge>
+                            {failedChildTotal > 0 ? (
+                              <Text size="xs" c="red" fw={600}>
+                                {failedChildTotal} 失败
+                              </Text>
+                            ) : meta.hasAvailableSeat ? (
+                              <Text size="xs" c="blue" ff="monospace">
+                                余 {meta.totalRemainingSeats}
+                              </Text>
+                            ) : null}
+                          </button>
+                        ) : (
+                          <Text size="xs" c="dimmed">
+                            —
+                          </Text>
+                        )}
                       </Table.Td>
+
+                      <Table.Td>
+                        <Stack gap={2}>
+                          <span className="tsw-status-dot" style={{ color: st.colorVar }}>
+                            {st.label}
+                          </span>
+                          {m.lastErrorMsg ? (
+                            <Tooltip label={m.lastErrorMsg} multiline maw={360} withArrow>
+                              <Text
+                                size="xs"
+                                c={m.status === 'failed' ? 'red' : 'dimmed'}
+                                lineClamp={1}
+                                style={{ maxWidth: 162 }}
+                              >
+                                {m.lastErrorMsg}
+                              </Text>
+                            </Tooltip>
+                          ) : null}
+                        </Stack>
+                      </Table.Td>
+
                       <Table.Td>
                         <Group gap={4} justify="flex-end" wrap="nowrap">
-                          {m.status !== 'running' ? (
-                            <>
-                              <Button
-                                variant="default"
-                                size="compact-xs"
-                                loading={busy}
-                                onClick={() => void runSingleMother(m.id, 'discover_only')}
-                              >
-                                发现
-                              </Button>
-                              <Button
-                                variant="light"
-                                size="compact-xs"
-                                loading={busy}
-                                onClick={() => void runSingleMother(m.id, 'full')}
-                              >
-                                {m.status === 'pending' ? '运行' : '续跑'}
-                              </Button>
-                            </>
-                          ) : null}
+                          <Tooltip label="在发现空间 Studio 中扫描该母号最新空间与席位">
+                            <Button
+                              variant="subtle"
+                              color="cyan"
+                              size="compact-xs"
+                              onClick={() => onOpenStudio('discover', [m.id])}
+                            >
+                              发现
+                            </Button>
+                          </Tooltip>
+                          <Tooltip label="在邀请设 Owner Studio 中对该母号执行邀请与赋权">
+                            <Button
+                              variant="light"
+                              color="blue"
+                              size="compact-xs"
+                              onClick={() => onOpenStudio('invite_owner', [m.id])}
+                            >
+                              邀请
+                            </Button>
+                          </Tooltip>
                           <Button
                             variant="subtle"
+                            color="gray"
                             size="compact-xs"
-                            onClick={() => onOpenLogs({ title: `母号 ${m.email}`, motherId: m.id })}
+                            onClick={() => onOpenDetail(m)}
+                          >
+                            明细
+                          </Button>
+                          <Button
+                            variant="subtle"
+                            color="gray"
+                            size="compact-xs"
+                            onClick={() =>
+                              onOpenLogs({ title: `母号 ${m.email}`, motherId: m.id })
+                            }
                           >
                             日志
                           </Button>
                           <Button
                             variant="subtle"
+                            color="gray"
                             size="compact-xs"
                             onClick={() =>
                               onEditMaterial({
@@ -518,9 +872,26 @@ export function MothersPage({
             </Table>
           ) : (
             <div className="tsw-empty-box">
-              <Text size="sm" c="dimmed">
-                {loading ? '正在加载母号列表...' : '暂无符合条件的母号，点击右上角「导入母号」添加'}
+              <div className="tsw-empty-icon">
+                <Icon name="mothers" size={22} />
+              </div>
+              <Text fw={600} size="sm">
+                {mothers.length === 0 ? '尚未导入母号' : '当前筛选条件下暂无匹配母号'}
               </Text>
+              <Text size="xs" c="dimmed">
+                {mothers.length === 0
+                  ? '导入母号后，可勾选母号在 Studio 弹窗里一键批量发现空间或邀请子号并设所有者。'
+                  : '可切换上方快捷标签或清空多维筛选条件查看全部母号。'}
+              </Text>
+              {mothers.length === 0 ? (
+                <Button size="xs" leftSection={<Icon name="upload" size={13} />} onClick={onOpenImport}>
+                  立即导入母号
+                </Button>
+              ) : (
+                <Button size="xs" variant="default" onClick={resetAllFilters}>
+                  重置筛选条件
+                </Button>
+              )}
             </div>
           )}
         </div>
@@ -532,15 +903,56 @@ export function MothersPage({
           pageSize={pageSize}
           currentPageCount={pageItems.length}
           selectedCount={selected.size}
+          onSelectAllFiltered={() => setSelected(new Set(filtered.map((r) => r.item.id)))}
+          onClearSelection={() => setSelected(new Set())}
           onPageChange={setPage}
           onPageSizeChange={(nextSize) => {
             setPageSize(nextSize);
             setPage(1);
           }}
-          onSelectAllFiltered={() => setSelected(new Set(filtered.map((i) => i.id)))}
-          onClearSelection={() => setSelected(new Set())}
         />
       </div>
+
+      {/* 未勾选母号时点击批量动作的清晰确认弹窗 */}
+      <Modal
+        opened={confirmAction !== null}
+        onClose={() => setConfirmAction(null)}
+        size={430}
+        centered
+        radius={12}
+        title={
+          <Text fw={700} size="sm">
+            {confirmAction?.kind === 'discover'
+              ? '确认带入「批量发现空间工作台」'
+              : '确认带入「批量邀请并设所有者工作台」'}
+          </Text>
+        }
+      >
+        <Stack gap="md">
+          <Text size="sm" c="dimmed" style={{ lineHeight: 1.6 }}>
+            当前列表未勾选母号，是否将<b>当前筛选视图下的全部 {confirmAction?.ids.length ?? 0} 个母号</b>带入{' '}
+            {confirmAction?.kind === 'discover' ? '发现空间 Studio' : '邀请并设所有者 Studio'}？
+            <br />
+            进入弹窗后仍可核对并发、席位策略与空闲子号池余量，确认后再点击开始。
+          </Text>
+          <Group justify="flex-end" gap={8}>
+            <Button size="xs" variant="default" onClick={() => setConfirmAction(null)}>
+              取消
+            </Button>
+            <Button
+              size="xs"
+              onClick={() => {
+                if (!confirmAction) return;
+                const { kind, ids } = confirmAction;
+                setConfirmAction(null);
+                onOpenStudio(kind, ids);
+              }}
+            >
+              打开工作台 ({confirmAction?.ids.length ?? 0})
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
     </div>
   );
 }

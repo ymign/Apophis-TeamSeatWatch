@@ -1,0 +1,483 @@
+import {
+  ActionIcon,
+  Badge,
+  Button,
+  Group,
+  Progress,
+  SegmentedControl,
+  Table,
+  Text,
+  TextInput,
+  Tooltip,
+} from '@mantine/core';
+import { useEffect, useMemo, useState } from 'react';
+import { api } from '../api';
+import { Icon } from '../components/Icons';
+import { PaginationFooter } from '../components/PaginationFooter';
+import {
+  formatClockMs,
+  formatRunDuration,
+  formatShortTime,
+  STAGE_LABELS,
+} from '../shared/format';
+import type { BatchTaskSummaryView, ExecutionLogView } from '../types';
+
+/**
+ * 运行记录与全局审计页（3+1 菜单中的「运行记录」）：
+ * - 视图 1「批量任务历史」：列出所有持久化批量 Studio 批次，支持按类型与状态筛选，点击「打开工作台」直接以 Studio 弹窗回看完整结果或重试失败项；
+ * - 视图 2「全局执行日志」：按级别 / 范围 / 关键词检索全库结构化协议与代理日志。
+ */
+export function RunsHistoryPage({
+  batches,
+  loadingBatches,
+  revision,
+  onReloadBatches,
+  onOpenBatch,
+}: {
+  batches: BatchTaskSummaryView[];
+  loadingBatches: boolean;
+  revision: number;
+  onReloadBatches: () => void;
+  onOpenBatch: (batch: BatchTaskSummaryView) => void;
+}) {
+  const [view, setView] = useState<'batches' | 'logs'>('batches');
+
+  // 批次筛选
+  const [kindFilter, setKindFilter] = useState<'all' | 'discover' | 'invite_owner'>('all');
+  const [batchSearch, setBatchSearch] = useState('');
+  const [batchPage, setBatchPage] = useState(1);
+  const [batchPageSize, setBatchPageSize] = useState(20);
+
+  // 全局日志筛选
+  const [logs, setLogs] = useState<ExecutionLogView[]>([]);
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [logLevel, setLogLevel] = useState<'all' | 'error' | 'warn' | 'info'>('all');
+  const [logSearch, setLogSearch] = useState('');
+  const [logPage, setLogPage] = useState(1);
+  const [logPageSize, setLogPageSize] = useState(30);
+
+  async function loadLogs() {
+    setLogsLoading(true);
+    try {
+      const items = await api.listLogs({
+        level: logLevel === 'all' ? undefined : logLevel,
+        limit: 400,
+      });
+      setLogs(items);
+    } finally {
+      setLogsLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (view !== 'logs') return;
+    void loadLogs();
+  }, [view, logLevel, revision]);
+
+  useEffect(() => {
+    setBatchPage(1);
+  }, [kindFilter, batchSearch]);
+
+  useEffect(() => {
+    setLogPage(1);
+  }, [logLevel, logSearch]);
+
+  const filteredBatches = useMemo(() => {
+    const q = batchSearch.trim().toLowerCase();
+    return batches.filter((b) => {
+      if (kindFilter !== 'all' && b.kind !== kindFilter) return false;
+      if (q && !b.title.toLowerCase().includes(q) && !b.id.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [batches, kindFilter, batchSearch]);
+
+  const batchTotalPages = Math.max(1, Math.ceil(filteredBatches.length / batchPageSize));
+  const safeBatchPage = Math.min(batchPage, batchTotalPages);
+  const pagedBatches = useMemo(() => {
+    const start = (safeBatchPage - 1) * batchPageSize;
+    return filteredBatches.slice(start, start + batchPageSize);
+  }, [filteredBatches, safeBatchPage, batchPageSize]);
+
+  const filteredLogs = useMemo(() => {
+    const q = logSearch.trim().toLowerCase();
+    if (!q) return logs;
+    return logs.filter(
+      (l) =>
+        l.message.toLowerCase().includes(q) ||
+        (l.motherEmail ?? '').toLowerCase().includes(q) ||
+        (l.childEmail ?? '').toLowerCase().includes(q) ||
+        (l.proxyTag ?? '').toLowerCase().includes(q),
+    );
+  }, [logs, logSearch]);
+
+  const logTotalPages = Math.max(1, Math.ceil(filteredLogs.length / logPageSize));
+  const safeLogPage = Math.min(logPage, logTotalPages);
+  const pagedLogs = useMemo(() => {
+    const start = (safeLogPage - 1) * logPageSize;
+    return filteredLogs.slice(start, start + logPageSize);
+  }, [filteredLogs, safeLogPage, logPageSize]);
+
+  return (
+    <div className="tsw-page-fill">
+      {/* 顶部双视图切换 */}
+      <div className="tsw-tab-strip">
+        <div className="tsw-status-tabs" role="tablist" aria-label="运行记录视图切换">
+          <button
+            type="button"
+            role="tab"
+            className="tsw-status-tab"
+            data-active={view === 'batches' || undefined}
+            onClick={() => setView('batches')}
+          >
+            <span>批量任务历史</span>
+            <span className="tsw-status-tab-count">{batches.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="tsw-status-tab"
+            data-active={view === 'logs' || undefined}
+            onClick={() => setView('logs')}
+          >
+            <span>全局执行日志</span>
+            <span className="tsw-status-tab-count">{logs.length}</span>
+          </button>
+        </div>
+
+        <Group gap={8}>
+          <Tooltip label={view === 'batches' ? '刷新批次列表' : '刷新执行日志'}>
+            <ActionIcon
+              variant="default"
+              size={30}
+              loading={view === 'batches' ? loadingBatches : logsLoading}
+              onClick={() => (view === 'batches' ? onReloadBatches() : void loadLogs())}
+            >
+              <Icon name="refresh" size={14} />
+            </ActionIcon>
+          </Tooltip>
+        </Group>
+      </div>
+
+      {/* 视图 1：批量 Studio 历史批次 */}
+      {view === 'batches' ? (
+        <>
+          <div className="tsw-toolbar-card">
+            <Group justify="space-between" align="center" wrap="wrap" gap="sm">
+              <Group gap={8} wrap="wrap">
+                <SegmentedControl
+                  size="xs"
+                  value={kindFilter}
+                  onChange={(v) => setKindFilter(v as 'all' | 'discover' | 'invite_owner')}
+                  data={[
+                    { value: 'all', label: '全部类型' },
+                    { value: 'discover', label: '发现空间' },
+                    { value: 'invite_owner', label: '邀请设Owner' },
+                  ]}
+                />
+                <TextInput
+                  size="xs"
+                  w={240}
+                  placeholder="搜索批次名称..."
+                  leftSection={<Icon name="search" size={13} />}
+                  value={batchSearch}
+                  onChange={(e) => setBatchSearch(e.currentTarget.value)}
+                />
+              </Group>
+              <Text size="xs" c="dimmed">
+                点击任意批次的「打开工作台」可直接恢复 Studio 弹窗回看明细、复制结果或一键重试失败项
+              </Text>
+            </Group>
+          </div>
+
+          <div className="tsw-table-card">
+            <div className="tsw-table-scroll">
+              {pagedBatches.length > 0 ? (
+                <Table highlightOnHover verticalSpacing={9} horizontalSpacing={14} miw={900}>
+                  <Table.Thead>
+                    <Table.Tr>
+                      <Table.Th>批次任务</Table.Th>
+                      <Table.Th w={132}>类型 / 席位策略</Table.Th>
+                      <Table.Th w={175}>执行进度</Table.Th>
+                      <Table.Th w={230}>结果统计</Table.Th>
+                      <Table.Th w={100}>状态</Table.Th>
+                      <Table.Th w={146}>创建时间 / 耗时</Table.Th>
+                      <Table.Th w={114} ta="right">
+                        操作
+                      </Table.Th>
+                    </Table.Tr>
+                  </Table.Thead>
+                  <Table.Tbody>
+                    {pagedBatches.map((b) => {
+                      const pct = b.totalCount > 0 ? Math.min(100, Math.round((b.doneCount / b.totalCount) * 100)) : 0;
+                      const isRunning = b.status === 'running';
+                      const isDiscover = b.kind === 'discover';
+                      return (
+                        <Table.Tr key={b.id}>
+                          <Table.Td>
+                            <Text size="sm" fw={600}>
+                              {b.title}
+                            </Text>
+                            <Text size="xs" c="dimmed" ff="monospace">
+                              并发：{b.motherConcurrency}
+                              {!isDiscover ? ` / 子号 ${b.childConcurrency}` : ''}
+                            </Text>
+                          </Table.Td>
+                          <Table.Td>
+                            <Group gap={5}>
+                              <Badge size="xs" variant="light" color={isDiscover ? 'cyan' : 'blue'}>
+                                {isDiscover ? '发现空间' : '邀请设Owner'}
+                              </Badge>
+                              {!isDiscover ? (
+                                <Badge size="xs" variant="outline" color="gray">
+                                  {b.seatMode === 'fill_all' ? '填满空位' : `上限 ${b.targetSeats}`}
+                                </Badge>
+                              ) : null}
+                            </Group>
+                          </Table.Td>
+                          <Table.Td>
+                            <Group justify="space-between" mb={4}>
+                              <Text size="xs" ff="monospace" fw={600}>
+                                {b.doneCount} / {b.totalCount}
+                              </Text>
+                              <Text size="xs" ff="monospace" c="dimmed">
+                                {pct}%
+                              </Text>
+                            </Group>
+                            <Progress
+                              value={pct}
+                              size={5}
+                              radius="xl"
+                              animated={isRunning}
+                              color={b.failedCount > 0 && !isRunning ? 'orange' : isDiscover ? 'cyan' : 'blue'}
+                            />
+                          </Table.Td>
+                          <Table.Td>
+                            {isDiscover ? (
+                              <Group gap={6} wrap="wrap">
+                                <Badge size="xs" variant="light" color="teal">
+                                  有空位 {b.availableSeatMothers}
+                                </Badge>
+                                <Badge size="xs" variant="light" color="gray">
+                                  满席 {b.fullSeatMothers}
+                                </Badge>
+                                <Badge size="xs" variant="light" color={b.failedCount ? 'red' : 'gray'}>
+                                  失败 {b.failedCount}
+                                </Badge>
+                              </Group>
+                            ) : (
+                              <Group gap={6} wrap="wrap">
+                                <Badge size="xs" variant="light" color="teal">
+                                  完成 {b.succeededCount}
+                                </Badge>
+                                <Badge size="xs" variant="light" color="yellow">
+                                  部分 {b.partialCount}
+                                </Badge>
+                                <Badge size="xs" variant="light" color="gray">
+                                  跳过 {b.skippedCount}
+                                </Badge>
+                                <Badge size="xs" variant="light" color={b.failedCount ? 'red' : 'gray'}>
+                                  失败 {b.failedCount}
+                                </Badge>
+                              </Group>
+                            )}
+                          </Table.Td>
+                          <Table.Td>
+                            <span
+                              className="tsw-status-dot"
+                              style={{
+                                color: isRunning
+                                  ? 'var(--tsw-primary)'
+                                  : b.status === 'stopped'
+                                    ? 'var(--tsw-amber)'
+                                    : b.failedCount > 0
+                                      ? 'var(--tsw-cinnabar)'
+                                      : 'var(--tsw-bamboo)',
+                              }}
+                            >
+                              {isRunning ? '执行中' : b.status === 'stopped' ? '已停止' : '已结束'}
+                            </span>
+                          </Table.Td>
+                          <Table.Td>
+                            <Text size="xs" ff="monospace">
+                              {formatShortTime(b.createdAt)}
+                            </Text>
+                            <Text size="xs" c="dimmed" ff="monospace">
+                              耗时 {formatRunDuration(b.createdAt, b.finishedAt)}
+                            </Text>
+                          </Table.Td>
+                          <Table.Td ta="right">
+                            <Button
+                              size="compact-xs"
+                              variant={isRunning ? 'filled' : 'light'}
+                              onClick={() => onOpenBatch(b)}
+                            >
+                              打开工作台
+                            </Button>
+                          </Table.Td>
+                        </Table.Tr>
+                      );
+                    })}
+                  </Table.Tbody>
+                </Table>
+              ) : (
+                <div className="tsw-empty-box">
+                  <div className="tsw-empty-icon">
+                    <Icon name="history" size={22} />
+                  </div>
+                  <Text fw={600} size="sm">
+                    暂无批量运行记录
+                  </Text>
+                  <Text size="xs" c="dimmed">
+                    在「母号管理」执行「发现空间」或「邀请并设 Owner」后，每次批次都会自动持久化记录在这里。
+                  </Text>
+                </div>
+              )}
+            </div>
+
+            <PaginationFooter
+              total={filteredBatches.length}
+              page={safeBatchPage}
+              pageSize={batchPageSize}
+              currentPageCount={pagedBatches.length}
+              onPageChange={setBatchPage}
+              onPageSizeChange={(n) => {
+                setBatchPageSize(n);
+                setBatchPage(1);
+              }}
+            />
+          </div>
+        </>
+      ) : (
+        /* 视图 2：全局执行日志审计 */
+        <>
+          <div className="tsw-toolbar-card">
+            <Group justify="space-between" align="center" wrap="wrap" gap="sm">
+              <Group gap={8} wrap="wrap">
+                <SegmentedControl
+                  size="xs"
+                  value={logLevel}
+                  onChange={(v) => setLogLevel(v as 'all' | 'error' | 'warn' | 'info')}
+                  data={[
+                    { value: 'all', label: '全部级别' },
+                    { value: 'error', label: '仅错误' },
+                    { value: 'warn', label: '仅告警' },
+                    { value: 'info', label: '仅常规' },
+                  ]}
+                />
+                <TextInput
+                  size="xs"
+                  w={280}
+                  placeholder="搜索母号 / 子号 / 代理标签 / 日志内容..."
+                  leftSection={<Icon name="search" size={13} />}
+                  value={logSearch}
+                  onChange={(e) => setLogSearch(e.currentTarget.value)}
+                />
+              </Group>
+              <Text size="xs" c="dimmed">
+                展示最近 400 条协议与代理结构化日志
+              </Text>
+            </Group>
+          </div>
+
+          <div className="tsw-table-card">
+            <div className="tsw-table-scroll">
+              {pagedLogs.length > 0 ? (
+                <Table highlightOnHover verticalSpacing={7} horizontalSpacing={12} miw={900}>
+                  <Table.Thead>
+                    <Table.Tr>
+                      <Table.Th w={106}>时间</Table.Th>
+                      <Table.Th w={86}>级别 / 阶段</Table.Th>
+                      <Table.Th w={210}>账号</Table.Th>
+                      <Table.Th w={156}>代理标签 / 耗时</Table.Th>
+                      <Table.Th>详情</Table.Th>
+                    </Table.Tr>
+                  </Table.Thead>
+                  <Table.Tbody>
+                    {pagedLogs.map((l) => (
+                      <Table.Tr key={l.id}>
+                        <Table.Td>
+                          <Text size="xs" ff="monospace" c="dimmed">
+                            {formatClockMs(l.createdAt)}
+                          </Text>
+                        </Table.Td>
+                        <Table.Td>
+                          <Badge
+                            size="xs"
+                            variant="light"
+                            color={l.level === 'error' ? 'red' : l.level === 'warn' ? 'orange' : 'teal'}
+                          >
+                            {STAGE_LABELS[l.stage] ?? l.stage}
+                          </Badge>
+                        </Table.Td>
+                        <Table.Td>
+                          <Text size="xs" ff="monospace" lineClamp={1}>
+                            {l.childEmail || l.motherEmail || '系统'}
+                          </Text>
+                        </Table.Td>
+                        <Table.Td>
+                          <Group gap={5} wrap="nowrap">
+                            {l.proxyTag ? (
+                              <Text size="xs" ff="monospace" c="dimmed" lineClamp={1}>
+                                {l.proxyTag}
+                              </Text>
+                            ) : (
+                              <Text size="xs" c="dimmed">
+                                —
+                              </Text>
+                            )}
+                            {l.durationMs != null ? (
+                              <Text size="xs" ff="monospace" c="dimmed">
+                                {l.durationMs}ms
+                              </Text>
+                            ) : null}
+                          </Group>
+                        </Table.Td>
+                        <Table.Td>
+                          <Text
+                            size="xs"
+                            style={{
+                              wordBreak: 'break-word',
+                              color:
+                                l.level === 'error'
+                                  ? 'var(--tsw-cinnabar)'
+                                  : l.level === 'warn'
+                                    ? 'var(--tsw-amber)'
+                                    : undefined,
+                            }}
+                          >
+                            {l.message}
+                          </Text>
+                        </Table.Td>
+                      </Table.Tr>
+                    ))}
+                  </Table.Tbody>
+                </Table>
+              ) : (
+                <div className="tsw-empty-box">
+                  <div className="tsw-empty-icon">
+                    <Icon name="logs" size={22} />
+                  </div>
+                  <Text fw={600} size="sm">
+                    暂无匹配的日志记录
+                  </Text>
+                </div>
+              )}
+            </div>
+
+            <PaginationFooter
+              total={filteredLogs.length}
+              page={safeLogPage}
+              pageSize={logPageSize}
+              currentPageCount={pagedLogs.length}
+              onPageChange={setLogPage}
+              onPageSizeChange={(n) => {
+                setLogPageSize(n);
+                setLogPage(1);
+              }}
+            />
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
