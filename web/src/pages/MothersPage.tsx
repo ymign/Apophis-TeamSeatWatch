@@ -4,31 +4,42 @@ import {
   Button,
   Checkbox,
   Group,
-  Select,
   Stack,
   Table,
   Text,
   TextInput,
-  Title,
+  Tooltip,
+  ActionIcon,
 } from '@mantine/core';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api, downloadFile } from '../api';
-import { InkLandscapeMotif } from '../components/ChineseMotif';
 import type { EditMaterialTarget } from '../components/EditMaterialModal';
 import { Icon } from '../components/Icons';
 import type { LogTarget } from '../components/LogDrawer';
+import { PaginationFooter } from '../components/PaginationFooter';
 import { MotherStepBar } from '../components/StepProgress';
 import type { MotherAccountView } from '../types';
 
-const STATUS_BADGE: Record<string, { label: string; color: string }> = {
-  pending: { label: '待运行', color: 'gray' },
-  running: { label: '执行中', color: 'celadon' },
-  discovered: { label: '已发现空间', color: 'jade' },
-  completed: { label: '已完成', color: 'bamboo' },
-  partial: { label: '部分完成', color: 'amber' },
-  failed: { label: '失败', color: 'cinnabar' },
-  skipped: { label: '已跳过', color: 'amber' },
+const STATUS_META: Record<string, { label: string; colorVar: string }> = {
+  pending: { label: '待运行', colorVar: 'var(--tsw-muted)' },
+  running: { label: '执行中', colorVar: 'var(--tsw-primary)' },
+  discovered: { label: '已发现空间', colorVar: 'var(--tsw-celadon)' },
+  completed: { label: '已完成', colorVar: 'var(--tsw-bamboo)' },
+  partial: { label: '部分完成', colorVar: 'var(--tsw-amber)' },
+  failed: { label: '失败', colorVar: 'var(--tsw-cinnabar)' },
+  skipped: { label: '已跳过', colorVar: 'var(--tsw-amber)' },
 };
+
+const MOTHER_TABS: { value: string; label: string }[] = [
+  { value: '', label: '全部母号' },
+  { value: 'pending', label: '待运行' },
+  { value: 'running', label: '执行中' },
+  { value: 'discovered', label: '已发现' },
+  { value: 'completed', label: '已完成' },
+  { value: 'partial', label: '部分完成' },
+  { value: 'failed', label: '异常失败' },
+  { value: 'skipped', label: '已跳过' },
+];
 
 export function MothersPage({
   revision,
@@ -43,24 +54,23 @@ export function MothersPage({
   onEditMaterial: (target: EditMaterialTarget) => void;
   onJumpWorkbench: () => void;
 }) {
-  const [items, setItems] = useState<MotherAccountView[]>([]);
+  const [allItems, setAllItems] = useState<MotherAccountView[]>([]);
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<{ tone: 'green' | 'red'; text: string } | null>(null);
+  const [notice, setNotice] = useState<{ tone: 'bamboo' | 'cinnabar'; text: string } | null>(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
 
   async function load() {
     setLoading(true);
     try {
-      const data = await api.listMothers({
-        search: search.trim() || undefined,
-        status: status || undefined,
-      });
-      setItems(data);
+      const data = await api.listMothers({});
+      setAllItems(data);
     } catch (err) {
-      setNotice({ tone: 'red', text: err instanceof Error ? err.message : '读取母号失败' });
+      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '读取母号失败' });
     } finally {
       setLoading(false);
     }
@@ -68,16 +78,50 @@ export function MothersPage({
 
   useEffect(() => {
     void load();
-  }, [search, status, revision]);
+  }, [revision]);
 
-  const allSelected = items.length > 0 && items.every((i) => selected.has(i.id));
+  useEffect(() => {
+    setPage(1);
+  }, [search, status]);
 
-  function toggleAll() {
-    if (allSelected) {
-      setSelected(new Set());
-    } else {
-      setSelected(new Set(items.map((i) => i.id)));
+  // 统计各状态数量供顶部 Tab 展示
+  const counts = useMemo(() => {
+    const map: Record<string, number> = { '': allItems.length };
+    for (const item of allItems) {
+      map[item.status] = (map[item.status] ?? 0) + 1;
     }
+    return map;
+  }, [allItems]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return allItems.filter((item) => {
+      if (status && item.status !== status) return false;
+      if (q && !item.email.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [allItems, search, status]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pageItems = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return filtered.slice(start, start + pageSize);
+  }, [filtered, safePage, pageSize]);
+
+  const pageAllSelected = pageItems.length > 0 && pageItems.every((i) => selected.has(i.id));
+  const pageSomeSelected = pageItems.some((i) => selected.has(i.id)) && !pageAllSelected;
+
+  function togglePageAll() {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (pageAllSelected) {
+        for (const i of pageItems) next.delete(i.id);
+      } else {
+        for (const i of pageItems) next.add(i.id);
+      }
+      return next;
+    });
   }
 
   async function batchRun(mode: 'full' | 'discover_only') {
@@ -91,13 +135,13 @@ export function MothersPage({
         motherIds: [...selected],
       });
       setNotice({
-        tone: 'green',
+        tone: 'bamboo',
         text: `已将 ${res.queuedCount} 个母号加入${mode === 'full' ? '全自动流水线' : '仅发现空间'}队列`,
       });
       setSelected(new Set());
       onJumpWorkbench();
     } catch (err) {
-      setNotice({ tone: 'red', text: err instanceof Error ? err.message : '启动失败' });
+      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '启动失败' });
     } finally {
       setBusy(false);
     }
@@ -109,11 +153,11 @@ export function MothersPage({
     setNotice(null);
     try {
       const res = await api.deleteMothers([...selected]);
-      setNotice({ tone: 'green', text: `已删除 ${res.deleted} 个母号` });
+      setNotice({ tone: 'bamboo', text: `已删除 ${res.deleted} 个母号` });
       setSelected(new Set());
       await load();
     } catch (err) {
-      setNotice({ tone: 'red', text: err instanceof Error ? err.message : '删除失败' });
+      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '删除失败' });
     } finally {
       setBusy(false);
     }
@@ -127,228 +171,253 @@ export function MothersPage({
         body: JSON.stringify({ ids: [...selected] }),
       });
     } catch (err) {
-      setNotice({ tone: 'red', text: err instanceof Error ? err.message : '导出失败' });
+      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '导出失败' });
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <Stack gap={18}>
-      {/* 卷首画幅 */}
-      <div className="tsw-bezel">
-        <div className="tsw-hero-banner">
-          <InkLandscapeMotif />
-          <Group justify="space-between" align="center" wrap="wrap" gap="md" style={{ position: 'relative', zIndex: 1 }}>
-            <Stack gap={6}>
-              <span className="tsw-eyebrow" style={{ width: 'fit-content' }}>
-                <span className="tsw-eyebrow-dot" />
-                母号池 · 批量编排
-              </span>
-              <Title order={2} className="tsw-serif-title" style={{ fontSize: 24 }}>
-                母号管理
-              </Title>
-              <Text size="sm" c="dimmed">
-                集中管理 Team 母号池，支持批量导入、修正资料、批量启动或仅发现空间
-              </Text>
-            </Stack>
-            <Group gap={10}>
-              <Button
-                variant="default"
-                size="sm"
-                leftSection={<Icon name="download" size={14} />}
-                loading={busy}
-                onClick={() => void exportSelected()}
-              >
-                {selected.size ? `导出已选 (${selected.size})` : '导出全部母号'}
-              </Button>
-              <Button size="sm" leftSection={<Icon name="upload" size={14} />} onClick={onOpenImport}>
-                导入母号
-              </Button>
-            </Group>
-          </Group>
+    <div className="tsw-page-fill">
+      {/* 顶部状态数字 Tab + 导入导出操作 */}
+      <div className="tsw-tab-strip">
+        <div className="tsw-status-tabs" role="tablist" aria-label="母号状态筛选">
+          {MOTHER_TABS.map((tab) => (
+            <button
+              key={tab.value || 'all'}
+              type="button"
+              role="tab"
+              className="tsw-status-tab"
+              data-active={status === tab.value || undefined}
+              onClick={() => setStatus(tab.value)}
+            >
+              <span>{tab.label}</span>
+              <span className="tsw-status-tab-count">{counts[tab.value] ?? 0}</span>
+            </button>
+          ))}
         </div>
+
+        <Group gap={8}>
+          <Button
+            variant="default"
+            size="xs"
+            leftSection={<Icon name="download" size={13} />}
+            loading={busy}
+            onClick={() => void exportSelected()}
+          >
+            {selected.size ? `导出已选 (${selected.size})` : '导出母号'}
+          </Button>
+          <Button size="xs" leftSection={<Icon name="upload" size={13} />} onClick={onOpenImport}>
+            导入母号
+          </Button>
+        </Group>
       </div>
 
-      {notice ? (
-        <Alert color={notice.tone} variant="light" withCloseButton onClose={() => setNotice(null)}>
-          {notice.text}
-        </Alert>
-      ) : null}
-
-      <div className="tsw-bezel">
-        <div className="tsw-bezel-core">
-        <Group p="md" justify="space-between" wrap="wrap" gap="sm" style={{ borderBottom: '1px solid var(--tsw-border)' }}>
-          <Group gap="sm">
+      {/* 搜索与批量操作条 */}
+      <div className="tsw-toolbar-card">
+        <Group justify="space-between" align="center" wrap="wrap" gap="sm">
+          <Group gap={8} wrap="wrap">
             <TextInput
               placeholder="搜索母号邮箱"
               size="xs"
-              w={240}
-              leftSection={<Icon name="search" size={14} />}
+              w={260}
+              leftSection={<Icon name="search" size={13} />}
               value={search}
               onChange={(e) => setSearch(e.currentTarget.value)}
             />
-            <Select
-              placeholder="全部状态"
-              clearable
-              size="xs"
-              w={140}
-              value={status || null}
-              onChange={(v) => setStatus(v ?? '')}
-              data={Object.entries(STATUS_BADGE).map(([value, meta]) => ({
-                value,
-                label: meta.label,
-              }))}
-            />
+            {status || search ? (
+              <Button
+                variant="subtle"
+                size="xs"
+                onClick={() => {
+                  setStatus('');
+                  setSearch('');
+                }}
+              >
+                重置筛选
+              </Button>
+            ) : null}
           </Group>
 
-          <Group gap={8}>
+          <Group gap={8} wrap="wrap">
             {selected.size > 0 ? (
               <>
-                <Button size="xs" loading={busy} leftSection={<Icon name="play" size={13} />} onClick={() => void batchRun('full')}>
+                <Button size="xs" loading={busy} leftSection={<Icon name="play" size={12} />} onClick={() => void batchRun('full')}>
                   运行已选 ({selected.size})
                 </Button>
-                <Button
-                  variant="default"
-                  size="xs"
-                  loading={busy}
-                  onClick={() => void batchRun('discover_only')}
-                >
+                <Button variant="default" size="xs" loading={busy} onClick={() => void batchRun('discover_only')}>
                   仅发现空间
                 </Button>
                 <Button
                   variant="light"
-                  color="red"
+                  color="cinnabar"
                   size="xs"
                   loading={busy}
-                  leftSection={<Icon name="trash" size={13} />}
+                  leftSection={<Icon name="trash" size={12} />}
                   onClick={() => void batchDelete()}
                 >
-                  删除
+                  删除 ({selected.size})
                 </Button>
               </>
             ) : null}
-            <Button variant="subtle" color="gray" size="xs" loading={loading} onClick={() => void load()}>
-              刷新
-            </Button>
+            <Tooltip label="刷新母号池">
+              <ActionIcon variant="default" size={30} loading={loading} onClick={() => void load()}>
+                <Icon name="refresh" size={14} />
+              </ActionIcon>
+            </Tooltip>
           </Group>
         </Group>
-
-        {items.length > 0 ? (
-        <Table.ScrollContainer minWidth={820}>
-          <Table highlightOnHover verticalSpacing={10} horizontalSpacing={14}>
-            <Table.Thead>
-              <Table.Tr>
-                <Table.Th w={44}>
-                  <Checkbox
-                    checked={allSelected}
-                    indeterminate={selected.size > 0 && !allSelected}
-                    onChange={toggleAll}
-                    aria-label="全选母号"
-                  />
-                </Table.Th>
-                <Table.Th>母号邮箱</Table.Th>
-                <Table.Th w={110}>凭据 / 会话</Table.Th>
-                <Table.Th w={100}>状态</Table.Th>
-                <Table.Th>当前步骤条</Table.Th>
-                <Table.Th w={140}>空间 / 所有者</Table.Th>
-                <Table.Th w={150} ta="right">
-                  操作
-                </Table.Th>
-              </Table.Tr>
-            </Table.Thead>
-            <Table.Tbody>
-              {items.map((m) => {
-                const badge = STATUS_BADGE[m.status] ?? { label: m.status, color: 'gray' };
-                return (
-                  <Table.Tr key={m.id}>
-                    <Table.Td>
-                      <Checkbox
-                        checked={selected.has(m.id)}
-                        onChange={() => {
-                          setSelected((prev) => {
-                            const next = new Set(prev);
-                            if (next.has(m.id)) next.delete(m.id);
-                            else next.add(m.id);
-                            return next;
-                          });
-                        }}
-                        aria-label={`选择 ${m.email}`}
-                      />
-                    </Table.Td>
-                    <Table.Td>
-                      <Text size="sm" fw={600} ff="monospace">
-                        {m.email}
-                      </Text>
-                      {m.lastErrorMsg ? (
-                        <Text size="xs" c="red" mt={2}>
-                          {m.lastErrorMsg}
-                        </Text>
-                      ) : null}
-                    </Table.Td>
-                    <Table.Td>
-                      <Group gap={4}>
-                        <Badge size="xs" color={m.hasTotp ? 'green' : 'gray'} variant="light">
-                          {m.hasTotp ? '2FA' : '无2FA'}
-                        </Badge>
-                        {m.hasValidSession ? (
-                          <Badge size="xs" color="indigo" variant="dot">
-                            已登录
-                          </Badge>
-                        ) : null}
-                      </Group>
-                    </Table.Td>
-                    <Table.Td>
-                      <Badge size="xs" color={badge.color} variant="light">
-                        {badge.label}
-                      </Badge>
-                    </Table.Td>
-                    <Table.Td>
-                      <MotherStepBar step={m.currentStep} status={m.status} compact />
-                    </Table.Td>
-                    <Table.Td>
-                      <Text size="xs" ff="monospace">
-                        {m.workspaceCount} 空间 · {m.ownerChildrenCount} Owner
-                      </Text>
-                    </Table.Td>
-                    <Table.Td>
-                      <Group gap={4} justify="flex-end" wrap="nowrap">
-                        <Button
-                          variant="subtle"
-                          size="compact-xs"
-                          onClick={() => onOpenLogs({ title: `母号 ${m.email}`, motherId: m.id })}
-                        >
-                          日志
-                        </Button>
-                        <Button
-                          variant="subtle"
-                          size="compact-xs"
-                          onClick={() =>
-                            onEditMaterial({
-                              kind: 'mother',
-                              id: m.id,
-                              email: m.email,
-                              hasTotp: m.hasTotp,
-                            })
-                          }
-                        >
-                          修正
-                        </Button>
-                      </Group>
-                    </Table.Td>
-                  </Table.Tr>
-                );
-              })}
-            </Table.Tbody>
-          </Table>
-        </Table.ScrollContainer>
-        ) : (
-          <Text ta="center" py="xl" c="dimmed" size="sm">
-            {loading ? '正在加载母号列表...' : '暂无母号，请点击右上角「导入母号」'}
-          </Text>
-        )}
-        </div>
       </div>
-    </Stack>
+
+      {notice ? (
+        <Alert
+          color={notice.tone}
+          variant="light"
+          py={6}
+          withCloseButton
+          onClose={() => setNotice(null)}
+          style={{ flexShrink: 0 }}
+        >
+          {notice.text}
+        </Alert>
+      ) : null}
+
+      {/* 吸顶表格卡片 + 底部固定分页 */}
+      <div className="tsw-table-card">
+        <div className="tsw-table-scroll">
+          {pageItems.length > 0 ? (
+            <Table highlightOnHover verticalSpacing={9} horizontalSpacing={14} miw={860}>
+              <Table.Thead>
+                <Table.Tr>
+                  <Table.Th w={42}>
+                    <Checkbox
+                      checked={pageAllSelected}
+                      indeterminate={pageSomeSelected}
+                      onChange={togglePageAll}
+                      aria-label="全选当前页母号"
+                    />
+                  </Table.Th>
+                  <Table.Th>母号邮箱</Table.Th>
+                  <Table.Th w={110}>安全 / 会话</Table.Th>
+                  <Table.Th w={106}>状态</Table.Th>
+                  <Table.Th>5 步流水线进度</Table.Th>
+                  <Table.Th w={132}>空间 / 所有者</Table.Th>
+                  <Table.Th w={120} ta="right">
+                    操作
+                  </Table.Th>
+                </Table.Tr>
+              </Table.Thead>
+              <Table.Tbody>
+                {pageItems.map((m) => {
+                  const meta = STATUS_META[m.status] ?? { label: m.status, colorVar: 'var(--tsw-muted)' };
+                  return (
+                    <Table.Tr key={m.id}>
+                      <Table.Td>
+                        <Checkbox
+                          checked={selected.has(m.id)}
+                          onChange={() => {
+                            setSelected((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(m.id)) next.delete(m.id);
+                              else next.add(m.id);
+                              return next;
+                            });
+                          }}
+                          aria-label={`选择 ${m.email}`}
+                        />
+                      </Table.Td>
+                      <Table.Td>
+                        <Stack gap={2}>
+                          <Text size="sm" fw={600} ff="monospace">
+                            {m.email}
+                          </Text>
+                          {m.lastErrorMsg ? (
+                            <Text size="xs" c="cinnabar">
+                              {m.lastErrorMsg}
+                            </Text>
+                          ) : null}
+                        </Stack>
+                      </Table.Td>
+                      <Table.Td>
+                        <Group gap={5} wrap="nowrap">
+                          <Badge size="xs" color={m.hasTotp ? 'bamboo' : 'gray'} variant="light">
+                            {m.hasTotp ? '2FA' : '无2FA'}
+                          </Badge>
+                          {m.hasValidSession ? (
+                            <Badge size="xs" color="celadon" variant="light">
+                              有效会话
+                            </Badge>
+                          ) : null}
+                        </Group>
+                      </Table.Td>
+                      <Table.Td>
+                        <span className="tsw-status-dot" style={{ color: meta.colorVar }}>
+                          {meta.label}
+                        </span>
+                      </Table.Td>
+                      <Table.Td>
+                        <MotherStepBar step={m.currentStep} status={m.status} compact />
+                      </Table.Td>
+                      <Table.Td>
+                        <Text size="xs" ff="monospace" style={{ whiteSpace: 'nowrap' }}>
+                          {m.workspaceCount} 空间 · {m.ownerChildrenCount} Owner
+                        </Text>
+                      </Table.Td>
+                      <Table.Td>
+                        <Group gap={4} justify="flex-end" wrap="nowrap">
+                          <Button
+                            variant="subtle"
+                            size="compact-xs"
+                            onClick={() => onOpenLogs({ title: `母号 ${m.email}`, motherId: m.id })}
+                          >
+                            日志
+                          </Button>
+                          <Button
+                            variant="subtle"
+                            size="compact-xs"
+                            onClick={() =>
+                              onEditMaterial({
+                                kind: 'mother',
+                                id: m.id,
+                                email: m.email,
+                                hasTotp: m.hasTotp,
+                              })
+                            }
+                          >
+                            修正
+                          </Button>
+                        </Group>
+                      </Table.Td>
+                    </Table.Tr>
+                  );
+                })}
+              </Table.Tbody>
+            </Table>
+          ) : (
+            <div className="tsw-empty-box">
+              <Text size="sm" c="dimmed">
+                {loading ? '正在加载母号列表...' : '暂无符合条件的母号，点击右上角「导入母号」添加'}
+              </Text>
+            </div>
+          )}
+        </div>
+
+        {/* 底部永久固定分页栏 */}
+        <PaginationFooter
+          total={filtered.length}
+          page={safePage}
+          pageSize={pageSize}
+          currentPageCount={pageItems.length}
+          selectedCount={selected.size}
+          onPageChange={setPage}
+          onPageSizeChange={(nextSize) => {
+            setPageSize(nextSize);
+            setPage(1);
+          }}
+          onSelectAllFiltered={() => setSelected(new Set(filtered.map((i) => i.id)))}
+          onClearSelection={() => setSelected(new Set())}
+        />
+      </div>
+    </div>
   );
 }

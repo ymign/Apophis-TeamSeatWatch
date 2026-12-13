@@ -14,12 +14,11 @@ import {
   Text,
   Textarea,
   TextInput,
-  Title,
 } from '@mantine/core';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
-import { InkLandscapeMotif } from '../components/ChineseMotif';
 import { Icon } from '../components/Icons';
+import { PaginationFooter } from '../components/PaginationFooter';
 import type {
   ActiveProxyLeaseView,
   AppSettings,
@@ -75,7 +74,6 @@ export function ProxySettingsPage({
   const [activeLeases, setActiveLeases] = useState<ActiveProxyLeaseView[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
 
-  // 代理表单草稿
   const [mode, setMode] = useState<ProxyMode>('direct');
   const [label, setLabel] = useState('');
   const [host, setHost] = useState('');
@@ -90,7 +88,6 @@ export function ProxySettingsPage({
   const [templateUrl, setTemplateUrl] = useState('');
   const [staticProxiesText, setStaticProxiesText] = useState('');
 
-  // 系统设置草稿
   const [defaultSeats, setDefaultSeats] = useState(4);
   const [motherConc, setMotherConc] = useState(3);
   const [childConc, setChildConc] = useState(4);
@@ -100,7 +97,10 @@ export function ProxySettingsPage({
 
   const [busy, setBusy] = useState<'save-proxy' | 'test-proxy' | 'save-settings' | null>(null);
   const [testResult, setTestResult] = useState<ProxyTestResult | null>(null);
-  const [notice, setNotice] = useState<{ tone: 'green' | 'red'; text: string } | null>(null);
+  const [notice, setNotice] = useState<{ tone: 'bamboo' | 'cinnabar'; text: string } | null>(null);
+
+  const [leasePage, setLeasePage] = useState(1);
+  const [leasePageSize, setLeasePageSize] = useState(10);
 
   async function loadAll() {
     try {
@@ -133,7 +133,7 @@ export function ProxySettingsPage({
 
       setActiveLeases(leases);
     } catch (err) {
-      setNotice({ tone: 'red', text: err instanceof Error ? err.message : '加载配置失败' });
+      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '加载配置失败' });
     }
   }
 
@@ -144,6 +144,13 @@ export function ProxySettingsPage({
   useEffect(() => {
     void api.activeProxies().then(setActiveLeases).catch(() => undefined);
   }, [proxyRevision]);
+
+  const leaseTotalPages = Math.max(1, Math.ceil(activeLeases.length / leasePageSize));
+  const safeLeasePage = Math.min(leasePage, leaseTotalPages);
+  const pageLeases = useMemo(() => {
+    const start = (safeLeasePage - 1) * leasePageSize;
+    return activeLeases.slice(start, start + leasePageSize);
+  }, [activeLeases, safeLeasePage, leasePageSize]);
 
   function switchMode(next: ProxyMode) {
     setMode(next);
@@ -186,12 +193,12 @@ export function ProxySettingsPage({
       setPassword('');
       setTemplateUrl('');
       setNotice({
-        tone: 'green',
-        text: '代理来源已保存。后续执行母号与子号链路时将按需实时生成独立 Sticky IP，无需维护静态节点池。',
+        tone: 'bamboo',
+        text: '代理配置已保存。后续执行母号与子号链路时将按需生成独立 Sticky IP，无需维护静态池。',
       });
       onChanged();
     } catch (err) {
-      setNotice({ tone: 'red', text: err instanceof Error ? err.message : '保存代理配置失败' });
+      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '保存代理配置失败' });
     } finally {
       setBusy(null);
     }
@@ -205,7 +212,7 @@ export function ProxySettingsPage({
       const res = await api.testProxy();
       setTestResult(res);
     } catch (err) {
-      setNotice({ tone: 'red', text: err instanceof Error ? err.message : '测通失败' });
+      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '测通失败' });
     } finally {
       setBusy(null);
     }
@@ -225,10 +232,10 @@ export function ProxySettingsPage({
       });
       setSettings(saved);
       setRemotePassword('');
-      setNotice({ tone: 'green', text: '并发与运行参数已保存并实时生效' });
+      setNotice({ tone: 'bamboo', text: '并发与安全参数已保存并实时生效' });
       onChanged();
     } catch (err) {
-      setNotice({ tone: 'red', text: err instanceof Error ? err.message : '保存运行参数失败' });
+      setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '保存运行参数失败' });
     } finally {
       setBusy(null);
     }
@@ -237,306 +244,312 @@ export function ProxySettingsPage({
   const isSupplier = mode === 'cliproxy' || mode === 'b2proxy' || mode === 'proxy1024';
 
   return (
-    <Stack gap={18}>
-      {/* 卷首画幅 */}
-      <div className="tsw-bezel">
-        <div className="tsw-hero-banner">
-          <InkLandscapeMotif />
-          <Stack gap={6} style={{ position: 'relative', zIndex: 1 }}>
-            <span className="tsw-eyebrow" style={{ width: 'fit-content' }}>
-              <span className="tsw-eyebrow-dot" />
-              按需 Sticky 护航 · 并发与安全
-            </span>
-            <Title order={2} className="tsw-serif-title" style={{ fontSize: 24 }}>
-              代理与系统设置
-            </Title>
-            <Text size="sm" c="dimmed">
-              一账号一条按需 Sticky 代理走完全链路：用时实时生成、1 秒轻量测通排重、跑完自动释放
-            </Text>
-          </Stack>
-        </div>
-      </div>
-
+    <div className="tsw-page-fill">
       {notice ? (
-        <Alert color={notice.tone} variant="light" withCloseButton onClose={() => setNotice(null)}>
+        <Alert
+          color={notice.tone}
+          variant="light"
+          py={6}
+          withCloseButton
+          onClose={() => setNotice(null)}
+          style={{ flexShrink: 0 }}
+        >
           {notice.text}
         </Alert>
       ) : null}
 
-      <SimpleGrid cols={{ base: 1, lg: 2 }} spacing="lg">
-        {/* 卡片 A：按需代理来源配置 */}
-        <div className="tsw-bezel">
-          <div className="tsw-bezel-core" style={{ padding: 22, height: '100%' }}>
-            <Stack gap="md">
+      <div className="tsw-proxy-layout">
+        {/* 上半区：双列配置卡（独立控高，不撑破整屏） */}
+        <div className="tsw-proxy-top-grid">
+          {/* 卡片 A：按需代理来源配置 */}
+          <div className="tsw-proxy-card">
+            <Stack gap="sm">
               <Group justify="space-between">
                 <Group gap={8}>
-                  <Icon name="proxy" size={18} style={{ color: 'var(--tsw-jade)' }} />
-                  <Text fw={600}>按需代理来源配置</Text>
+                  <Icon name="proxy" size={16} style={{ color: 'var(--tsw-primary)' }} />
+                  <Text fw={600} size="sm">
+                    按需代理来源配置
+                  </Text>
                 </Group>
-                <Badge color={mode === 'direct' ? 'gray' : 'jade'} variant="light">
+                <Badge size="xs" color={mode === 'direct' ? 'gray' : 'azure'} variant="light">
                   {savedProxy?.mode === 'direct' ? '当前直连' : `当前：${savedProxy?.label ?? mode}`}
                 </Badge>
               </Group>
 
-            <Select
-              label="代理模式"
-              allowDeselect={false}
-              data={MODE_OPTIONS}
-              value={mode}
-              onChange={(v) => {
-                if (v) switchMode(v as ProxyMode);
-              }}
-            />
+              <Select
+                label="代理模式"
+                size="xs"
+                allowDeselect={false}
+                data={MODE_OPTIONS}
+                value={mode}
+                onChange={(v) => {
+                  if (v) switchMode(v as ProxyMode);
+                }}
+              />
 
-            {isSupplier ? (
-              <>
-                <SimpleGrid cols={2} spacing="sm">
-                  <TextInput
-                    label="代理用户名"
-                    placeholder="供应商账号"
-                    value={username}
-                    onChange={(e) => setUsername(e.currentTarget.value)}
-                  />
-                  <PasswordInput
-                    label="代理密码"
-                    placeholder={savedProxy?.passwordSet ? '已加密保存（留空则保持不变）' : '输入密码'}
-                    value={password}
-                    onChange={(e) => setPassword(e.currentTarget.value)}
-                  />
-                </SimpleGrid>
+              {isSupplier ? (
+                <>
+                  <SimpleGrid cols={2} spacing="xs">
+                    <TextInput
+                      label="代理用户名"
+                      size="xs"
+                      placeholder="供应商账号"
+                      value={username}
+                      onChange={(e) => setUsername(e.currentTarget.value)}
+                    />
+                    <PasswordInput
+                      label="代理密码"
+                      size="xs"
+                      placeholder={savedProxy?.passwordSet ? '已加密保存（留空不变）' : '输入密码'}
+                      value={password}
+                      onChange={(e) => setPassword(e.currentTarget.value)}
+                    />
+                  </SimpleGrid>
 
-                <SimpleGrid cols={3} spacing="sm">
+                  <SimpleGrid cols={3} spacing="xs">
+                    <TextInput
+                      label="网关地址"
+                      size="xs"
+                      value={host}
+                      onChange={(e) => setHost(e.currentTarget.value)}
+                    />
+                    <NumberInput
+                      label="端口"
+                      size="xs"
+                      min={1}
+                      max={65535}
+                      allowDecimal={false}
+                      value={port}
+                      onChange={(v) => setPort(Number(v) || 0)}
+                    />
+                    <Select
+                      label="协议"
+                      size="xs"
+                      allowDeselect={false}
+                      data={[
+                        { value: 'socks5h', label: 'SOCKS5H' },
+                        { value: 'http', label: 'HTTP' },
+                        { value: 'https', label: 'HTTPS' },
+                      ]}
+                      value={protocol}
+                      onChange={(v) => setProtocol((v as 'socks5h' | 'http' | 'https') || 'socks5h')}
+                    />
+                  </SimpleGrid>
+
+                  <SimpleGrid cols={3} spacing="xs">
+                    <Select
+                      label="出口国家"
+                      size="xs"
+                      searchable
+                      allowDeselect={false}
+                      data={COUNTRY_OPTIONS}
+                      value={country}
+                      onChange={(v) => setCountry(v ?? 'US')}
+                    />
+                    <TextInput
+                      label="州 / 省（可选）"
+                      size="xs"
+                      placeholder="不限"
+                      value={stateRegion}
+                      onChange={(e) => setStateRegion(e.currentTarget.value)}
+                    />
+                    <NumberInput
+                      label="粘性时长（分）"
+                      size="xs"
+                      min={3}
+                      max={180}
+                      allowDecimal={false}
+                      value={sessionMinutes}
+                      onChange={(v) => setSessionMinutes(Number(v) || 60)}
+                    />
+                  </SimpleGrid>
+                </>
+              ) : null}
+
+              {mode === 'custom_template' ? (
+                <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="xs">
                   <TextInput
-                    label="网关地址"
-                    value={host}
-                    onChange={(e) => setHost(e.currentTarget.value)}
+                    label="动态 Sticky 模板 URL"
+                    size="xs"
+                    style={{ gridColumn: 'span 2' }}
+                    placeholder={
+                      savedProxy?.templateSet
+                        ? `已保存：${savedProxy.templateMasked}（留空不变）`
+                        : 'socks5h://user-sid-{session}-t-{minutes}:pass@host:8000'
+                    }
+                    styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)', fontSize: 12 } }}
+                    value={templateUrl}
+                    onChange={(e) => setTemplateUrl(e.currentTarget.value)}
                   />
                   <NumberInput
-                    label="端口"
+                    label="粘性时长（分）"
+                    size="xs"
                     min={1}
-                    max={65535}
-                    allowDecimal={false}
-                    value={port}
-                    onChange={(v) => setPort(Number(v) || 0)}
-                  />
-                  <Select
-                    label="协议"
-                    allowDeselect={false}
-                    data={[
-                      { value: 'socks5h', label: 'SOCKS5H' },
-                      { value: 'http', label: 'HTTP' },
-                      { value: 'https', label: 'HTTPS' },
-                    ]}
-                    value={protocol}
-                    onChange={(v) => setProtocol((v as 'socks5h' | 'http' | 'https') || 'socks5h')}
-                  />
-                </SimpleGrid>
-
-                <SimpleGrid cols={3} spacing="sm">
-                  <Select
-                    label="出口国家"
-                    searchable
-                    allowDeselect={false}
-                    data={COUNTRY_OPTIONS}
-                    value={country}
-                    onChange={(v) => setCountry(v ?? 'US')}
-                  />
-                  <TextInput
-                    label="州 / 省（可选）"
-                    placeholder="不限"
-                    value={stateRegion}
-                    onChange={(e) => setStateRegion(e.currentTarget.value)}
-                  />
-                  <NumberInput
-                    label="粘性时长（分钟）"
-                    min={3}
-                    max={180}
+                    max={720}
                     allowDecimal={false}
                     value={sessionMinutes}
                     onChange={(v) => setSessionMinutes(Number(v) || 60)}
                   />
                 </SimpleGrid>
-              </>
-            ) : null}
+              ) : null}
 
-            {mode === 'custom_template' ? (
-              <>
-                <TextInput
-                  label="动态 Sticky 模板 URL"
-                  description="使用 {session} 占位随机粘性会话 ID，使用 {minutes} 占位时长（分钟）"
-                  placeholder={
-                    savedProxy?.templateSet
-                      ? `已保存：${savedProxy.templateMasked}（留空保持不变）`
-                      : 'socks5h://user-region-US-sid-{session}-t-{minutes}:pass@proxy.example.com:8000'
-                  }
+              {mode === 'static_list' ? (
+                <Textarea
+                  label={`静态代理列表（已保存 ${savedProxy?.staticCount ?? 0} 条）`}
+                  size="xs"
+                  placeholder={'socks5h://user:pass@1.2.3.4:1080\nhttp://user:pass@5.6.7.8:8080'}
+                  minRows={3}
                   styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)', fontSize: 12 } }}
-                  value={templateUrl}
-                  onChange={(e) => setTemplateUrl(e.currentTarget.value)}
+                  value={staticProxiesText}
+                  onChange={(e) => setStaticProxiesText(e.currentTarget.value)}
                 />
-                <NumberInput
-                  label="粘性时长（分钟）"
-                  min={1}
-                  max={720}
-                  allowDecimal={false}
-                  value={sessionMinutes}
-                  onChange={(v) => setSessionMinutes(Number(v) || 60)}
-                />
-              </>
-            ) : null}
+              ) : null}
 
-            {mode === 'static_list' ? (
-              <Textarea
-                label={`静态代理列表（当前已保存 ${savedProxy?.staticCount ?? 0} 条）`}
-                description="每行一条完整代理 URL（http:// 或 socks5h://），覆盖保存；并发时每个账号独占一条不撞 IP"
-                placeholder={'socks5h://user:pass@1.2.3.4:1080\nhttp://user:pass@5.6.7.8:8080'}
-                minRows={5}
-                styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)', fontSize: 12 } }}
-                value={staticProxiesText}
-                onChange={(e) => setStaticProxiesText(e.currentTarget.value)}
-              />
-            ) : null}
+              {testResult ? (
+                <Alert color={testResult.ok ? 'bamboo' : 'cinnabar'} variant="light" py={6}>
+                  <Group justify="space-between" wrap="wrap">
+                    <Text size="xs" fw={600}>
+                      {testResult.message}
+                    </Text>
+                    <Text size="xs" ff="monospace">
+                      {testResult.latencyMs}ms
+                    </Text>
+                  </Group>
+                  {testResult.ok ? (
+                    <Text size="xs" ff="monospace" mt={2}>
+                      会话：{testResult.sessionTag} · 指纹：{testResult.exitFingerprint} · 出口：{testResult.publicIpMasked}
+                    </Text>
+                  ) : null}
+                </Alert>
+              ) : null}
 
-            {testResult ? (
-              <Alert color={testResult.ok ? 'green' : 'red'} variant="light">
-                <Group justify="space-between" wrap="wrap">
-                  <Text size="sm" fw={600}>
-                    {testResult.message}
-                  </Text>
-                  <Text size="xs" ff="monospace">
-                    {testResult.latencyMs}ms
-                  </Text>
-                </Group>
-                {testResult.ok ? (
-                  <Text size="xs" ff="monospace" mt={4}>
-                    会话：{testResult.sessionTag} · 指纹：{testResult.exitFingerprint} · 出口：{testResult.publicIpMasked}
-                  </Text>
-                ) : null}
-              </Alert>
-            ) : null}
-
-            <Group justify="flex-end" mt="xs">
-              <Button
-                variant="default"
-                loading={busy === 'test-proxy'}
-                disabled={busy !== null}
-                onClick={() => void runProxyTest()}
-              >
-                测试已保存配置（1 秒测通）
-              </Button>
-              <Button
-                loading={busy === 'save-proxy'}
-                disabled={busy !== null}
-                onClick={() => void saveProxy()}
-              >
-                保存代理配置
-              </Button>
-            </Group>
+              <Group justify="flex-end" mt={4}>
+                <Button
+                  variant="default"
+                  size="xs"
+                  loading={busy === 'test-proxy'}
+                  disabled={busy !== null}
+                  onClick={() => void runProxyTest()}
+                >
+                  1 秒测通
+                </Button>
+                <Button
+                  size="xs"
+                  loading={busy === 'save-proxy'}
+                  disabled={busy !== null}
+                  onClick={() => void saveProxy()}
+                >
+                  保存代理配置
+                </Button>
+              </Group>
             </Stack>
           </div>
-        </div>
 
-        {/* 卡片 B：并发与运行参数 */}
-        <div className="tsw-bezel">
-          <div className="tsw-bezel-core" style={{ padding: 22, height: '100%' }}>
-            <Stack gap="md" h="100%">
+          {/* 卡片 B：流水线并发与安全参数 */}
+          <div className="tsw-proxy-card">
+            <Stack gap="sm" h="100%">
               <Group gap={8}>
-                <Icon name="shield" size={18} style={{ color: 'var(--tsw-jade)' }} />
-                <Text fw={600}>流水线并发与安全参数</Text>
+                <Icon name="shield" size={16} style={{ color: 'var(--tsw-primary)' }} />
+                <Text fw={600} size="sm">
+                  流水线并发与安全参数
+                </Text>
               </Group>
 
-            <SimpleGrid cols={2} spacing="sm">
-              <NumberInput
-                label="每空间目标子号数"
-                description="发现 Owner 空间后默认邀请子号数"
-                min={1}
-                max={20}
-                allowDecimal={false}
-                value={defaultSeats}
-                onChange={(v) => setDefaultSeats(Number(v) || 4)}
-              />
-              <NumberInput
-                label="母号并发数"
-                description="同时并发推进的母号流水线数量"
-                min={1}
-                max={20}
-                allowDecimal={false}
-                value={motherConc}
-                onChange={(v) => setMotherConc(Number(v) || 3)}
-              />
-              <NumberInput
-                label="单空间子号并发数"
-                description="同空间内并发入群的子号数量"
-                min={1}
-                max={10}
-                allowDecimal={false}
-                value={childConc}
-                onChange={(v) => setChildConc(Number(v) || 4)}
-              />
-              <NumberInput
-                label="遇盾/超时换 IP 重试"
-                description="遇验证盾或超时自动换新 Sticky"
-                min={0}
-                max={10}
-                allowDecimal={false}
-                value={proxyRetries}
-                onChange={(v) => setProxyRetries(Number(v) || 0)}
-              />
-            </SimpleGrid>
+              <SimpleGrid cols={2} spacing="xs">
+                <NumberInput
+                  label="每空间目标子号数"
+                  description="发现 Owner 空间后默认邀请数"
+                  size="xs"
+                  min={1}
+                  max={20}
+                  allowDecimal={false}
+                  value={defaultSeats}
+                  onChange={(v) => setDefaultSeats(Number(v) || 4)}
+                />
+                <NumberInput
+                  label="母号并发数"
+                  description="同时并发推进的母号数量"
+                  size="xs"
+                  min={1}
+                  max={20}
+                  allowDecimal={false}
+                  value={motherConc}
+                  onChange={(v) => setMotherConc(Number(v) || 3)}
+                />
+                <NumberInput
+                  label="单空间子号并发数"
+                  description="同空间并发入群的子号数"
+                  size="xs"
+                  min={1}
+                  max={10}
+                  allowDecimal={false}
+                  value={childConc}
+                  onChange={(v) => setChildConc(Number(v) || 4)}
+                />
+                <NumberInput
+                  label="遇盾/超时换 IP 重试"
+                  description="遇盾或超时自动换新 Sticky"
+                  size="xs"
+                  min={0}
+                  max={10}
+                  allowDecimal={false}
+                  value={proxyRetries}
+                  onChange={(v) => setProxyRetries(Number(v) || 0)}
+                />
+              </SimpleGrid>
 
-            <Divider />
+              <Divider />
 
-            <Switch
-              label="启用远程访问密码保护（本机 127.0.0.1 默认可关闭）"
-              description="开启后打开工作台需输入下方访问密码，适合把服务暴露给局域网时启用"
-              checked={remoteAuth}
-              onChange={(e) => setRemoteAuth(e.currentTarget.checked)}
-            />
-
-            {remoteAuth ? (
-              <PasswordInput
-                label="远程访问密码"
-                placeholder={
-                  settings?.remotePasswordSet ? '已设置（留空保留原密码）' : '至少 6 位字符'
-                }
-                value={remotePassword}
-                onChange={(e) => setRemotePassword(e.currentTarget.value)}
+              <Switch
+                size="xs"
+                label="启用远程访问密码保护（本机 127.0.0.1 默认可关闭）"
+                checked={remoteAuth}
+                onChange={(e) => setRemoteAuth(e.currentTarget.checked)}
               />
-            ) : null}
 
-            <Group justify="flex-end" mt="auto">
-              <Button
-                loading={busy === 'save-settings'}
-                disabled={busy !== null}
-                onClick={() => void saveSettings()}
-              >
-                保存运行参数
-              </Button>
-            </Group>
+              {remoteAuth ? (
+                <PasswordInput
+                  label="远程访问密码"
+                  size="xs"
+                  placeholder={settings?.remotePasswordSet ? '已设置（留空保留原密码）' : '至少 6 位字符'}
+                  value={remotePassword}
+                  onChange={(e) => setRemotePassword(e.currentTarget.value)}
+                />
+              ) : null}
+
+              <Group justify="flex-end" mt="auto">
+                <Button
+                  size="xs"
+                  loading={busy === 'save-settings'}
+                  disabled={busy !== null}
+                  onClick={() => void saveSettings()}
+                >
+                  保存运行参数
+                </Button>
+              </Group>
             </Stack>
           </div>
         </div>
-      </SimpleGrid>
 
-      {/* 卡片 C：实时活跃 Sticky 代理链路监控 */}
-      <div className="tsw-bezel">
-        <div className="tsw-bezel-core">
-          <Group p="md" justify="space-between" style={{ borderBottom: '1px solid var(--tsw-border)' }}>
+        {/* 下半区：实时活跃代理链路监控表（撑满底部，自带底部固定分页栏） */}
+        <div className="tsw-table-card">
+          <div className="tsw-table-subbar">
             <Group gap={8}>
-              <Text fw={600} size="sm">
+              <Text fw={600} size="xs">
                 实时活跃代理链路监控
               </Text>
-              <Badge size="sm" color={activeLeases.length ? 'jade' : 'gray'} variant="light">
-                当前使用中 {activeLeases.length} 条
+              <Badge size="xs" color={activeLeases.length ? 'azure' : 'gray'} variant="light">
+                活跃中 {activeLeases.length} 条
               </Badge>
             </Group>
             <Text size="xs" c="dimmed">
-              仅展示此刻正在执行任务的账号链路，结束后自动释放不留僵尸节点
+              一账号一条独立 Sticky 链路，任务结束立即释放
             </Text>
-          </Group>
+          </div>
 
-          {activeLeases.length > 0 ? (
-            <Table.ScrollContainer minWidth={700}>
-              <Table fz="xs" verticalSpacing={10} horizontalSpacing={14}>
+          <div className="tsw-table-scroll">
+            {pageLeases.length > 0 ? (
+              <Table fz="xs" verticalSpacing={8} horizontalSpacing={14} miw={680}>
                 <Table.Thead>
                   <Table.Tr>
                     <Table.Th w={96}>角色</Table.Th>
@@ -547,12 +560,12 @@ export function ProxySettingsPage({
                   </Table.Tr>
                 </Table.Thead>
                 <Table.Tbody>
-                  {activeLeases.map((lease) => (
+                  {pageLeases.map((lease) => (
                     <Table.Tr key={lease.leaseId}>
                       <Table.Td>
                         <Badge
                           size="xs"
-                          color={lease.ownerKind === 'mother' ? 'jade' : 'celadon'}
+                          color={lease.ownerKind === 'mother' ? 'azure' : 'celadon'}
                           variant="light"
                         >
                           {lease.ownerKind === 'mother' ? '母号链路' : '子号链路'}
@@ -570,14 +583,28 @@ export function ProxySettingsPage({
                   ))}
                 </Table.Tbody>
               </Table>
-            </Table.ScrollContainer>
-          ) : (
-            <Text ta="center" py="lg" c="dimmed" size="xs">
-              当前空闲，暂无活跃代理链路（启动流水线时将按需秒级生成）
-            </Text>
-          )}
+            ) : (
+              <div className="tsw-empty-box" style={{ minHeight: 120 }}>
+                <Text c="dimmed" size="xs">
+                  当前空闲，暂无活跃代理链路（启动流水线时将按需秒级生成）
+                </Text>
+              </div>
+            )}
+          </div>
+
+          <PaginationFooter
+            total={activeLeases.length}
+            page={safeLeasePage}
+            pageSize={leasePageSize}
+            currentPageCount={pageLeases.length}
+            onPageChange={setLeasePage}
+            onPageSizeChange={(nextSize) => {
+              setLeasePageSize(nextSize);
+              setLeasePage(1);
+            }}
+          />
         </div>
       </div>
-    </Stack>
+    </div>
   );
 }
