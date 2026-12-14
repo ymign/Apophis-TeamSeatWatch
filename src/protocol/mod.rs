@@ -17,8 +17,11 @@ pub const BROWSER_AUTH_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) App
 /// 纯协议执行期的标准化错误分类，用于驱动自动换线重试 vs 精准中文失败提示。
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ProtocolError {
-    #[error("账号密码或 2FA 验证码被平台拒绝")]
-    InvalidCredentials { http_status: Option<u16> },
+    #[error("{detail}")]
+    InvalidCredentials {
+        http_status: Option<u16>,
+        detail: String,
+    },
 
     #[error("平台要求 2FA 验证码，但该账号未配置 2FA 密钥，请先补充")]
     NeedsTotp,
@@ -26,8 +29,11 @@ pub enum ProtocolError {
     #[error("账号需要手机号验证，无法自动完成登录")]
     PhoneVerificationRequired,
 
-    #[error("当前代理出口触发 Cloudflare 浏览器验证盾，需更换 Sticky IP")]
-    CloudflareChallenge { http_status: Option<u16> },
+    #[error("当前代理出口触发 Cloudflare / OpenAI 风控拦截，需更换 Sticky IP{detail}")]
+    CloudflareChallenge {
+        http_status: Option<u16>,
+        detail: String,
+    },
 
     #[error("平台限流（HTTP 429），需更换出口或稍后重试")]
     RateLimited,
@@ -74,8 +80,8 @@ impl ProtocolError {
 
     pub fn http_status(&self) -> Option<i64> {
         match self {
-            Self::InvalidCredentials { http_status }
-            | Self::CloudflareChallenge { http_status }
+            Self::InvalidCredentials { http_status, .. }
+            | Self::CloudflareChallenge { http_status, .. }
             | Self::PermissionDenied { http_status, .. }
             | Self::Other { http_status, .. } => http_status.map(i64::from),
             Self::RateLimited => Some(429),

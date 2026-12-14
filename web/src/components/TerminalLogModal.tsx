@@ -111,6 +111,7 @@ export function TerminalLogModal({
       withCloseButton={false}
       closeOnClickOutside={false}
       radius={12}
+      zIndex={400}
       styles={{
         content: {
           overflow: 'hidden',

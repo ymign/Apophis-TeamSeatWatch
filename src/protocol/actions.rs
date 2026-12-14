@@ -86,6 +86,7 @@ pub async fn send_workspace_invitation(
     if AccountHttp::is_cf_challenge(status, &headers, &body) {
         return Err(ProtocolError::CloudflareChallenge {
             http_status: Some(status),
+            detail: String::new(),
         });
     }
     if status == 401 {
@@ -213,6 +214,7 @@ async fn child_invite_stage(
     if AccountHttp::is_cf_challenge(status, &headers, &body) {
         return Err(ProtocolError::CloudflareChallenge {
             http_status: Some(status),
+            detail: String::new(),
         });
     }
     if status == 401 {
@@ -282,6 +284,7 @@ pub async fn grant_workspace_owner(
     if AccountHttp::is_cf_challenge(status, &headers, &body) {
         return Err(ProtocolError::CloudflareChallenge {
             http_status: Some(status),
+            detail: String::new(),
         });
     }
     if status == 401 {

@@ -64,7 +64,7 @@ export function ProgressTrailCell({
           </Badge>
         ) : null}
         {trail.length > 0 ? (
-          <Popover width={440} position="bottom-start" withArrow shadow="md">
+          <Popover width={440} position="bottom-start" withArrow shadow="md" zIndex={320}>
             <Popover.Target>
               <button type="button" className="tsw-trail-trigger">
                 {trail.length} 步 · 查看

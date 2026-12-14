@@ -97,7 +97,7 @@ pub async fn login_personal(
         &page_url,
     )
     .await
-    .map_err(|err| classify_credential_error(err))?;
+    .map_err(|err| classify_credential_error(err, "password"))?;
 
     let raw_continue_url = extract_continue_url(&pw_resp).ok_or_else(|| ProtocolError::Other {
         code: "password_continue_missing",
@@ -106,6 +106,11 @@ pub async fn login_personal(
     })?;
     // 兼容 OpenAI 返回的相对 continue_url（如 `/mfa-challenge/...` 或 `/workspace`）
     let continue_url = resolve_relative_url(OFFICIAL_AUTH_BASE, &raw_continue_url)?;
+    tracing::debug!(
+        email = %material.email,
+        continue_path = %Url::parse(&continue_url).map(|u| u.path().to_string()).unwrap_or_default(),
+        "password/verify succeeded"
+    );
 
     // 检查是否被导向手机验证
     if is_phone_verification_url(&continue_url) {
@@ -146,21 +151,62 @@ pub async fn login_personal(
             .filter(|s| !s.trim().is_empty())
             .ok_or(ProtocolError::NeedsTotp)?;
 
-        // 若距离当前 30 秒 TOTP 窗口切换不足 2 秒，短暂等待进入新窗口，避免网络往返跨窗失效
-        let mut unix_now = SystemTime::now()
+        // OpenAI 官方 MFA 协议要求：continue_url 中的 ID 是因子 ID，必须先访问 /mfa-challenge/{id}
+        // 并调用 /api/accounts/mfa/issue_challenge 签发本次挑战，然后再计算最新 TOTP 提交 verify。
+        let mfa_page_url = format!("{OFFICIAL_AUTH_BASE}/mfa-challenge/{challenge_id}");
+        let _ = raw_get(
+            http,
+            &mfa_page_url,
+            Some(&format!("{OFFICIAL_AUTH_BASE}/log-in/password")),
+            "text/html,application/xhtml+xml",
+        )
+        .await?;
+
+        let issue_payload = serde_json::json!({
+            "id": challenge_id,
+            "type": "totp",
+            "force_fresh_challenge": false,
+        });
+        let (_issue_body, issue_server_unix) = auth_json_request_with_date(
+            http,
+            http::Method::POST,
+            &format!("{OFFICIAL_AUTH_BASE}/api/accounts/mfa/issue_challenge"),
+            Some(issue_payload.to_string()),
+            "application/json",
+            &mfa_page_url,
+        )
+        .await?;
+
+        // 优先用 OpenAI 响应头 Date 校准服务器 UTC 时间（彻底免疫本机 Windows 时钟偏差）
+        let local_now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let rem = 30 - (unix_now % 30);
-        if rem <= 2 {
-            tokio::time::sleep(std::time::Duration::from_secs(rem) + std::time::Duration::from_millis(250)).await;
-            unix_now = SystemTime::now()
+        let clock_offset: i64 = issue_server_unix
+            .map(|srv| srv as i64 - local_now as i64)
+            .unwrap_or(0);
+        tracing::debug!(
+            email = %material.email,
+            clock_offset_sec = clock_offset,
+            "mfa/issue_challenge succeeded"
+        );
+        let mut synced_now = (local_now as i64 + clock_offset).max(0) as u64;
+
+        // 若距离当前 30 秒 TOTP 窗口切换不足 3 秒，短暂等待进入新窗口，避免网络往返跨窗失效
+        let rem = 30 - (synced_now % 30);
+        if rem <= 3 {
+            tokio::time::sleep(
+                std::time::Duration::from_secs(rem) + std::time::Duration::from_millis(300),
+            )
+            .await;
+            let local_after = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
+            synced_now = (local_after as i64 + clock_offset).max(0) as u64;
         }
 
-        let code = generate_totp(secret, unix_now).map_err(|msg| ProtocolError::Other {
+        let code = generate_totp(secret, synced_now).map_err(|msg| ProtocolError::Other {
             code: "invalid_totp_secret",
             http_status: None,
             message: msg,
@@ -178,14 +224,15 @@ pub async fn login_personal(
             &format!("{OFFICIAL_AUTH_BASE}/api/accounts/mfa/verify"),
             Some(mfa_payload.to_string()),
             "application/json",
-            &after_pw_url,
+            &mfa_page_url,
         )
         .await
-        .map_err(classify_credential_error)?;
+        .map_err(|err| classify_credential_error(err, "totp"))?;
 
+        after_pw_url = mfa_page_url.clone();
         if let Some(next_raw) = extract_continue_url(&mfa_resp) {
             let next_url = resolve_relative_url(OFFICIAL_AUTH_BASE, &next_raw)?;
-            let (landed_url, _) = follow_redirects(http, &next_url, &after_pw_url).await?;
+            let (landed_url, _) = follow_redirects(http, &next_url, &mfa_page_url).await?;
             after_pw_url = landed_url;
         }
     }
@@ -443,6 +490,7 @@ async fn raw_get(
     if AccountHttp::is_cf_challenge(status, &headers, &body) {
         return Err(ProtocolError::CloudflareChallenge {
             http_status: Some(status),
+            detail: String::new(),
         });
     }
     Ok((status, headers, body))
@@ -513,6 +561,19 @@ async fn auth_json_request(
     content_type: &str,
     referer: &str,
 ) -> Result<String, ProtocolError> {
+    let (text, _) =
+        auth_json_request_with_date(http, method, target, body, content_type, referer).await?;
+    Ok(text)
+}
+
+async fn auth_json_request_with_date(
+    http: &AccountHttp,
+    method: http::Method,
+    target: &str,
+    body: Option<String>,
+    content_type: &str,
+    referer: &str,
+) -> Result<(String, Option<u64>), ProtocolError> {
     let origin = if target.starts_with(OFFICIAL_CHAT_BASE) {
         OFFICIAL_CHAT_BASE
     } else {
@@ -525,7 +586,10 @@ async fn auth_json_request(
         .header("Accept", "application/json")
         .header("User-Agent", BROWSER_AUTH_UA)
         .header("Origin", origin)
-        .header("Referer", referer);
+        .header("Referer", referer)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty");
 
     if let Some(payload) = body {
         req = req.header("Content-Type", content_type).body(payload);
@@ -536,6 +600,11 @@ async fn auth_json_request(
     })?;
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
+    let server_unix = headers
+        .get("date")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| DateTime::parse_from_rfc2822(s).ok())
+        .map(|dt| dt.timestamp().max(0) as u64);
     let text = resp.text().await.map_err(|e| ProtocolError::Network {
         detail: e.to_string(),
     })?;
@@ -543,6 +612,7 @@ async fn auth_json_request(
     if AccountHttp::is_cf_challenge(status, &headers, &text) {
         return Err(ProtocolError::CloudflareChallenge {
             http_status: Some(status),
+            detail: String::new(),
         });
     }
 
@@ -554,18 +624,21 @@ async fn auth_json_request(
             .filter(|s| !s.is_empty())
         {
             let resolved = resolve_relative_url(target, loc)?;
-            return Ok(serde_json::json!({ "continue_url": resolved }).to_string());
+            return Ok((
+                serde_json::json!({ "continue_url": resolved }).to_string(),
+                server_unix,
+            ));
         }
     }
 
     if status == 429 {
         return Err(ProtocolError::RateLimited);
     }
-    if status == 401 {
-        return Err(ProtocolError::SessionExpired);
-    }
     if !(200..300).contains(&status) {
         let detail = extract_auth_error_hint(&text);
+        if status == 401 && detail.is_empty() {
+            return Err(ProtocolError::SessionExpired);
+        }
         let msg = if detail.is_empty() {
             format!("认证接口被拒绝 (HTTP {status})")
         } else {
@@ -577,7 +650,7 @@ async fn auth_json_request(
             message: msg,
         });
     }
-    Ok(text)
+    Ok((text, server_unix))
 }
 
 fn resolve_relative_url(base: &str, reference: &str) -> Result<String, ProtocolError> {
@@ -638,10 +711,17 @@ fn find_continue_url(val: &Value, depth: usize) -> Option<String> {
     }
 }
 
-fn classify_credential_error(err: ProtocolError) -> ProtocolError {
+fn classify_credential_error(err: ProtocolError, stage: &str) -> ProtocolError {
+    let is_totp = stage == "totp";
+    let base_prompt = if is_totp {
+        "2FA 验证码被平台拒绝，请核对并修正该账号 2FA 密钥"
+    } else {
+        "账号密码被平台拒绝，请核对并修正登录密码"
+    };
     match err {
         ProtocolError::SessionExpired => ProtocolError::InvalidCredentials {
             http_status: Some(401),
+            detail: format!("{base_prompt} (HTTP 401)"),
         },
         ProtocolError::Other {
             http_status: Some(status @ (400 | 401 | 403)),
@@ -649,40 +729,85 @@ fn classify_credential_error(err: ProtocolError) -> ProtocolError {
             ..
         } => {
             let lower = message.to_ascii_lowercase();
-            if status == 401
-                || lower.contains("invalid")
-                || lower.contains("wrong")
-                || lower.contains("incorrect")
-                || lower.contains("password")
-                || lower.contains("totp")
-                || lower.contains("mfa")
-                || lower.contains("code")
-            {
-                ProtocolError::InvalidCredentials {
+            let detail_suffix = format!(" ({message})");
+            // 明确属于账号密码或 TOTP 验证码错误的特征
+            let is_bad_cred = lower.contains("invalid_user_password")
+                || lower.contains("wrong_password")
+                || lower.contains("incorrect_password")
+                || lower.contains("invalid_credentials")
+                || lower.contains("invalid_password")
+                || lower.contains("invalid_totp")
+                || lower.contains("invalid_mfa")
+                || lower.contains("invalid_verification_code")
+                || lower.contains("wrong_code")
+                || lower.contains("expired_code")
+                || lower.contains("incorrect_code")
+                || (status != 403
+                    && (lower.contains("password") || lower.contains("totp") || lower.contains("mfa")));
+
+            if is_bad_cred {
+                return ProtocolError::InvalidCredentials {
                     http_status: Some(status),
-                }
-            } else {
-                err
+                    detail: format!("{base_prompt}{detail_suffix}"),
+                };
             }
+
+            // auth.openai.com 的 HTTP 403（如 Sentinel / IP 拦截 / 地区受限 / invalid_auth_step）属于可换线风控，不应误判为密码错误
+            if status == 403
+                || lower.contains("sentinel")
+                || lower.contains("unsupported_country")
+                || lower.contains("ip_blocked")
+                || lower.contains("forbidden")
+            {
+                return ProtocolError::CloudflareChallenge {
+                    http_status: Some(status),
+                    detail: detail_suffix,
+                };
+            }
+
+            if status == 401 {
+                return ProtocolError::InvalidCredentials {
+                    http_status: Some(401),
+                    detail: format!("{base_prompt}{detail_suffix}"),
+                };
+            }
+
+            err
         }
         other => other,
     }
 }
 
 fn extract_auth_error_hint(body: &str) -> String {
-    let Ok(val) = serde_json::from_str::<Value>(body) else {
-        return String::new();
-    };
-    val.pointer("/error/code")
-        .or_else(|| val.pointer("/error/message"))
-        .or_else(|| val.get("code"))
-        .or_else(|| val.get("message"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .chars()
-        .take(120)
-        .collect()
+    let trimmed = body.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let code = val
+            .pointer("/error/code")
+            .or_else(|| val.get("code"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let msg = val
+            .pointer("/error/message")
+            .or_else(|| val.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let combined = match (code.is_empty(), msg.is_empty()) {
+            (false, false) if code != msg => format!("{code}: {msg}"),
+            (false, _) => code.to_string(),
+            (_, false) => msg.to_string(),
+            _ => String::new(),
+        };
+        if !combined.is_empty() {
+            return combined.chars().take(180).collect();
+        }
+    }
+    // 非 JSON 响应（如纯文本或简化 HTML 错误）也截取前缀辅助诊断
+    if !trimmed.is_empty() && !trimmed.starts_with('<') {
+        return trimmed.chars().take(140).collect();
+    }
+    String::new()
 }
 
 /// 严格基于认证域路径判断是否落在 MFA 挑战页，避免把已登录成功的 chatgpt.com 页面 JS 里的 `mfa` 字符误判为需要 2FA。
@@ -759,10 +884,20 @@ mod tests {
             message: "认证接口被拒绝 (HTTP 400: invalid_user_password)".into(),
         };
         assert!(matches!(
-            classify_credential_error(err),
+            classify_credential_error(err, "password"),
             ProtocolError::InvalidCredentials {
-                http_status: Some(400)
+                http_status: Some(400),
+                ..
             }
         ));
+
+        let sentinel_403 = ProtocolError::Other {
+            code: "auth_api_rejected",
+            http_status: Some(403),
+            message: "认证接口被拒绝 (HTTP 403: invalid_sentinel_token)".into(),
+        };
+        let mapped_403 = classify_credential_error(sentinel_403, "password");
+        assert!(mapped_403.should_rotate_proxy());
+        assert!(mapped_403.to_string().contains("invalid_sentinel_token"));
     }
 }

@@ -114,6 +114,7 @@ export function TaskCenterDrawer({
       onClose={onClose}
       position="right"
       size={480}
+      zIndex={220}
       title={
         <Group gap={10}>
           <span className="tsw-studio-title-icon">

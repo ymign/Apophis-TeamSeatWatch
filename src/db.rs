@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS workspace_runs (
     mother_role TEXT,
     seat_limit INTEGER,
     seat_used INTEGER,
+    snapshot_json TEXT,
     target_count INTEGER NOT NULL DEFAULT 4,
     seat_mode TEXT NOT NULL DEFAULT 'cap',
     run_mode TEXT NOT NULL DEFAULT 'full',
@@ -268,6 +269,15 @@ impl Database {
                 .execute(&self.pool)
                 .await
                 .map_err(|e| format!("迁移 seat_mode 列失败: {e}"))?;
+        }
+        let has_snapshot_json = run_cols
+            .iter()
+            .any(|r| r.get::<String, _>("name") == "snapshot_json");
+        if !has_snapshot_json {
+            sqlx::query("ALTER TABLE workspace_runs ADD COLUMN snapshot_json TEXT")
+                .execute(&self.pool)
+                .await
+                .map_err(|e| format!("迁移 snapshot_json 列失败: {e}"))?;
         }
 
         Ok(())
@@ -604,8 +614,8 @@ impl Database {
             r#"
             SELECT
                 r.id AS run_id, r.mother_id, r.platform_workspace_id, r.workspace_name,
-                r.mother_role, r.seat_used, r.seat_limit, r.target_count, r.status,
-                r.error_code, r.error_msg,
+                r.mother_role, r.seat_used, r.seat_limit, r.snapshot_json, r.target_count, r.status,
+                r.error_code, r.error_msg, r.updated_at,
                 (SELECT COUNT(*) FROM workspace_run_children c WHERE c.run_id = r.id AND c.step = 'owner' AND c.status = 'succeeded') AS owner_count,
                 (SELECT COUNT(*) FROM workspace_run_children c WHERE c.run_id = r.id AND c.status != 'replaced' AND c.step IN ('invited', 'accepting', 'joined', 'owner')) AS invited_count,
                 (SELECT COUNT(*) FROM workspace_run_children c WHERE c.run_id = r.id AND c.status = 'failed') AS failed_count
@@ -628,6 +638,10 @@ impl Database {
             let role: String = wr
                 .get::<Option<String>, _>("mother_role")
                 .unwrap_or_else(|| "unknown".into());
+            let parsed_snap: Option<WorkspaceSnapshotCache> = wr
+                .get::<Option<String>, _>("snapshot_json")
+                .and_then(|raw| serde_json::from_str(&raw).ok());
+            let updated_at: String = wr.get("updated_at");
             ws_by_mother
                 .entry(mother_id)
                 .or_default()
@@ -638,6 +652,12 @@ impl Database {
                     role,
                     seat_used: wr.get("seat_used"),
                     seat_limit: wr.get("seat_limit"),
+                    pending_invites_count: parsed_snap.as_ref().map(|s| s.pending_invites_default),
+                    subscription_active: parsed_snap.as_ref().map(|s| s.subscription_active),
+                    synced_at: parsed_snap
+                        .as_ref()
+                        .map(|s| s.synced_at.clone())
+                        .or(Some(updated_at)),
                     owner_count: wr.get("owner_count"),
                     target_count: wr.get("target_count"),
                     invited_count: wr.get("invited_count"),
@@ -1769,6 +1789,22 @@ impl Database {
         Ok(())
     }
 
+    /// 持久化完整空间成员与席位快照 JSON，使已发现空间的母号无需重新同步即可直接查看全部空间信息。
+    pub async fn save_run_snapshot(
+        &self,
+        run_id: &str,
+        snapshot: &WorkspaceSnapshotCache,
+    ) -> AppResult<()> {
+        let json = serde_json::to_string(snapshot).map_err(|e| AppError::internal(e.to_string()))?;
+        sqlx::query("UPDATE workspace_runs SET snapshot_json = ?, updated_at = ? WHERE id = ?")
+            .bind(&json)
+            .bind(now_iso())
+            .bind(run_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// 当单个母号发现多个可管理空间时，为第 2 个及以后的空间创建独立流水线记录，并自动归入父任务所属活跃批次。
     #[allow(clippy::too_many_arguments)]
     pub async fn create_sibling_workspace_run(
@@ -2040,6 +2076,9 @@ impl Database {
                 .count();
             let owner_count = children.iter().filter(|c| c.step == "owner").count();
             let failed_count = children.iter().filter(|c| c.status == "failed").count();
+            let snapshot: Option<WorkspaceSnapshotCache> = r
+                .get::<Option<String>, _>("snapshot_json")
+                .and_then(|raw| serde_json::from_str(&raw).ok());
 
             result.push(WorkspaceRunView {
                 id,
@@ -2065,6 +2104,7 @@ impl Database {
                 joined_count,
                 owner_count,
                 failed_count,
+                snapshot,
                 children,
             });
         }
@@ -2878,16 +2918,19 @@ impl Database {
         let mut run_map: HashMap<String, WorkspaceRunView> =
             all_runs.into_iter().map(|r| (r.id.clone(), r)).collect();
 
-        // 批量读取该批次内相关 run 的步骤轨迹（按时间正序）
+        // 仅拉取本批次启动时间之后的执行步骤轨迹（避免把几小时前的老日志混入本轮浮层；历史全量日志仍可在终端日志弹窗查看）
+        let batch_created_at: String = b.get("created_at");
         let log_rows = sqlx::query(
             r#"
             SELECT l.run_id, l.stage, l.level, l.message, l.proxy_tag, l.duration_ms, l.created_at
             FROM execution_logs l
             WHERE l.run_id IN (SELECT run_id FROM batch_task_items WHERE batch_id = ?)
+              AND l.created_at >= ?
             ORDER BY l.id ASC
             "#,
         )
         .bind(batch_id)
+        .bind(&batch_created_at)
         .fetch_all(&self.pool)
         .await?;
 

@@ -8,9 +8,12 @@ use std::time::{Duration, Instant};
 use futures::stream::{self, StreamExt};
 use tokio::sync::{Notify, broadcast};
 
-use crate::db::Database;
+use crate::db::{Database, now_iso};
 use crate::error::{AppError, AppResult};
-use crate::models::{AccountMaterial, AppSettings, SseEvent, StoredPersonalSession, WorkspaceRunView};
+use crate::models::{
+    AccountMaterial, AppSettings, SseEvent, StoredPersonalSession, WorkspaceMemberSummary,
+    WorkspaceRunView, WorkspaceSnapshotCache,
+};
 use crate::protocol::{
     AccountHttp, ProtocolError,
     actions::{accept_workspace_invitation, grant_workspace_owner, send_workspace_invitation},
@@ -280,7 +283,7 @@ impl PipelineEngine {
             .await;
         self.broadcast_run(run_id);
 
-        let (mother_lease, mother_http, mother_session) = match self
+        let (mut mother_lease, mut mother_http, mut mother_session) = match self
             .acquire_mother_authenticated_session(run_id, &mother_material, &settings)
             .await
         {
@@ -299,7 +302,7 @@ impl PipelineEngine {
             }
         };
 
-        let proxy_tag = mother_lease.display_tag.clone();
+        let mut proxy_tag = mother_lease.display_tag.clone();
 
         // ====== 步骤 2：发现空间 & 换取空间 Token & 核对 Owner 与剩余空位 ======
         let _ = self
@@ -312,7 +315,7 @@ impl PipelineEngine {
             .await;
         self.broadcast_run(run_id);
 
-        let (workspace_id, workspace_name, access, snapshot) = match self
+        let first_discover = self
             .resolve_target_workspace(
                 run_id,
                 &run,
@@ -322,8 +325,94 @@ impl PipelineEngine {
                 &proxy_tag,
                 &settings,
             )
-            .await
-        {
+            .await;
+
+        // 若复用缓存 Session 但在发现/读取空间快照时收到 401/session_expired，清除旧缓存并重新走完整的「按需 Sticky 代理 + 账密/2FA 登录 + 风控自动换线重试」链路
+        let final_discover = match first_discover {
+            Err((ref code, ref msg))
+                if matches!(
+                    code.as_str(),
+                    "session_expired" | "workspace_token_missing" | "workspace_exchange_failed"
+                ) =>
+            {
+                let _ = self.db.clear_mother_session(&mother_id).await;
+                self.emit_log(
+                    Some(run_id),
+                    Some(&mother_id),
+                    Some(mother_email.clone()),
+                    None,
+                    None,
+                    "mother",
+                    "login",
+                    "warn",
+                    Some(&proxy_tag),
+                    Some(401),
+                    None,
+                    Some(code),
+                    format!(
+                        "缓存会话在空间校验阶段失效（{msg}），已清除旧缓存，正在切换全新 Sticky 代理并用账密 + 2FA 自动重登..."
+                    ),
+                )
+                .await;
+
+                // 先释放旧租约再重新申请完整认证会话（内置风控自动换线重试）
+                drop(mother_lease);
+                match self
+                    .acquire_mother_authenticated_session(run_id, &mother_material, &settings)
+                    .await
+                {
+                    Ok((fresh_lease, fresh_http, fresh_session)) => {
+                        proxy_tag = fresh_lease.display_tag.clone();
+                        mother_lease = fresh_lease;
+                        mother_http = fresh_http;
+                        mother_session = fresh_session;
+                        let _ = self
+                            .db
+                            .update_run_progress(
+                                run_id,
+                                "discover",
+                                "running",
+                                Some(&proxy_tag),
+                                None,
+                                None,
+                                false,
+                            )
+                            .await;
+                        self.broadcast_run(run_id);
+                        self.resolve_target_workspace(
+                            run_id,
+                            &run,
+                            &mother_material,
+                            &mother_http,
+                            &mother_session,
+                            &proxy_tag,
+                            &settings,
+                        )
+                        .await
+                    }
+                    Err((relogin_code, relogin_msg)) => {
+                        let _ = self
+                            .db
+                            .update_run_progress(
+                                run_id,
+                                "login",
+                                "failed",
+                                None,
+                                Some(&relogin_code),
+                                Some(&relogin_msg),
+                                true,
+                            )
+                            .await;
+                        self.sync_mother_aggregate_status(&mother_id).await;
+                        self.broadcast_run(run_id);
+                        return;
+                    }
+                }
+            }
+            other => other,
+        };
+
+        let (workspace_id, workspace_name, access, snapshot) = match final_discover {
             Ok(Some(v)) => v,
             Ok(None) => {
                 // 非 Owner / 无空间 / 满席（已在内部标记为 skipped）
@@ -350,8 +439,11 @@ impl PipelineEngine {
             }
         };
 
-        // 如果本次是「仅批量发现空间」模式，到此圆满结束
+        // 如果本次是「仅批量发现空间 / 同步最新空间信息」模式，到此圆满结束
         if run.run_mode == "discover_only" {
+            let bound = self.db.list_run_children(run_id).await.unwrap_or_default();
+            let all_bound_owners = !bound.is_empty() && bound.iter().all(|c| c.step == "owner");
+            let keep_completed = all_bound_owners && snapshot.remaining_default_seats <= 0;
             self.emit_log(
                 Some(run_id),
                 Some(&mother_id),
@@ -366,14 +458,27 @@ impl PipelineEngine {
                 None,
                 None,
                 format!(
-                    "仅发现模式完成：空间「{}」，总席位 {}，剩余可用空位 {}",
-                    workspace_name, snapshot.seat_limit, snapshot.remaining_default_seats
+                    "空间同步完成：「{}」，成员 {} 人，席位 {}/{}，待接受 {}，剩余可用空位 {}",
+                    workspace_name,
+                    snapshot.members.len(),
+                    snapshot.seat_used,
+                    snapshot.seat_limit,
+                    snapshot.pending_invites_default,
+                    snapshot.remaining_default_seats
                 ),
             )
             .await;
             let _ = self
                 .db
-                .update_run_progress(run_id, "discover", "discovered", None, None, None, true)
+                .update_run_progress(
+                    run_id,
+                    if keep_completed { "done" } else { "discover" },
+                    if keep_completed { "completed" } else { "discovered" },
+                    None,
+                    None,
+                    None,
+                    true,
+                )
                 .await;
             self.sync_mother_aggregate_status(&mother_id).await;
             self.broadcast_run(run_id);
@@ -880,6 +985,10 @@ impl PipelineEngine {
                     total_cnt as i64,
                 )
                 .await;
+            let _ = self
+                .db
+                .save_run_snapshot(run_id, &to_snapshot_cache(&latest_snap))
+                .await;
         }
 
         let (final_step, final_status, final_code, final_msg) = if total_cnt > 0 && owner_cnt == total_cnt {
@@ -940,6 +1049,7 @@ impl PipelineEngine {
 
         self.sync_mother_aggregate_status(&mother_id).await;
         self.broadcast_run(run_id);
+        drop(mother_lease);
     }
 
     /// 获取已登录的母号会话与专属 Sticky 代理链路（遇 CF 盾 / 超时自动换全新 Sticky IP 重试）。
@@ -1252,13 +1362,53 @@ impl PipelineEngine {
         };
 
         // 换取空间 Token 并读取实时成员、席位与邀请快照
-        let access = exchange_workspace_token(http, session, &ws_id)
-            .await
-            .map_err(|err| (err.code().to_string(), err.to_string()))?;
+        let access = match exchange_workspace_token(http, session, &ws_id).await {
+            Ok(a) => a,
+            Err(err) => {
+                let msg = err.to_string();
+                self.emit_log(
+                    Some(run_id),
+                    Some(&material.id),
+                    Some(material.email.clone()),
+                    None,
+                    None,
+                    "mother",
+                    "discover",
+                    "error",
+                    Some(proxy_tag),
+                    err.http_status(),
+                    Some(started.elapsed().as_millis() as i64),
+                    Some(err.code()),
+                    format!("换取空间「{ws_name}」Token 失败: {msg}"),
+                )
+                .await;
+                return Err((err.code().to_string(), msg));
+            }
+        };
 
-        let snapshot = read_workspace_snapshot(http, &access)
-            .await
-            .map_err(|err| (err.code().to_string(), err.to_string()))?;
+        let snapshot = match read_workspace_snapshot(http, &access).await {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = err.to_string();
+                self.emit_log(
+                    Some(run_id),
+                    Some(&material.id),
+                    Some(material.email.clone()),
+                    None,
+                    None,
+                    "mother",
+                    "discover",
+                    "error",
+                    Some(proxy_tag),
+                    err.http_status(),
+                    Some(started.elapsed().as_millis() as i64),
+                    Some(err.code()),
+                    format!("读取空间「{ws_name}」成员与席位快照失败: {msg}"),
+                )
+                .await;
+                return Err((err.code().to_string(), msg));
+            }
+        };
 
         let confirmed_role = snapshot.member_role_for_email(&material.email);
         let preserved_target = if run.target_count > 0 {
@@ -1277,6 +1427,10 @@ impl PipelineEngine {
                 Some(snapshot.seat_used),
                 preserved_target,
             )
+            .await;
+        let _ = self
+            .db
+            .save_run_snapshot(run_id, &to_snapshot_cache(&snapshot))
             .await;
 
         if confirmed_role != "owner" {
@@ -1892,5 +2046,36 @@ impl PipelineEngine {
         {
             let _ = self.events.send(SseEvent::LogAppended(entry));
         }
+    }
+}
+
+fn to_snapshot_cache(snap: &crate::protocol::workspace::WorkspaceSnapshot) -> WorkspaceSnapshotCache {
+    WorkspaceSnapshotCache {
+        synced_at: now_iso(),
+        subscription_active: snap.subscription_active,
+        seat_limit: snap.seat_limit,
+        seat_used: snap.seat_used,
+        pending_invites_default: snap.pending_invites_default,
+        remaining_default_seats: snap.remaining_default_seats,
+        members: snap
+            .members
+            .iter()
+            .map(|m| WorkspaceMemberSummary {
+                email: m.email.clone(),
+                role: m.role.clone(),
+                seat_type: m.seat_type.clone(),
+                status: m.status.clone(),
+            })
+            .collect(),
+        invites: snap
+            .invites
+            .iter()
+            .map(|i| WorkspaceMemberSummary {
+                email: i.email.clone(),
+                role: i.role.clone(),
+                seat_type: i.seat_type.clone(),
+                status: i.status.clone(),
+            })
+            .collect(),
     }
 }

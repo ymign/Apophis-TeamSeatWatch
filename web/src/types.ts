@@ -76,6 +76,24 @@ export type RunStatus = 'queued' | 'running' | 'completed' | 'partial' | 'failed
 export type ChildStep = 'assigned' | 'invited' | 'accepting' | 'joined' | 'owner';
 export type ChildRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'replaced';
 
+export interface WorkspaceMemberSummary {
+  email: string;
+  role: string;
+  seatType: string;
+  status: string;
+}
+
+export interface WorkspaceSnapshotCache {
+  syncedAt: string;
+  subscriptionActive: boolean;
+  seatLimit: number;
+  seatUsed: number;
+  pendingInvitesDefault: number;
+  remainingDefaultSeats: number;
+  members: WorkspaceMemberSummary[];
+  invites: WorkspaceMemberSummary[];
+}
+
 export interface MotherWorkspaceSummary {
   runId: string;
   platformWorkspaceId: string;
@@ -83,6 +101,9 @@ export interface MotherWorkspaceSummary {
   role: string;
   seatUsed?: number | null;
   seatLimit?: number | null;
+  pendingInvitesCount?: number | null;
+  subscriptionActive?: boolean | null;
+  syncedAt?: string | null;
   ownerCount: number;
   targetCount: number;
   invitedCount: number;
@@ -167,6 +188,7 @@ export interface WorkspaceRunView {
   joinedCount: number;
   ownerCount: number;
   failedCount: number;
+  snapshot?: WorkspaceSnapshotCache | null;
   children: WorkspaceRunChildView[];
 }
 

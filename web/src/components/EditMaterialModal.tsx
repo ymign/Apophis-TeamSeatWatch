@@ -67,6 +67,7 @@ export function EditMaterialModal({
       }}
       title={`修正${target?.kind === 'mother' ? '母号' : '子号'}资料`}
       centered
+      zIndex={340}
     >
       <Stack gap="md">
         <Text size="sm" ff="monospace" fw={600}>

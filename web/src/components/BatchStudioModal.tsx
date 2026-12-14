@@ -469,6 +469,7 @@ export function BatchStudioModal({
       withCloseButton={false}
       closeOnClickOutside={false}
       radius={12}
+      zIndex={260}
       styles={{
         content: {
           height: 'min(86vh, 820px)',

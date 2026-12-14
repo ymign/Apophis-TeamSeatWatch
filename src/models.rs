@@ -154,6 +154,30 @@ pub struct ActiveProxyLeaseView {
     pub expires_at: Option<String>,
 }
 
+/// 空间内单个成员或待接受邀请的持久化摘要（供已发现空间免同步直接查看）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceMemberSummary {
+    pub email: String,
+    pub role: String,
+    pub seat_type: String,
+    pub status: String,
+}
+
+/// 持久化在 SQLite 中的完整空间快照（无敏感凭据），已发现空间可直接秒开查看，无需重新联网同步。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSnapshotCache {
+    pub synced_at: String,
+    pub subscription_active: bool,
+    pub seat_limit: i64,
+    pub seat_used: i64,
+    pub pending_invites_default: i64,
+    pub remaining_default_seats: i64,
+    pub members: Vec<WorkspaceMemberSummary>,
+    pub invites: Vec<WorkspaceMemberSummary>,
+}
+
 /// 母号名下单个已发现空间的精简信息（直接展示在母号管理页）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -164,6 +188,9 @@ pub struct MotherWorkspaceSummary {
     pub role: String,
     pub seat_used: Option<i64>,
     pub seat_limit: Option<i64>,
+    pub pending_invites_count: Option<i64>,
+    pub subscription_active: Option<bool>,
+    pub synced_at: Option<String>,
     pub owner_count: i64,
     pub target_count: i64,
     pub invited_count: i64,
@@ -271,6 +298,7 @@ pub struct WorkspaceRunView {
     pub joined_count: usize,
     pub owner_count: usize,
     pub failed_count: usize,
+    pub snapshot: Option<WorkspaceSnapshotCache>,
     pub children: Vec<WorkspaceRunChildView>,
 }
 

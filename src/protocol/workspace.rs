@@ -122,6 +122,7 @@ pub async fn discover_workspaces(
     if AccountHttp::is_cf_challenge(status, &headers, &body) {
         return Err(ProtocolError::CloudflareChallenge {
             http_status: Some(status),
+            detail: String::new(),
         });
     }
     if status == 401 {
@@ -308,6 +309,7 @@ pub async fn exchange_workspace_token(
     if AccountHttp::is_cf_challenge(status, &headers, &body) {
         return Err(ProtocolError::CloudflareChallenge {
             http_status: Some(status),
+            detail: String::new(),
         });
     }
     if status == 401 {
@@ -653,6 +655,7 @@ async fn workspace_get(
     if AccountHttp::is_cf_challenge(status, &headers, &body) {
         return Err(ProtocolError::CloudflareChallenge {
             http_status: Some(status),
+            detail: String::new(),
         });
     }
     if status == 401 {

@@ -715,27 +715,38 @@ export function MothersPage({
                               const rem = workspaceRemainingSeats(ws);
                               const isOwner = ws.role === 'owner';
                               return (
-                                <div key={ws.runId} className="tsw-ws-row">
-                                  <span className="tsw-ws-name" title={ws.name}>
-                                    {ws.name}
-                                  </span>
-                                  <Badge
-                                    size="xs"
-                                    variant="light"
-                                    color={isOwner ? 'teal' : 'gray'}
+                                <Tooltip
+                                  key={ws.runId}
+                                  label="点击直接查看已保存的空间详情、席位与成员列表（无需重新同步）"
+                                  withArrow
+                                  openDelay={250}
+                                >
+                                  <button
+                                    type="button"
+                                    className="tsw-ws-row-btn"
+                                    onClick={() => onOpenDetail(m)}
                                   >
-                                    {isOwner ? 'Owner' : ws.role}
-                                  </Badge>
-                                  {ws.seatLimit != null && ws.seatUsed != null ? (
-                                    <span
-                                      className="tsw-ws-seat-pill"
-                                      data-available={rem && rem > 0 ? 'true' : undefined}
-                                    >
-                                      {ws.seatUsed}/{ws.seatLimit}
-                                      {rem != null ? (rem > 0 ? ` · 余 ${rem}` : ' · 已满') : ''}
+                                    <span className="tsw-ws-name" title={ws.name}>
+                                      {ws.name}
                                     </span>
-                                  ) : null}
-                                </div>
+                                    <Badge
+                                      size="xs"
+                                      variant="light"
+                                      color={isOwner ? 'teal' : 'gray'}
+                                    >
+                                      {isOwner ? 'Owner' : ws.role}
+                                    </Badge>
+                                    {ws.seatLimit != null && ws.seatUsed != null ? (
+                                      <span
+                                        className="tsw-ws-seat-pill"
+                                        data-available={rem && rem > 0 ? 'true' : undefined}
+                                      >
+                                        {ws.seatUsed}/{ws.seatLimit}
+                                        {rem != null ? (rem > 0 ? ` · 余 ${rem}` : ' · 已满') : ''}
+                                      </span>
+                                    ) : null}
+                                  </button>
+                                </Tooltip>
                               );
                             })}
                           </div>
@@ -810,16 +821,41 @@ export function MothersPage({
 
                       <Table.Td>
                         <Group gap={4} justify="flex-end" wrap="nowrap">
-                          <Tooltip label="在发现空间 Studio 中扫描该母号最新空间与席位">
-                            <Button
-                              variant="subtle"
-                              color="cyan"
-                              size="compact-xs"
-                              onClick={() => onOpenStudio('discover', [m.id])}
-                            >
-                              发现
-                            </Button>
-                          </Tooltip>
+                          {m.workspaces && m.workspaces.length > 0 ? (
+                            <>
+                              <Tooltip label="直接查看已保存的空间详情、席位与成员表（无需联网）">
+                                <Button
+                                  variant="light"
+                                  color="cyan"
+                                  size="compact-xs"
+                                  onClick={() => onOpenDetail(m)}
+                                >
+                                  空间
+                                </Button>
+                              </Tooltip>
+                              <Tooltip label="联网重新扫描该母号最新空间与席位">
+                                <Button
+                                  variant="subtle"
+                                  color="cyan"
+                                  size="compact-xs"
+                                  onClick={() => onOpenStudio('discover', [m.id])}
+                                >
+                                  同步
+                                </Button>
+                              </Tooltip>
+                            </>
+                          ) : (
+                            <Tooltip label="在发现空间 Studio 中扫描该母号空间与席位">
+                              <Button
+                                variant="subtle"
+                                color="cyan"
+                                size="compact-xs"
+                                onClick={() => onOpenStudio('discover', [m.id])}
+                              >
+                                发现
+                              </Button>
+                            </Tooltip>
+                          )}
                           <Tooltip label="在邀请设 Owner Studio 中对该母号执行邀请与赋权">
                             <Button
                               variant="light"
@@ -830,14 +866,6 @@ export function MothersPage({
                               邀请
                             </Button>
                           </Tooltip>
-                          <Button
-                            variant="subtle"
-                            color="gray"
-                            size="compact-xs"
-                            onClick={() => onOpenDetail(m)}
-                          >
-                            明细
-                          </Button>
                           <Button
                             variant="subtle"
                             color="gray"
