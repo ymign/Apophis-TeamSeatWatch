@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -59,6 +60,14 @@ pub struct PickupSession {
 
 impl PickupSession {
     pub fn new(account_email: &str, raw_pickup_url: &str) -> Result<Self, ProtocolError> {
+        Self::new_with_proxy(account_email, raw_pickup_url, None)
+    }
+
+    pub fn new_with_proxy(
+        account_email: &str,
+        raw_pickup_url: &str,
+        sys_proxy_url: Option<String>,
+    ) -> Result<Self, ProtocolError> {
         let normalized = normalize_pickup_url(raw_pickup_url).map_err(|msg| ProtocolError::Other {
             code: "invalid_pickup_url",
             http_status: None,
@@ -72,21 +81,27 @@ impl PickupSession {
         let host_label = parsed.host_str().unwrap_or("pickup").to_ascii_lowercase();
         let adapter = detect_adapter(&parsed, account_email);
 
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .emulation(
                 Emulation::builder()
                     .profile(Profile::Chrome142)
                     .platform(Platform::Windows)
                     .build(),
             )
+            // 强制 IPv4 栈，防止 Windows + V4 TUN 场景下取件域名因 IPv6 黑洞卡死
+            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
             .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| ProtocolError::Other {
-                code: "pickup_client_failed",
-                http_status: None,
-                message: format!("初始化取件客户端失败: {e}"),
-            })?;
+            .timeout(Duration::from_secs(15));
+        if let Some(sys_proxy) = sys_proxy_url {
+            if let Ok(proxy) = wreq::Proxy::all(&sys_proxy) {
+                builder = builder.proxy(proxy);
+            }
+        }
+        let client = builder.build().map_err(|e| ProtocolError::Other {
+            code: "pickup_client_failed",
+            http_status: None,
+            message: format!("初始化取件客户端失败: {e}"),
+        })?;
 
         Ok(Self {
             client,

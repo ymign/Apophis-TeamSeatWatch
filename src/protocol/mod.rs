@@ -35,6 +35,8 @@ pub fn sanitize_network_error(raw: &str) -> String {
     let lower = cleaned.to_ascii_lowercase();
     let zh_hint = if lower.contains("proxyconnect") || lower.contains("proxy connect") {
         Some("代理网关握手失败")
+    } else if lower.contains("client error (connect)") {
+        Some("TCP 连接建立超时或被阻断（常见于本地 DNS 污染或 IPv6 漏网）")
     } else if lower.contains("timed out") || lower.contains("timeout") {
         Some("连接或读取超时")
     } else if lower.contains("dns") || lower.contains("failed to lookup") {

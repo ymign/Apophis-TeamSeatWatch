@@ -55,7 +55,8 @@ pub async fn login_personal(
     // 若账号配置了取件 URL，提前建立取件会话并拍摄基线快照（记录发码前的旧信指纹）
     let mut pickup = match material.pickup_url.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(url) => {
-            let mut session = PickupSession::new(&material.email, url)?;
+            let sys_proxy = crate::proxy::probe_system_proxy_candidate().await;
+            let mut session = PickupSession::new_with_proxy(&material.email, url, sys_proxy)?;
             session.snapshot_baseline().await;
             Some(session)
         }

@@ -35,6 +35,7 @@ const SG_GATEWAY_COUNTRIES: &[&str] = &[
 const HOT_COUNTRIES: &[&str] = &["US", "DE", "GB", "CA", "JP", "SG", "IN", "VN", "BR", "NL"];
 
 const IPV4_CACHE_TTL: Duration = Duration::from_secs(60);
+const SYS_PROXY_CACHE_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 struct ActiveLeaseRecord {
@@ -59,6 +60,8 @@ struct RegistryState {
     static_cursor: usize,
     /// Windows 双栈 DNS 防护：仅缓存网关 IPv4（60 秒），彻底消除 IPv6 AAAA 解析卡 11 秒导致的 ProxyConnect 超时。
     ipv4_cache: HashMap<(String, u16), (Ipv4Addr, Instant)>,
+    /// 本机系统代理（如 v2rayN 127.0.0.1:10808）短缓存（15 秒），避免直连模式遭遇本地 DNS 污染（如 69.63.184.30）或 IPv6 黑洞。
+    sys_proxy_cache: Option<(Option<String>, Instant)>,
 }
 
 /// 母子分流按需 Sticky 代理引擎（原生移植 yhm-gpt--register 动态代理规则）：
@@ -107,6 +110,8 @@ impl StickyLease {
             )
             .cookie_provider(jar)
             .redirect(Policy::none())
+            // 强制绑定 IPv4 栈：防止 Windows + v2rayN「V4-绕过大陆」TUN 下解析到 IPv6 AAAA 地址时触发 12 秒 TCP Connect 黑洞超时
+            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
             .connect_timeout(Duration::from_secs(12))
             .timeout(timeout);
 
@@ -452,7 +457,10 @@ impl ProxyManager {
         if testing_mother {
             match public.mother_mode.as_str() {
                 "direct" => {
-                    return Ok(self.probe_and_format("direct", None, "母号直连(TUN)", started).await);
+                    let (sys_proxy, tag) = self.resolve_direct_route("母号").await;
+                    return Ok(self
+                        .probe_and_format("direct", sys_proxy.as_deref(), &tag, started)
+                        .await);
                 }
                 "local_proxy" => {
                     let (pinned, _) = self.pin_gateway_ipv4(&public.mother_local_proxy).await;
@@ -465,7 +473,10 @@ impl ProxyManager {
         }
 
         if public.mode == "direct" {
-            return Ok(self.probe_and_format("direct", None, "直连(TUN)", started).await);
+            let (sys_proxy, tag) = self.resolve_direct_route("子号").await;
+            return Ok(self
+                .probe_and_format("direct", sys_proxy.as_deref(), &tag, started)
+                .await);
         }
 
         let (proxy_url, session_tag) = generate_candidate_url(&public, &secret, 0)?;
@@ -499,7 +510,9 @@ impl ProxyManager {
                     public_ip_masked: Some(mask_ip(&ip)),
                     latency_ms: started.elapsed().as_millis() as i64,
                     message: if proxy_url.is_none() {
-                        "本机直连 / v2rayN TUN 通道畅通".into()
+                        "本机直连 / v2rayN TUN (IPv4) 通道畅通".into()
+                    } else if mode == "direct" {
+                        format!("已自动识别系统代理（{session_tag}），远程 DNS 通道畅通")
                     } else {
                         "代理通道测通成功".into()
                     },
@@ -534,16 +547,18 @@ impl ProxyManager {
 
         let lease_id = Uuid::new_v4().to_string();
 
-        // 1. 母号通道分流（默认直连 TUN，可选本机端口或复用子号动态代理）
+        // 1. 母号通道分流（默认本机直连/v2rayN：若本机系统代理如 127.0.0.1:10808 已开启则优先走远程 DNS 防污染，否则走纯 IPv4 TUN）
         if owner_kind == "mother" {
             match public.mother_mode.as_str() {
                 "direct" => {
+                    let (sys_proxy, tag) = self.resolve_direct_route("母号").await;
                     return Ok(self.register_direct_lease(
                         lease_id,
                         owner_kind,
                         account_email,
                         run_id,
-                        "母号直连(TUN)",
+                        sys_proxy,
+                        &tag,
                     ));
                 }
                 "local_proxy" => {
@@ -586,12 +601,14 @@ impl ProxyManager {
 
         // 2. 子号通道（或母号显式选择复用子号代理）
         if public.mode == "direct" {
+            let (sys_proxy, tag) = self.resolve_direct_route("本机").await;
             return Ok(self.register_direct_lease(
                 lease_id,
                 owner_kind,
                 account_email,
                 run_id,
-                "本机直连(TUN)",
+                sys_proxy,
+                &tag,
             ));
         }
 
@@ -673,22 +690,69 @@ impl ProxyManager {
         })
     }
 
+    /// 解析「本机直连 / v2rayN TUN」模式下的最佳出站路径：
+    /// - 若系统已开启本机代理（如 v2rayN 默认配置的 127.0.0.1:10808）且端口实测可达，自动走该本机代理，
+    ///   由代理核心做远程 DNS 解析，彻底免疫本地 DNS 污染（如 69.63.184.30）与 IPv6 TUN 漏网 12 秒超时；
+    /// - 否则使用强制 IPv4 直连（适配纯 TUN 无系统代理场景）。
+    async fn resolve_direct_route(&self, role_prefix: &str) -> (Option<String>, String) {
+        if let Some(sys_url) = self.detect_active_system_proxy().await {
+            let host_port = Url::parse(&sys_url)
+                .ok()
+                .and_then(|u| Some(format!("{}:{}", u.host_str()?, u.port()?)))
+                .unwrap_or_else(|| "sys-proxy".into());
+            return (
+                Some(sys_url),
+                format!("{role_prefix}系统代理({host_port})"),
+            );
+        }
+        (None, format!("{role_prefix}直连(TUN·IPv4)"))
+    }
+
+    async fn detect_active_system_proxy(&self) -> Option<String> {
+        // 先读 15 秒内存缓存，避免高频调用注册表/端口探测
+        if let Some(cached) = {
+            let guard = self.state.lock().unwrap();
+            guard
+                .sys_proxy_cache
+                .as_ref()
+                .filter(|(_, exp)| *exp > Instant::now())
+                .map(|(v, _)| v.clone())
+        } {
+            return cached;
+        }
+
+        let detected = probe_system_proxy_candidate().await;
+        self.state.lock().unwrap().sys_proxy_cache =
+            Some((detected.clone(), Instant::now() + SYS_PROXY_CACHE_TTL));
+        detected
+    }
+
     fn register_direct_lease(
         &self,
         lease_id: String,
         owner_kind: &str,
         account_email: &str,
         run_id: Option<&str>,
+        sys_proxy_url: Option<String>,
         display_tag: &str,
     ) -> StickyLease {
+        let exit_fp = if sys_proxy_url.is_some() {
+            "sys-proxy"
+        } else {
+            "local-tun-v4"
+        };
         let record = ActiveLeaseRecord {
             lease_id: lease_id.clone(),
             owner_kind: owner_kind.to_string(),
             account_email: account_email.to_string(),
             run_id: run_id.map(str::to_string),
             mode: "direct".to_string(),
-            session_tag: "direct".to_string(),
-            exit_fingerprint: "local-tun".to_string(),
+            session_tag: if sys_proxy_url.is_some() {
+                "sys-proxy".to_string()
+            } else {
+                "direct-v4".to_string()
+            },
+            exit_fingerprint: exit_fp.to_string(),
             raw_fingerprint: String::new(),
             static_url: None,
             started_at: now_iso(),
@@ -701,9 +765,13 @@ impl ProxyManager {
             manager: self.clone(),
             lease_id,
             mode: "direct".into(),
-            proxy_url: None,
-            session_tag: "direct".into(),
-            exit_fingerprint: "local-tun".into(),
+            proxy_url: sys_proxy_url,
+            session_tag: if exit_fp == "sys-proxy" {
+                "sys-proxy".into()
+            } else {
+                "direct-v4".into()
+            },
+            exit_fingerprint: exit_fp.into(),
             display_tag: display_tag.to_string(),
             expires_at: None,
         }
@@ -1109,6 +1177,7 @@ fn validate_proxy_url(raw: &str) -> AppResult<()> {
 async fn probe_public_ip(proxy_url: Option<&str>) -> Result<String, String> {
     let mut builder = Client::builder()
         .redirect(Policy::none())
+        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(8));
 
@@ -1164,6 +1233,120 @@ async fn probe_public_ip(proxy_url: Option<&str>) -> Result<String, String> {
         }
     }
     Err(last_err)
+}
+
+/// 探测当前操作系统是否已启用且可达的本机系统代理（如 v2rayN 自动配置的 `127.0.0.1:10808`）。
+/// 只有当代理地址有效且 200ms 内 TCP 握手成功时才采用，否则平滑回退纯 IPv4 TUN 直连。
+pub(crate) async fn probe_system_proxy_candidate() -> Option<String> {
+    let raw = read_env_proxy().or_else(read_windows_system_proxy)?;
+    let norm = normalize_proxy_url(&raw);
+    let mut parsed = Url::parse(&norm).ok()?;
+    let host = parsed.host_str()?.to_string();
+    let port = parsed.port()?;
+    // 仅自动接管本机回环代理（避免误连不可达的企业远程代理）
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return None;
+    }
+    let connect_host = if host == "localhost" || host == "::1" {
+        "127.0.0.1"
+    } else {
+        host.as_str()
+    };
+    let ok = tokio::time::timeout(
+        Duration::from_millis(250),
+        tokio::net::TcpStream::connect((connect_host, port)),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok());
+
+    if ok {
+        let _ = parsed.set_ip_host(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        Some(parsed.to_string())
+    } else {
+        None
+    }
+}
+
+fn read_env_proxy() -> Option<String> {
+    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(val) = std::env::var(key) {
+            let t = val.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn read_windows_system_proxy() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let output = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut enabled = false;
+    let mut server: Option<String> = None;
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 3 {
+            if parts[0].eq_ignore_ascii_case("ProxyEnable") {
+                enabled = parts[2].eq_ignore_ascii_case("0x1") || parts[2] == "1";
+            } else if parts[0].eq_ignore_ascii_case("ProxyServer") {
+                server = Some(parts[2..].join(" "));
+            }
+        }
+    }
+    if !enabled {
+        return None;
+    }
+    parse_windows_proxy_server(server.as_deref()?)
+}
+
+#[cfg(not(windows))]
+fn read_windows_system_proxy() -> Option<String> {
+    None
+}
+
+fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') {
+        return Some(trimmed.to_string());
+    }
+    // 兼容 `http=127.0.0.1:10808;https=127.0.0.1:10808;socks=127.0.0.1:10809`
+    let mut fallback: Option<String> = None;
+    for pair in trimmed.split(';') {
+        if let Some((proto, addr)) = pair.split_once('=') {
+            let p = proto.trim().to_ascii_lowercase();
+            let a = addr.trim();
+            if a.is_empty() {
+                continue;
+            }
+            if p == "https" {
+                return Some(format!("http://{a}"));
+            }
+            if p == "http" && fallback.is_none() {
+                fallback = Some(format!("http://{a}"));
+            } else if p == "socks" && fallback.is_none() {
+                fallback = Some(format!("socks5h://{a}"));
+            }
+        }
+    }
+    fallback
 }
 
 fn format_error_chain(err: &dyn std::error::Error) -> String {
@@ -1294,8 +1477,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mother_lease.mode, "direct");
-        assert!(mother_lease.proxy_url.is_none());
-        assert_eq!(mother_lease.display_tag, "母号直连(TUN)");
+        assert!(
+            mother_lease.display_tag.starts_with("母号直连")
+                || mother_lease.display_tag.starts_with("母号系统代理"),
+            "unexpected tag: {}",
+            mother_lease.display_tag
+        );
+
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:10808").as_deref(),
+            Some("127.0.0.1:10808")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:10808;https=127.0.0.1:10808").as_deref(),
+            Some("http://127.0.0.1:10808")
+        );
 
         let child_lease = mgr
             .acquire_for_account("child", "c@example.com", None)
