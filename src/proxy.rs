@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use rand::RngCore;
+use rand::{RngCore, seq::SliceRandom};
+use regex::Regex;
 use tokio::sync::broadcast;
 use url::Url;
 use uuid::Uuid;
@@ -25,6 +26,16 @@ const IP_ECHO_URLS: &[&str] = &[
     "https://ifconfig.me/ip",
 ];
 
+/// Cliproxy / ArxLabs 亚太与大洋洲国家列表：自动分流至 `sg.` 入口，避免走 `us.` 入口导致长超时。
+const SG_GATEWAY_COUNTRIES: &[&str] = &[
+    "JP", "IN", "VN", "ID", "TH", "PH", "MY", "SG", "KR", "TW", "HK", "MO", "CN", "KH", "LA",
+    "MM", "BN", "MN", "NP", "PK", "LK", "BD", "KZ", "AU", "NZ",
+];
+
+const HOT_COUNTRIES: &[&str] = &["US", "DE", "GB", "CA", "JP", "SG", "IN", "VN", "BR", "NL"];
+
+const IPV4_CACHE_TTL: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone)]
 struct ActiveLeaseRecord {
     lease_id: String,
@@ -33,9 +44,7 @@ struct ActiveLeaseRecord {
     run_id: Option<String>,
     mode: String,
     session_tag: String,
-    /// 供监控展示的脱敏短指纹（如 `exit#a1b2c3d4`）
     exit_fingerprint: String,
-    /// 原始 16 位指纹（与 `active_fingerprints` 集合键完全一致，确保 Drop 时准确移除）
     raw_fingerprint: String,
     static_url: Option<String>,
     started_at: String,
@@ -44,19 +53,17 @@ struct ActiveLeaseRecord {
 
 #[derive(Default)]
 struct RegistryState {
-    /// 当前活跃租约表（按 lease_id 索引）
     leases: HashMap<String, ActiveLeaseRecord>,
-    /// 当前并发正在占用的公网出口指纹集合，防止同 IP 并发关联风控
     active_fingerprints: HashSet<String>,
-    /// 当前并发正在占用的静态代理 URL（避免两条任务撞同一静态代理）
     active_static_urls: HashSet<String>,
-    /// 静态列表轮询指针
     static_cursor: usize,
+    /// Windows 双栈 DNS 防护：仅缓存网关 IPv4（60 秒），彻底消除 IPv6 AAAA 解析卡 11 秒导致的 ProxyConnect 超时。
+    ipv4_cache: HashMap<(String, u16), (Ipv4Addr, Instant)>,
 }
 
-/// 按需 Sticky 代理工厂与活跃链路注册表：
-/// 每次账号链路启动时毫秒级现拼 Sticky URL，经 1 秒级 HTTP IP-Echo 测通并排重当前活跃 IP，
-/// 返回 RAII 租约；账号整条链路跑完释放时自动注销监控并归还并发占用。
+/// 母子分流按需 Sticky 代理引擎（原生移植 yhm-gpt--register 动态代理规则）：
+/// - 母号通道默认「本机直连 / v2rayN TUN」，零拨号抖动、单 IP 全程稳定（亦可一键切至本机端口或复用子号动态代理）；
+/// - 子号通道默认按需即时生成独立 Sticky 会话，内置 Windows 强制 IPv4 网关预解析 + `us./sg.` 亚太欧美入口自动分流 + `yhm-gpt--register` 模板自动重写。
 #[derive(Clone)]
 pub struct ProxyManager {
     db: Database,
@@ -86,7 +93,11 @@ impl Drop for StickyLease {
 
 impl StickyLease {
     /// 构建绑定在此 Sticky 租约上的 Chrome 指纹 HTTP 客户端（携带独立 CookieJar，不自动重定向）。
-    pub fn build_client(&self, jar: Arc<wreq::cookie::Jar>, timeout: Duration) -> Result<Client, String> {
+    pub fn build_client(
+        &self,
+        jar: Arc<wreq::cookie::Jar>,
+        timeout: Duration,
+    ) -> Result<Client, String> {
         let mut builder = Client::builder()
             .emulation(
                 Emulation::builder()
@@ -164,7 +175,63 @@ impl ProxyManager {
         }
     }
 
-    /// 校验并保存代理配置（保留未重新输入的已有密码或模板）。
+    /// Windows 强制 IPv4 网关预解析（60s 缓存）：对 socks5h/socks5/http 代理网关替换成已解析的 IPv4，
+    /// 彻底绕过 Windows 双栈 IPv6 AAAA 解析 11 秒卡顿，同时 SOCKS5H 仍由远端网关解析目标域名。
+    async fn pin_gateway_ipv4(&self, raw_proxy_url: &str) -> (String, Option<String>) {
+        let Ok(mut parsed) = Url::parse(raw_proxy_url) else {
+            return (raw_proxy_url.to_string(), None);
+        };
+        if !matches!(parsed.scheme(), "socks5h" | "socks5" | "http") {
+            return (raw_proxy_url.to_string(), None);
+        }
+        let Some(host) = parsed.host_str().map(str::to_string) else {
+            return (raw_proxy_url.to_string(), None);
+        };
+        if host.parse::<IpAddr>().is_ok() {
+            return (raw_proxy_url.to_string(), Some(host));
+        }
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let key = (host.to_ascii_lowercase(), port);
+
+        // 先查 60s 内存缓存
+        if let Some(cached_ip) = {
+            let guard = self.state.lock().unwrap();
+            guard
+                .ipv4_cache
+                .get(&key)
+                .filter(|(_, exp)| *exp > Instant::now())
+                .map(|(ip, _)| *ip)
+        } {
+            let _ = parsed.set_ip_host(IpAddr::V4(cached_ip));
+            return (parsed.to_string(), Some(cached_ip.to_string()));
+        }
+
+        // 实时解析并提取首个 IPv4 地址（限时 3 秒防系统 DNS 异常卡死）
+        let lookup = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await;
+
+        if let Ok(Ok(addrs)) = lookup {
+            if let Some(ipv4) = addrs.into_iter().find_map(|sa| match sa.ip() {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(_) => None,
+            }) {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .ipv4_cache
+                    .insert(key, (ipv4, Instant::now() + IPV4_CACHE_TTL));
+                let _ = parsed.set_ip_host(IpAddr::V4(ipv4));
+                return (parsed.to_string(), Some(ipv4.to_string()));
+            }
+        }
+
+        (raw_proxy_url.to_string(), None)
+    }
+
+    /// 校验并保存母子分流代理配置（保留未重新输入的已有密码或模板）。
     pub async fn save_config(&self, req: SaveProxyConfigRequest) -> AppResult<ProxyConfigView> {
         let (old_pub, old_secret, _) = self.db.load_proxy_config().await?;
         let mode = req.mode.trim().to_ascii_lowercase();
@@ -173,11 +240,50 @@ impl ProxyManager {
             mode.as_str(),
             "direct" | "cliproxy" | "b2proxy" | "proxy1024" | "custom_template" | "static_list"
         ) {
+            return Err(AppError::bad_request("invalid_proxy_mode", "不支持的子号代理模式"));
+        }
+
+        let mother_mode = req
+            .mother_mode
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if old_pub.mother_mode.is_empty() {
+                    "direct".to_string()
+                } else {
+                    old_pub.mother_mode.clone()
+                }
+            });
+        if !matches!(
+            mother_mode.as_str(),
+            "direct" | "local_proxy" | "same_as_child"
+        ) {
             return Err(AppError::bad_request(
-                "invalid_proxy_mode",
-                "不支持的代理模式",
+                "invalid_mother_proxy_mode",
+                "母号通道仅支持 direct / local_proxy / same_as_child",
             ));
         }
+
+        let mother_local_proxy = req
+            .mother_local_proxy
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_string)
+            .unwrap_or_else(|| old_pub.mother_local_proxy.clone());
+        let mother_local_proxy = if mother_mode == "local_proxy" {
+            let norm = normalize_proxy_url(&mother_local_proxy);
+            if norm.is_empty() {
+                return Err(AppError::bad_request(
+                    "missing_mother_local_proxy",
+                    "母号选择本机代理端口时，请填写地址（如 http://127.0.0.1:10808）",
+                ));
+            }
+            validate_proxy_url(&norm)?;
+            norm
+        } else {
+            mother_local_proxy
+        };
 
         let (default_label, default_host, default_port, min_min, max_min) =
             supplier_defaults(&mode);
@@ -254,16 +360,18 @@ impl ProxyManager {
                         "请填写代理用户名与密码",
                     ));
                 }
-                let country_valid = country == "RAND"
-                    || (country.len() >= 2
-                        && country.len() <= 32
-                        && country
-                            .chars()
-                            .all(|c| c.is_ascii_uppercase() || c == '_'));
+                let country_valid = matches!(
+                    country.as_str(),
+                    "RAND" | "RANDOM_HOT" | "RANDOM_ALL" | "BENEFIT_ROAM"
+                ) || (country.len() >= 2
+                    && country.len() <= 48
+                    && country
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c == '_' || c == ','));
                 if !country_valid {
                     return Err(AppError::bad_request(
                         "invalid_country",
-                        "国家代码需为 RAND 或 2 位大写字母（支持下划线多选如 US_DE）",
+                        "国家代码需为 RAND / RANDOM_HOT 或 2 位大写字母（支持 US_DE / US,DE）",
                     ));
                 }
             }
@@ -276,11 +384,15 @@ impl ProxyManager {
                 if secret.template_url.trim().is_empty() {
                     return Err(AppError::bad_request(
                         "missing_template",
-                        "请填写自定义动态代理模板 URL（支持 {session} 与 {minutes} 占位符）",
+                        "请粘贴 yhm-gpt--register 代理串或自定义动态代理模板 URL",
                     ));
                 }
-                // 预演拼出一条样例 URL 校验合法性
-                let sample = render_custom_template(&secret.template_url, "sample01", session_minutes)?;
+                let sample = route_yhm_proxy_template(
+                    &secret.template_url,
+                    &country,
+                    "sample01",
+                    session_minutes,
+                )?;
                 validate_proxy_url(&sample)?;
             }
             "static_list" => {
@@ -313,6 +425,8 @@ impl ProxyManager {
         }
 
         let public = ProxyPublicConfig {
+            mother_mode,
+            mother_local_proxy,
             mode,
             label,
             host,
@@ -329,67 +443,83 @@ impl ProxyManager {
         Ok(view)
     }
 
-    /// 1 秒级连通测通（不启动任何浏览器，直接按当前或临时草稿配置生成一条 Sticky 代理并探测公网出口）。
-    pub async fn test_connectivity(&self) -> AppResult<ProxyTestResult> {
+    /// 轻量连通测通：支持 `target = "mother"`（测试母号通道）或 `target = "child"`（默认，测试子号动态代理通道）。
+    pub async fn test_connectivity(&self, target: Option<&str>) -> AppResult<ProxyTestResult> {
         let (public, secret, _) = self.db.load_proxy_config().await?;
         let started = Instant::now();
 
-        if public.mode == "direct" {
-            match probe_public_ip(None).await {
-                Ok(ip) => {
-                    let fp = self.vault.exit_fingerprint(&ip);
-                    return Ok(ProxyTestResult {
-                        ok: true,
-                        mode: "direct".into(),
-                        session_tag: "direct".into(),
-                        exit_fingerprint: Some(format!("exit#{}", &fp[..8])),
-                        public_ip_masked: Some(mask_ip(&ip)),
-                        latency_ms: started.elapsed().as_millis() as i64,
-                        message: "直连公网畅通".into(),
-                    });
+        let testing_mother = matches!(target, Some("mother"));
+        if testing_mother {
+            match public.mother_mode.as_str() {
+                "direct" => {
+                    return Ok(self.probe_and_format("direct", None, "母号直连(TUN)", started).await);
                 }
-                Err(err) => {
-                    return Ok(ProxyTestResult {
-                        ok: false,
-                        mode: "direct".into(),
-                        session_tag: "direct".into(),
-                        exit_fingerprint: None,
-                        public_ip_masked: None,
-                        latency_ms: started.elapsed().as_millis() as i64,
-                        message: format!("直连探测失败: {err}"),
-                    });
+                "local_proxy" => {
+                    let (pinned, _) = self.pin_gateway_ipv4(&public.mother_local_proxy).await;
+                    return Ok(self
+                        .probe_and_format("local_proxy", Some(&pinned), "母号本机代理", started)
+                        .await);
                 }
+                _ => {}
             }
+        }
+
+        if public.mode == "direct" {
+            return Ok(self.probe_and_format("direct", None, "直连(TUN)", started).await);
         }
 
         let (proxy_url, session_tag) = generate_candidate_url(&public, &secret, 0)?;
-        match probe_public_ip(Some(&proxy_url)).await {
+        let (pinned_url, ipv4_hint) = self.pin_gateway_ipv4(&proxy_url).await;
+        let mut res = self
+            .probe_and_format(&public.mode, Some(&pinned_url), &session_tag, started)
+            .await;
+        if res.ok {
+            if let Some(gw) = ipv4_hint {
+                res.message = format!("子号动态 Sticky 代理测通成功（IPv4 网关 {gw}）");
+            }
+        }
+        Ok(res)
+    }
+
+    async fn probe_and_format(
+        &self,
+        mode: &str,
+        proxy_url: Option<&str>,
+        session_tag: &str,
+        started: Instant,
+    ) -> ProxyTestResult {
+        match probe_public_ip(proxy_url).await {
             Ok(ip) => {
                 let fp = self.vault.exit_fingerprint(&ip);
-                Ok(ProxyTestResult {
+                ProxyTestResult {
                     ok: true,
-                    mode: public.mode,
-                    session_tag,
+                    mode: mode.to_string(),
+                    session_tag: session_tag.to_string(),
                     exit_fingerprint: Some(format!("exit#{}", &fp[..8])),
                     public_ip_masked: Some(mask_ip(&ip)),
                     latency_ms: started.elapsed().as_millis() as i64,
-                    message: "按需 Sticky 代理生成并测通成功".into(),
-                })
+                    message: if proxy_url.is_none() {
+                        "本机直连 / v2rayN TUN 通道畅通".into()
+                    } else {
+                        "代理通道测通成功".into()
+                    },
+                }
             }
-            Err(err) => Ok(ProxyTestResult {
+            Err(err) => ProxyTestResult {
                 ok: false,
-                mode: public.mode,
-                session_tag,
+                mode: mode.to_string(),
+                session_tag: session_tag.to_string(),
                 exit_fingerprint: None,
                 public_ip_masked: None,
                 latency_ms: started.elapsed().as_millis() as i64,
-                message: format!("代理测通失败: {err}"),
-            }),
+                message: format!("通道测通失败: {err}"),
+            },
         }
     }
 
-    /// 核心方法：为一个母号或子号按需现生成一条独立 Sticky 代理租约，
-    /// 经 1 秒级 IP-Echo 测通 + 活跃并发 IP 去重，保证该账号整条链路同一出口走完。
+    /// 核心方法：按「母号 / 子号」分流策略即时签发账号专属 Sticky 租约：
+    /// - 母号默认直连 v2rayN TUN（零拨号延迟、单 IP 全程稳定）；
+    /// - 子号按 `yhm-gpt--register` 动态规则即时生成独立 `sid` + IPv4 网关预解析，不再卡在慢速外部 IP-Echo 探测。
     pub async fn acquire_for_account(
         &self,
         owner_kind: &str,
@@ -404,143 +534,179 @@ impl ProxyManager {
 
         let lease_id = Uuid::new_v4().to_string();
 
+        // 1. 母号通道分流（默认直连 TUN，可选本机端口或复用子号动态代理）
+        if owner_kind == "mother" {
+            match public.mother_mode.as_str() {
+                "direct" => {
+                    return Ok(self.register_direct_lease(
+                        lease_id,
+                        owner_kind,
+                        account_email,
+                        run_id,
+                        "母号直连(TUN)",
+                    ));
+                }
+                "local_proxy" => {
+                    let norm = normalize_proxy_url(&public.mother_local_proxy);
+                    if norm.is_empty() {
+                        return Err("母号本机代理地址为空，请在「代理与设置」检查".into());
+                    }
+                    let (pinned, _) = self.pin_gateway_ipv4(&norm).await;
+                    let record = ActiveLeaseRecord {
+                        lease_id: lease_id.clone(),
+                        owner_kind: owner_kind.to_string(),
+                        account_email: account_email.to_string(),
+                        run_id: run_id.map(str::to_string),
+                        mode: "local_proxy".to_string(),
+                        session_tag: "local".to_string(),
+                        exit_fingerprint: "local-proxy".to_string(),
+                        raw_fingerprint: String::new(),
+                        static_url: None,
+                        started_at: now_iso(),
+                        expires_at: None,
+                    };
+                    self.state.lock().unwrap().leases.insert(lease_id.clone(), record);
+                    let _ = self.events.send(SseEvent::ProxyChanged);
+                    return Ok(StickyLease {
+                        manager: self.clone(),
+                        lease_id,
+                        mode: "local_proxy".into(),
+                        proxy_url: Some(pinned),
+                        session_tag: "local".into(),
+                        exit_fingerprint: "local-proxy".into(),
+                        display_tag: "母号本机代理".into(),
+                        expires_at: None,
+                    });
+                }
+                _ => {
+                    // same_as_child -> 继续走下方动态代理逻辑
+                }
+            }
+        }
+
+        // 2. 子号通道（或母号显式选择复用子号代理）
         if public.mode == "direct" {
-            let record = ActiveLeaseRecord {
+            return Ok(self.register_direct_lease(
+                lease_id,
+                owner_kind,
+                account_email,
+                run_id,
+                "本机直连(TUN)",
+            ));
+        }
+
+        // 静态列表模式：从空闲静态节点轮选一个
+        if public.mode == "static_list" {
+            let Some((chosen_url, idx)) = self.pick_idle_static(&secret.static_proxies) else {
+                return Err("静态代理列表中所有节点当前都在并发使用中，请增加节点或降低并发".into());
+            };
+            let (pinned, gw) = self.pin_gateway_ipv4(&chosen_url).await;
+            let session_tag = format!("static-{}", idx + 1);
+            let fp_label = gw.unwrap_or_else(|| "static".into());
+            let display_tag = format!("{session_tag} · {fp_label}");
+            self.state.lock().unwrap().leases.insert(
+                lease_id.clone(),
+                ActiveLeaseRecord {
+                    lease_id: lease_id.clone(),
+                    owner_kind: owner_kind.to_string(),
+                    account_email: account_email.to_string(),
+                    run_id: run_id.map(str::to_string),
+                    mode: "static_list".to_string(),
+                    session_tag: session_tag.clone(),
+                    exit_fingerprint: fp_label.clone(),
+                    raw_fingerprint: String::new(),
+                    static_url: Some(chosen_url),
+                    started_at: now_iso(),
+                    expires_at: None,
+                },
+            );
+            let _ = self.events.send(SseEvent::ProxyChanged);
+            return Ok(StickyLease {
+                manager: self.clone(),
+                lease_id,
+                mode: "static_list".into(),
+                proxy_url: Some(pinned),
+                session_tag,
+                exit_fingerprint: fp_label,
+                display_tag,
+                expires_at: None,
+            });
+        }
+
+        // 动态住宅 Sticky 模式（yhm-gpt--register 同款即时生成 + IPv4 网关预解析，毫秒级签发零外部测通阻塞）
+        let (raw_url, session_tag) =
+            generate_candidate_url(&public, &secret, 0).map_err(|e| e.to_string())?;
+        let (pinned_url, gw_ipv4) = self.pin_gateway_ipv4(&raw_url).await;
+        let gw_label = gw_ipv4
+            .map(|ip| format!("v4:{}", mask_ip(&ip)))
+            .unwrap_or_else(|| "sticky".into());
+        let expires_dt = Utc::now() + chrono::Duration::minutes(i64::from(public.session_minutes));
+        let display_tag = format!("{session_tag} · {gw_label}");
+
+        self.state.lock().unwrap().leases.insert(
+            lease_id.clone(),
+            ActiveLeaseRecord {
                 lease_id: lease_id.clone(),
                 owner_kind: owner_kind.to_string(),
                 account_email: account_email.to_string(),
                 run_id: run_id.map(str::to_string),
-                mode: "direct".to_string(),
-                session_tag: "direct".to_string(),
-                exit_fingerprint: "local-direct".to_string(),
+                mode: public.mode.clone(),
+                session_tag: session_tag.clone(),
+                exit_fingerprint: gw_label.clone(),
                 raw_fingerprint: String::new(),
                 static_url: None,
                 started_at: now_iso(),
-                expires_at: None,
-            };
-            self.state
-                .lock()
-                .unwrap()
-                .leases
-                .insert(lease_id.clone(), record);
-            let _ = self.events.send(SseEvent::ProxyChanged);
+                expires_at: Some(expires_dt.to_rfc3339()),
+            },
+        );
+        let _ = self.events.send(SseEvent::ProxyChanged);
 
-            return Ok(StickyLease {
-                manager: self.clone(),
-                lease_id,
-                mode: "direct".into(),
-                proxy_url: None,
-                session_tag: "direct".into(),
-                exit_fingerprint: "local-direct".into(),
-                display_tag: "直连".into(),
-                expires_at: None,
-            });
-        }
+        Ok(StickyLease {
+            manager: self.clone(),
+            lease_id,
+            mode: public.mode,
+            proxy_url: Some(pinned_url),
+            session_tag,
+            exit_fingerprint: gw_label,
+            display_tag,
+            expires_at: Some(expires_dt),
+        })
+    }
 
-        // 动态 Sticky 模式最多连续抽签 5 次避开死链或并发重复出口 IP
-        let max_attempts = if public.mode == "static_list" {
-            secret.static_proxies.len().clamp(1, 8)
-        } else {
-            5
+    fn register_direct_lease(
+        &self,
+        lease_id: String,
+        owner_kind: &str,
+        account_email: &str,
+        run_id: Option<&str>,
+        display_tag: &str,
+    ) -> StickyLease {
+        let record = ActiveLeaseRecord {
+            lease_id: lease_id.clone(),
+            owner_kind: owner_kind.to_string(),
+            account_email: account_email.to_string(),
+            run_id: run_id.map(str::to_string),
+            mode: "direct".to_string(),
+            session_tag: "direct".to_string(),
+            exit_fingerprint: "local-tun".to_string(),
+            raw_fingerprint: String::new(),
+            static_url: None,
+            started_at: now_iso(),
+            expires_at: None,
         };
+        self.state.lock().unwrap().leases.insert(lease_id.clone(), record);
+        let _ = self.events.send(SseEvent::ProxyChanged);
 
-        let mut last_err = String::from("未能获取到可用代理出口");
-        for attempt in 0..max_attempts {
-            let (proxy_url, session_tag, is_static) = if public.mode == "static_list" {
-                match self.pick_idle_static(&secret.static_proxies) {
-                    Some((u, idx)) => (u, format!("static-{}", idx + 1), true),
-                    None => {
-                        return Err("静态代理列表中所有节点当前都在并发使用中，请增加节点或降低并发".into());
-                    }
-                }
-            } else {
-                let (u, tag) = generate_candidate_url(&public, &secret, attempt)
-                    .map_err(|e| e.to_string())?;
-                (u, tag, false)
-            };
-
-            let ip = match probe_public_ip(Some(&proxy_url)).await {
-                Ok(ip) => ip,
-                Err(err) => {
-                    if is_static {
-                        self.state.lock().unwrap().active_static_urls.remove(&proxy_url);
-                    }
-                    // 若是明确的代理认证失败（密码/白名单被拒），立即中止无需盲目重抽 5 次干等
-                    if err.contains("认证") || err.contains("HTTP 407") {
-                        return Err(format!(
-                            "{}（当前网关 {}:{}）",
-                            err, public.host, public.port
-                        ));
-                    }
-                    last_err = err;
-                    continue;
-                }
-            };
-
-            let fp = self.vault.exit_fingerprint(&ip);
-            let short_fp = format!("exit#{}", &fp[..8]);
-
-            // 原子检查并登记活跃出口指纹（杜绝两个并发账号落到同一住宅出口 IP）
-            let registered = {
-                let mut guard = self.state.lock().unwrap();
-                if guard.active_fingerprints.contains(&fp) {
-                    if is_static {
-                        guard.active_static_urls.remove(&proxy_url);
-                    }
-                    false
-                } else {
-                    guard.active_fingerprints.insert(fp.clone());
-                    let expires_dt = if is_static {
-                        None
-                    } else {
-                        Some(Utc::now() + chrono::Duration::minutes(i64::from(public.session_minutes)))
-                    };
-                    guard.leases.insert(
-                        lease_id.clone(),
-                        ActiveLeaseRecord {
-                            lease_id: lease_id.clone(),
-                            owner_kind: owner_kind.to_string(),
-                            account_email: account_email.to_string(),
-                            run_id: run_id.map(str::to_string),
-                            mode: public.mode.clone(),
-                            session_tag: session_tag.clone(),
-                            exit_fingerprint: short_fp.clone(),
-                            raw_fingerprint: fp.clone(),
-                            static_url: if is_static { Some(proxy_url.clone()) } else { None },
-                            started_at: now_iso(),
-                            expires_at: expires_dt.map(|d| d.to_rfc3339()),
-                        },
-                    );
-                    true
-                }
-            };
-
-            if !registered {
-                last_err = format!("抽到重复并发出口 ({short_fp})，已自动重抽新 Session");
-                continue;
-            }
-
-            let expires_at = if is_static {
-                None
-            } else {
-                Some(Utc::now() + chrono::Duration::minutes(i64::from(public.session_minutes)))
-            };
-            let _ = self.events.send(SseEvent::ProxyChanged);
-            let display_tag = format!("{} · {}", session_tag, short_fp);
-
-            return Ok(StickyLease {
-                manager: self.clone(),
-                lease_id,
-                mode: public.mode,
-                proxy_url: Some(proxy_url),
-                session_tag,
-                exit_fingerprint: short_fp,
-                display_tag,
-                expires_at,
-            });
+        StickyLease {
+            manager: self.clone(),
+            lease_id,
+            mode: "direct".into(),
+            proxy_url: None,
+            session_tag: "direct".into(),
+            exit_fingerprint: "local-tun".into(),
+            display_tag: display_tag.to_string(),
+            expires_at: None,
         }
-
-        Err(format!("按需生成代理连续 {max_attempts} 次未就绪: {last_err}"))
     }
 
     fn pick_idle_static(&self, list: &[String]) -> Option<(String, usize)> {
@@ -564,10 +730,10 @@ impl ProxyManager {
 
 fn supplier_defaults(mode: &str) -> (&'static str, &'static str, u16, u32, u32) {
     match mode {
-        "cliproxy" => ("CLIProxy", "us.cliproxy.io", 443, 3, 120),
+        "cliproxy" => ("CLIProxy / ArxLabs", "us.arxlabs.io", 3010, 3, 120),
         "b2proxy" => ("B2Proxy", "us.rrp.bestgo.work", 10000, 5, 180),
         "proxy1024" => ("1024Proxy", "us.1024proxy.io", 3000, 3, 120),
-        "custom_template" => ("自定义动态住宅代理", "", 0, 1, 720),
+        "custom_template" => ("yhm 动态代理模板", "", 0, 1, 720),
         "static_list" => ("静态代理列表", "", 0, 1, 720),
         _ => ("本机直连", "", 0, 1, 720),
     }
@@ -579,7 +745,54 @@ fn random_session_key() -> String {
     hex::encode(bytes)
 }
 
-/// 根据供应商配置即时拼出带独立 Sticky sessionId 的代理 URL（与原版 CLIProxy/B2Proxy/1024Proxy 合约一致，并扩展自定义模板）。
+/// 按国家自动选择 Cliproxy / ArxLabs 的最佳入口主机（亚太走 `sg.`，欧美走 `us.`）。
+pub fn proxy_gateway_host(country: &str, current_host: &str) -> String {
+    let cc = country.trim().to_ascii_uppercase();
+    let host = current_host.trim();
+    if cc.is_empty() || cc == "RAND" {
+        return host.to_string();
+    }
+    let re = Regex::new(r"(?i)^(us|sg)\.(cliproxy\.io|arxlabs\.io)$").expect("valid gateway regex");
+    let Some(caps) = re.captures(host) else {
+        return host.to_string();
+    };
+    let domain = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+    let desired = if SG_GATEWAY_COUNTRIES.contains(&cc.as_str()) {
+        "sg"
+    } else {
+        "us"
+    };
+    format!("{desired}.{domain}")
+}
+
+/// 解析目标国家（兼容单国代码、RANDOM_HOT / BENEFIT_ROAM、逗号或下划线多国随机抽选）。
+pub fn resolve_target_country(raw: &str) -> String {
+    let c = raw.trim().to_ascii_uppercase();
+    if c.is_empty() || c == "RAND" {
+        return String::new();
+    }
+    let mut rng = rand::thread_rng();
+    if matches!(c.as_str(), "RANDOM_HOT" | "RANDOM_ALL" | "HOT") {
+        return (*HOT_COUNTRIES.choose(&mut rng).unwrap_or(&"US")).to_string();
+    }
+    if c == "BENEFIT_ROAM" {
+        return (*["US", "JP", "IN", "VN"].choose(&mut rng).unwrap_or(&"US")).to_string();
+    }
+    if c.contains(',') || c.contains('_') {
+        let sep = if c.contains(',') { ',' } else { '_' };
+        let valid: Vec<&str> = c
+            .split(sep)
+            .map(str::trim)
+            .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+            .collect();
+        if let Some(pick) = valid.choose(&mut rng) {
+            return (*pick).to_string();
+        }
+    }
+    c
+}
+
+/// 根据供应商配置即时拼出带独立 Sticky sessionId 的代理 URL（融合 yhm-gpt--register 的网关分流与模板重写规则）。
 fn generate_candidate_url(
     public: &ProxyPublicConfig,
     secret: &ProxySecretPayload,
@@ -587,20 +800,27 @@ fn generate_candidate_url(
 ) -> AppResult<(String, String)> {
     match public.mode.as_str() {
         "cliproxy" | "b2proxy" | "proxy1024" => {
-            if public.host.is_empty() || public.port == 0 || secret.username.is_empty() || secret.password.is_empty() {
+            if public.host.is_empty()
+                || public.port == 0
+                || secret.username.is_empty()
+                || secret.password.is_empty()
+            {
                 return Err(AppError::bad_request(
                     "proxy_not_configured",
-                    "住宅代理配置不完整，请先在「代理与设置」保存网关与账密",
+                    "子号动态代理配置不完整，请先在「代理与设置」保存网关与账密",
                 ));
             }
             let session = random_session_key();
+            let chosen_country = resolve_target_country(&public.country);
+            let effective_host = proxy_gateway_host(&chosen_country, &public.host);
+
             let mut user = secret.username.clone();
             if public.mode == "b2proxy" {
                 user.push_str("-zone-custom");
             }
-            if !public.country.is_empty() && !public.country.eq_ignore_ascii_case("RAND") {
+            if !chosen_country.is_empty() {
                 user.push_str("-region-");
-                user.push_str(&public.country);
+                user.push_str(&chosen_country);
             }
             if !public.state.is_empty() {
                 user.push_str("-st-");
@@ -611,60 +831,260 @@ fn generate_candidate_url(
                 user.push_str(&public.city);
             }
             if public.mode == "b2proxy" {
-                user.push_str(&format!("-session-{session}-sessTime-{}", public.session_minutes));
+                user.push_str(&format!(
+                    "-session-{session}-sessTime-{}",
+                    public.session_minutes
+                ));
             } else {
                 user.push_str(&format!("-sid-{session}-t-{}", public.session_minutes));
             }
-            let mut url = Url::parse(&format!("{}://{}:{}", public.protocol, public.host, public.port))
-                .map_err(|_| AppError::bad_request("invalid_gateway", "代理网关地址无效"))?;
+            let mut url = Url::parse(&format!(
+                "{}://{}:{}",
+                public.protocol, effective_host, public.port
+            ))
+            .map_err(|_| AppError::bad_request("invalid_gateway", "代理网关地址无效"))?;
             let _ = url.set_username(&user);
             let _ = url.set_password(Some(&secret.password));
-            Ok((url.to_string(), format!("sid:{}", &session[..8])))
+            let tag = if chosen_country.is_empty() {
+                format!("sid:{}", &session[..8])
+            } else {
+                format!("{}:{}", chosen_country, &session[..6])
+            };
+            Ok((url.to_string(), tag))
         }
         "custom_template" => {
             let session = random_session_key();
-            let rendered =
-                render_custom_template(&secret.template_url, &session, public.session_minutes)?;
+            let rendered = route_yhm_proxy_template(
+                &secret.template_url,
+                &public.country,
+                &session,
+                public.session_minutes,
+            )?;
             Ok((rendered, format!("sid:{}", &session[..8])))
         }
         "static_list" => {
             if secret.static_proxies.is_empty() {
-                return Err(AppError::bad_request(
-                    "empty_static_list",
-                    "静态代理列表为空",
-                ));
+                return Err(AppError::bad_request("empty_static_list", "静态代理列表为空"));
             }
             let chosen = &secret.static_proxies[static_idx % secret.static_proxies.len()];
-            Ok((chosen.clone(), format!("static-{}", (static_idx % secret.static_proxies.len()) + 1)))
+            Ok((
+                chosen.clone(),
+                format!("static-{}", (static_idx % secret.static_proxies.len()) + 1),
+            ))
         }
         _ => Err(AppError::bad_request("invalid_proxy_mode", "不支持的代理模式")),
     }
 }
 
-fn render_custom_template(template: &str, session: &str, minutes: u32) -> AppResult<String> {
-    let rendered = normalize_proxy_url(
+/// 原生复刻 `yhm-gpt--register/webui/proxy_util.py::route_proxy_country`：
+/// 支持显式 `{session}`/`{minutes}` 占位符，也支持直接原样粘贴 `yhm-gpt--register` 动态代理串自动重写国家、会话 ID、时长与 `us./sg.` 入口。
+pub fn route_yhm_proxy_template(
+    template: &str,
+    country_opt: &str,
+    session: &str,
+    minutes: u32,
+) -> AppResult<String> {
+    let pre_rendered = normalize_proxy_url(
         &template
             .trim()
             .replace("{session}", session)
             .replace("{minutes}", &minutes.to_string()),
     );
-    validate_proxy_url(&rendered)?;
-    Ok(rendered)
+    let mut parsed = Url::parse(&pre_rendered)
+        .map_err(|_| AppError::bad_request("invalid_proxy_url", "代理模板 URL 格式无效"))?;
+    let cc = resolve_target_country(country_opt);
+
+    let mut username = if parsed.username().contains('%') {
+        percent_decode(parsed.username())
+    } else {
+        parsed.username().to_string()
+    };
+    let mut password = parsed.password().map(percent_decode).unwrap_or_default();
+
+    let mut changed_user = false;
+    let mut effective_country = cc.clone();
+
+    if !username.is_empty() {
+        let region_re =
+            Regex::new(r"(?i)(-region-)(?:[a-z]{2}(?:_[a-z]{2})*|rand)\b").expect("region re");
+        let country_re = Regex::new(r"(?i)(-country-)[a-z]{2}\b").expect("country re");
+        let country_us_re = Regex::new(r"(?i)(_country-)[a-z]{2}\b").expect("country_ re");
+
+        if !cc.is_empty() {
+            if region_re.is_match(&username) {
+                username = region_re
+                    .replace_all(&username, format!("${{1}}{cc}"))
+                    .into_owned();
+                changed_user = true;
+            }
+            if country_re.is_match(&username) {
+                username = country_re
+                    .replace_all(&username, format!("${{1}}{cc}"))
+                    .into_owned();
+                changed_user = true;
+            }
+            if country_us_re.is_match(&username) {
+                let cc_lc = cc.to_ascii_lowercase();
+                username = country_us_re
+                    .replace_all(&username, format!("${{1}}{cc_lc}"))
+                    .into_owned();
+                changed_user = true;
+            }
+        } else if let Some(caps) = region_re.captures(&username) {
+            let matched = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            if let Some(after) = matched.to_ascii_uppercase().strip_prefix("-REGION-") {
+                let resolved = resolve_target_country(after);
+                if !resolved.is_empty() {
+                    effective_country = resolved.clone();
+                    if after != resolved {
+                        username = region_re
+                            .replace_all(&username, format!("${{1}}{resolved}"))
+                            .into_owned();
+                        changed_user = true;
+                    }
+                }
+            }
+        }
+
+        let sid_re = Regex::new(r"(?i)(-sid-)[a-z0-9]+\b").expect("sid re");
+        let sess_re = Regex::new(r"(?i)(-session-)[a-z0-9]+\b").expect("sess re");
+        let sess_us_re = Regex::new(r"(?i)(_session-)[a-z0-9]+\b").expect("sess_ re");
+
+        let mut had_sid = false;
+        if sid_re.is_match(&username) {
+            username = sid_re
+                .replace_all(&username, format!("${{1}}{session}"))
+                .into_owned();
+            changed_user = true;
+            had_sid = true;
+        }
+        if sess_re.is_match(&username) {
+            username = sess_re
+                .replace_all(&username, format!("${{1}}{session}"))
+                .into_owned();
+            changed_user = true;
+            had_sid = true;
+        }
+        if sess_us_re.is_match(&username) {
+            username = sess_us_re
+                .replace_all(&username, format!("${{1}}{session}"))
+                .into_owned();
+            changed_user = true;
+            had_sid = true;
+        }
+        if !had_sid && username.to_ascii_lowercase().contains("region-") {
+            username.push_str(&format!("-sid-{session}-t-{minutes}"));
+            changed_user = true;
+        }
+
+        // Cliproxy / ArxLabs 的 Sticky IP 同时要求 -sid- 和 -t- 时长
+        let is_cli_gw = parsed.host_str().is_some_and(|h| {
+            let l = h.to_ascii_lowercase();
+            l.ends_with(".cliproxy.io") || l.ends_with(".arxlabs.io")
+        });
+        let has_t = Regex::new(r"(?i)-t-\d+(?:-|$)").expect("t re").is_match(&username);
+        if is_cli_gw && username.to_ascii_lowercase().contains("-sid-") && !has_t {
+            username.push_str(&format!("-t-{minutes}"));
+            changed_user = true;
+        }
+    }
+
+    // 兼容密码形态 prefix-CC-session-ttl
+    let mut changed_pass = false;
+    if !password.is_empty() {
+        let pw_re = Regex::new(r"^(.+)-([A-Za-z]{2})-(\d+)-(\d+[A-Za-z]+)$").expect("pw re");
+        if let Some(caps) = pw_re.captures(&password) {
+            let routed_cc = if !cc.is_empty() {
+                cc.clone()
+            } else {
+                caps.get(2).unwrap().as_str().to_ascii_uppercase()
+            };
+            effective_country = routed_cc.clone();
+            let numeric_sid: u32 = u32::from_str_radix(&session[..6.min(session.len())], 16)
+                .unwrap_or(12_345_678)
+                % 89_999_999
+                + 10_000_000;
+            password = format!(
+                "{}-{}-{}-{}",
+                caps.get(1).unwrap().as_str(),
+                routed_cc,
+                numeric_sid,
+                caps.get(4).unwrap().as_str()
+            );
+            changed_pass = true;
+        }
+    }
+
+    if changed_user {
+        let _ = parsed.set_username(&username);
+    }
+    if changed_pass {
+        let _ = parsed.set_password(Some(&password));
+    }
+
+    // 按有效国家自动修正 us./sg. 入口
+    if let Some(host) = parsed.host_str().map(str::to_string) {
+        let new_host = proxy_gateway_host(&effective_country, &host);
+        if !new_host.eq_ignore_ascii_case(&host) {
+            let _ = parsed.set_host(Some(&new_host));
+        }
+    }
+
+    let final_url = parsed.to_string();
+    validate_proxy_url(&final_url)?;
+    Ok(final_url)
 }
 
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 标准化代理 URL：同时兼容标准 URL、`user:pass@host:port`、`user:pass:host:port` 与 `host:port:user:pass`。
 fn normalize_proxy_url(raw: &str) -> String {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
     if let Some((scheme, rest)) = trimmed.split_once("://") {
         if let Some((userinfo, host)) = rest.rsplit_once('@') {
             if userinfo.chars().any(char::is_whitespace) {
-                let escaped = userinfo
-                    .replace(' ', "%20")
-                    .replace('\t', "%09");
+                let escaped = userinfo.replace(' ', "%20").replace('\t', "%09");
                 return format!("{scheme}://{escaped}@{host}");
             }
         }
+        return trimmed.to_string();
     }
-    trimmed.to_string()
+    if trimmed.contains('@') {
+        return format!("http://{trimmed}");
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() == 4 {
+        // host:port:user:pass
+        if parts[1].chars().all(|c| c.is_ascii_digit()) && !parts[1].is_empty() {
+            return format!("http://{}:{}@{}:{}", parts[2], parts[3], parts[0], parts[1]);
+        }
+        // user:pass:host:port
+        if parts[3].chars().all(|c| c.is_ascii_digit()) && !parts[3].is_empty() {
+            return format!("http://{}:{}@{}:{}", parts[0], parts[1], parts[2], parts[3]);
+        }
+    }
+    format!("http://{trimmed}")
 }
 
 fn validate_proxy_url(raw: &str) -> AppResult<()> {
@@ -685,12 +1105,12 @@ fn validate_proxy_url(raw: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// 1 秒级轻量 HTTP IP-Echo 测通（不启动任何浏览器），校验代理可用并返回公网出口 IP。
+/// 轻量 HTTP IP-Echo 测通（供设置页「测通通道」按钮使用），返回公网出口 IP。
 async fn probe_public_ip(proxy_url: Option<&str>) -> Result<String, String> {
     let mut builder = Client::builder()
         .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(5));
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(8));
 
     match proxy_url {
         Some(raw) => {
@@ -746,7 +1166,6 @@ async fn probe_public_ip(proxy_url: Option<&str>) -> Result<String, String> {
     Err(last_err)
 }
 
-/// 展开完整错误原因链，将底层 SOCKS5 / TLS / TCP 报错清晰透出给日志与前端。
 fn format_error_chain(err: &dyn std::error::Error) -> String {
     let mut parts = vec![err.to_string()];
     let mut current = err.source();
@@ -778,32 +1197,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generates_supplier_sticky_urls() {
+    fn generates_supplier_sticky_urls_and_auto_routes_sg_gateway() {
         let secret = ProxySecretPayload {
             username: "alice".into(),
             password: "p@ss".into(),
             ..Default::default()
         };
         let pub_cli = ProxyPublicConfig {
+            mother_mode: "direct".into(),
+            mother_local_proxy: String::new(),
             mode: "cliproxy".into(),
-            host: "us.cliproxy.io".into(),
-            port: 443,
+            host: "us.arxlabs.io".into(),
+            port: 3010,
             protocol: "socks5h".into(),
-            country: "US".into(),
-            state: "CA".into(),
+            country: "JP".into(),
+            state: String::new(),
             city: String::new(),
-            session_minutes: 60,
+            session_minutes: 30,
             ..Default::default()
         };
         let (url, tag) = generate_candidate_url(&pub_cli, &secret, 0).unwrap();
-        assert!(url.starts_with("socks5h://alice-region-US-st-CA-sid-"));
-        assert!(url.contains("-t-60:"));
-        assert!(tag.starts_with("sid:"));
+        // JP 应自动分流到 sg.arxlabs.io
+        assert!(url.contains("@sg.arxlabs.io:3010"), "url={url}");
+        assert!(url.starts_with("socks5h://alice-region-JP-sid-"));
+        assert!(url.contains("-t-30:"));
+        assert!(tag.starts_with("JP:"));
 
         let pub_b2 = ProxyPublicConfig {
             mode: "b2proxy".into(),
             host: "us.rrp.bestgo.work".into(),
             port: 10000,
+            country: "US".into(),
+            state: "CA".into(),
+            session_minutes: 60,
             ..pub_cli
         };
         let (b2_url, _) = generate_candidate_url(&pub_b2, &secret, 0).unwrap();
@@ -812,52 +1238,70 @@ mod tests {
     }
 
     #[test]
-    fn renders_custom_template() {
-        let url = render_custom_template(
+    fn rewrites_yhm_raw_proxy_templates_and_host_port_user_pass() {
+        let rendered = route_yhm_proxy_template(
             "socks5h://user-sid-{session}-t-{minutes}:secret@proxy.example.com:8000",
+            "",
             "abc12345",
             90,
         )
         .unwrap();
         assert_eq!(
-            url,
+            rendered,
             "socks5h://user-sid-abc12345-t-90:secret@proxy.example.com:8000"
         );
+
+        // 原样粘贴 yhm-gpt--register 的 arxlabs 代理串，自动重写 sid/region 并按 JP 切 sg 网关
+        let yhm_raw = "socks5h://demo_user-region-US_DE_SG_BR-sid-auto:pass123@us.arxlabs.io:3010";
+        let routed = route_yhm_proxy_template(yhm_raw, "JP", "deadbeef", 30).unwrap();
+        assert!(routed.contains("demo_user-region-JP-sid-deadbeef-t-30:pass123@sg.arxlabs.io:3010"), "routed={routed}");
+
+        // 兼容 host:port:user:pass
+        let hpu = normalize_proxy_url("us.arxlabs.io:3010:demo_user-region-US:pass123");
+        let routed2 = route_yhm_proxy_template(&hpu, "US", "cafe1234", 15).unwrap();
+        assert!(routed2.contains("demo_user-region-US-sid-cafe1234-t-15:pass123@us.arxlabs.io:3010"), "routed2={routed2}");
     }
 
     #[tokio::test]
-    async fn release_clears_raw_fingerprint_from_active_set() {
+    async fn mother_direct_while_child_uses_dynamic_sticky_lease() {
         let vault = Vault::from_bytes([5u8; 32]);
         let db = Database::connect_memory(vault.clone()).await;
         let (tx, _) = broadcast::channel::<SseEvent>(16);
-        let mgr = ProxyManager::new(db, vault.clone(), tx);
+        let mgr = ProxyManager::new(db.clone(), vault, tx);
 
-        let fp = vault.exit_fingerprint("203.0.113.99");
-        let short_fp = format!("exit#{}", &fp[..8]);
-        {
-            let mut guard = mgr.state.lock().unwrap();
-            guard.active_fingerprints.insert(fp.clone());
-            guard.leases.insert(
-                "lease-1".into(),
-                ActiveLeaseRecord {
-                    lease_id: "lease-1".into(),
-                    owner_kind: "mother".into(),
-                    account_email: "m@example.com".into(),
-                    run_id: None,
-                    mode: "cliproxy".into(),
-                    session_tag: "sid:1234".into(),
-                    exit_fingerprint: short_fp,
-                    raw_fingerprint: fp.clone(),
-                    static_url: None,
-                    started_at: now_iso(),
-                    expires_at: None,
-                },
-            );
-        }
+        mgr.save_config(SaveProxyConfigRequest {
+            mother_mode: Some("direct".into()),
+            mother_local_proxy: None,
+            mode: "cliproxy".into(),
+            label: None,
+            host: Some("127.0.0.1".into()),
+            port: Some(3010),
+            protocol: Some("socks5h".into()),
+            country: Some("US".into()),
+            state: None,
+            city: None,
+            session_minutes: Some(30),
+            username: Some("demo".into()),
+            password: Some("pass".into()),
+            template_url: None,
+            static_proxies_text: None,
+        })
+        .await
+        .unwrap();
 
-        assert!(mgr.state.lock().unwrap().active_fingerprints.contains(&fp));
-        mgr.release("lease-1");
-        assert!(!mgr.state.lock().unwrap().active_fingerprints.contains(&fp));
-        assert_eq!(mgr.active_count(), 0);
+        let mother_lease = mgr
+            .acquire_for_account("mother", "m@example.com", None)
+            .await
+            .unwrap();
+        assert_eq!(mother_lease.mode, "direct");
+        assert!(mother_lease.proxy_url.is_none());
+        assert_eq!(mother_lease.display_tag, "母号直连(TUN)");
+
+        let child_lease = mgr
+            .acquire_for_account("child", "c@example.com", None)
+            .await
+            .unwrap();
+        assert_eq!(child_lease.mode, "cliproxy");
+        assert!(child_lease.proxy_url.as_deref().unwrap().contains("demo-region-US-sid-"));
     }
 }

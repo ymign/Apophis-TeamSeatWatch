@@ -15,7 +15,11 @@ export interface AppSettings {
   remotePasswordSet: boolean;
 }
 
+export type MotherProxyMode = 'direct' | 'local_proxy' | 'same_as_child';
+
 export interface ProxyConfigView {
+  motherMode: MotherProxyMode;
+  motherLocalProxy: string;
   mode: ProxyMode;
   label: string;
   host: string;
@@ -34,6 +38,8 @@ export interface ProxyConfigView {
 }
 
 export interface SaveProxyConfigPayload {
+  motherMode?: MotherProxyMode | undefined;
+  motherLocalProxy?: string | undefined;
   mode: ProxyMode;
   label?: string | undefined;
   host?: string | undefined;

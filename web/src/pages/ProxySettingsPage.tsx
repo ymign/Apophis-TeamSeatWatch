@@ -6,6 +6,7 @@ import {
   Group,
   NumberInput,
   PasswordInput,
+  SegmentedControl,
   Select,
   SimpleGrid,
   Stack,
@@ -22,39 +23,50 @@ import { PaginationFooter } from '../components/PaginationFooter';
 import type {
   ActiveProxyLeaseView,
   AppSettings,
+  MotherProxyMode,
   ProxyConfigView,
   ProxyMode,
   ProxyTestResult,
 } from '../types';
 
 const MODE_OPTIONS: { value: ProxyMode; label: string }[] = [
-  { value: 'cliproxy', label: 'CLIProxy（按需生成 Sticky 住宅代理）' },
+  { value: 'cliproxy', label: 'CLIProxy / ArxLabs（yhm 动态 Sticky + IPv4 加速）' },
+  { value: 'custom_template', label: '粘贴 yhm-gpt--register 动态代理串 / 自定义模板' },
   { value: 'b2proxy', label: 'B2Proxy（按需生成 Sticky 住宅代理）' },
   { value: 'proxy1024', label: '1024Proxy（按需生成 Sticky 住宅代理）' },
-  { value: 'custom_template', label: '自定义动态 Sticky 模板（支持 {session}）' },
   { value: 'static_list', label: '静态代理列表（并发不复用同一条）' },
-  { value: 'direct', label: '本机直连（不走代理）' },
+  { value: 'direct', label: '本机直连 / TUN（子号也走本机网络）' },
 ];
 
 const SUPPLIER_PRESETS: Record<string, { host: string; port: number; label: string }> = {
-  cliproxy: { host: 'us.cliproxy.io', port: 443, label: 'CLIProxy' },
+  cliproxy: { host: 'us.arxlabs.io', port: 3010, label: 'CLIProxy / ArxLabs' },
   b2proxy: { host: 'us.rrp.bestgo.work', port: 10000, label: 'B2Proxy' },
   proxy1024: { host: 'us.1024proxy.io', port: 3000, label: '1024Proxy' },
 };
 
 const COUNTRY_OPTIONS = [
-  { value: 'US', label: '美国 · US' },
+  { value: 'US', label: '美国 · US（自动走 us 入口）' },
   { value: 'RAND', label: '随机国家 · RAND' },
+  { value: 'RANDOM_HOT', label: '热门多国轮换 · RANDOM_HOT（自动分流 us/sg）' },
+  { value: 'BENEFIT_ROAM', label: '多国智能轮测 · US/JP/IN/VN' },
   { value: 'GB', label: '英国 · GB' },
   { value: 'CA', label: '加拿大 · CA' },
-  { value: 'JP', label: '日本 · JP' },
-  { value: 'SG', label: '新加坡 · SG' },
   { value: 'DE', label: '德国 · DE' },
+  { value: 'JP', label: '日本 · JP（自动切 sg 入口）' },
+  { value: 'SG', label: '新加坡 · SG（自动切 sg 入口）' },
+  { value: 'IN', label: '印度 · IN（自动切 sg 入口）' },
+  { value: 'VN', label: '越南 · VN（自动切 sg 入口）' },
+  { value: 'BR', label: '巴西 · BR' },
   { value: 'NL', label: '荷兰 · NL' },
-  { value: 'AU', label: '澳大利亚 · AU' },
-  { value: 'FR', label: '法国 · FR' },
-  { value: 'TW', label: '中国台湾 · TW' },
+  { value: 'AU', label: '澳大利亚 · AU（自动切 sg 入口）' },
+  { value: 'TW', label: '中国台湾 · TW（自动切 sg 入口）' },
 ];
+
+const MOTHER_MODE_LABEL: Record<MotherProxyMode, string> = {
+  direct: '本机直连(TUN)',
+  local_proxy: '本机代理端口',
+  same_as_child: '复用子号动态代理',
+};
 
 function elapsedSec(iso: string): string {
   const ms = Date.now() - Date.parse(iso);
@@ -75,15 +87,18 @@ export function ProxySettingsPage({
   const [activeLeases, setActiveLeases] = useState<ActiveProxyLeaseView[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
 
+  const [motherMode, setMotherMode] = useState<MotherProxyMode>('direct');
+  const [motherLocalProxy, setMotherLocalProxy] = useState('http://127.0.0.1:10808');
+
   const [mode, setMode] = useState<ProxyMode>('direct');
   const [label, setLabel] = useState('');
   const [host, setHost] = useState('');
-  const [port, setPort] = useState<number>(443);
+  const [port, setPort] = useState<number>(3010);
   const [protocol, setProtocol] = useState<'socks5h' | 'http' | 'https'>('socks5h');
   const [country, setCountry] = useState('US');
   const [stateRegion, setStateRegion] = useState('');
   const [city, setCity] = useState('');
-  const [sessionMinutes, setSessionMinutes] = useState<number>(60);
+  const [sessionMinutes, setSessionMinutes] = useState<number>(30);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [templateUrl, setTemplateUrl] = useState('');
@@ -96,8 +111,8 @@ export function ProxySettingsPage({
   const [remoteAuth, setRemoteAuth] = useState(false);
   const [remotePassword, setRemotePassword] = useState('');
 
-  const [busy, setBusy] = useState<'save-proxy' | 'test-proxy' | 'save-settings' | null>(null);
-  const [testResult, setTestResult] = useState<ProxyTestResult | null>(null);
+  const [busy, setBusy] = useState<'save-proxy' | 'test-mother' | 'test-child' | 'save-settings' | null>(null);
+  const [testResult, setTestResult] = useState<{ label: string; res: ProxyTestResult } | null>(null);
   const [notice, setNotice] = useState<{ tone: 'bamboo' | 'cinnabar'; text: string } | null>(null);
 
   const [leasePage, setLeasePage] = useState(1);
@@ -111,15 +126,17 @@ export function ProxySettingsPage({
         api.activeProxies(),
       ]);
       setSavedProxy(cfg);
+      setMotherMode(cfg.motherMode || 'direct');
+      setMotherLocalProxy(cfg.motherLocalProxy || 'http://127.0.0.1:10808');
       setMode(cfg.mode);
       setLabel(cfg.label);
       setHost(cfg.host);
-      setPort(cfg.port || 443);
+      setPort(cfg.port || 3010);
       setProtocol(cfg.protocol || 'socks5h');
       setCountry(cfg.country || 'US');
       setStateRegion(cfg.state || '');
       setCity(cfg.city || '');
-      setSessionMinutes(cfg.sessionMinutes || 60);
+      setSessionMinutes(cfg.sessionMinutes || 30);
       setUsername(cfg.username || '');
       setPassword('');
       setTemplateUrl('');
@@ -164,7 +181,7 @@ export function ProxySettingsPage({
     } else if (next === 'direct') {
       setLabel('本机直连');
     } else if (next === 'custom_template') {
-      setLabel('自定义动态住宅代理');
+      setLabel('yhm 动态代理模板');
     } else if (next === 'static_list') {
       setLabel('静态代理列表');
     }
@@ -176,6 +193,8 @@ export function ProxySettingsPage({
     setTestResult(null);
     try {
       const saved = await api.saveProxyConfig({
+        motherMode,
+        motherLocalProxy: motherMode === 'local_proxy' ? motherLocalProxy.trim() : undefined,
         mode,
         label,
         host: host.trim(),
@@ -194,18 +213,18 @@ export function ProxySettingsPage({
       setPassword('');
       setTemplateUrl('');
       onChanged();
-      // 保存后立刻自动执行一次 1 秒测通，马上反馈连通与出口状态
-      const testRes = await api.testProxy();
-      setTestResult(testRes);
+      // 保存后自动测通子号通道（母号直连也随时可一键测）
+      const testRes = await api.testProxy('child');
+      setTestResult({ label: '子号通道', res: testRes });
       if (testRes.ok) {
         setNotice({
           tone: 'bamboo',
-          text: `代理配置已保存并测通（出口 ${testRes.publicIpMasked ?? '已就绪'}，耗时 ${testRes.latencyMs}ms）`,
+          text: `配置已保存！母号走「${MOTHER_MODE_LABEL[saved.motherMode]}」，子号通道已测通（出口 ${testRes.publicIpMasked ?? '就绪'}，${testRes.latencyMs}ms）`,
         });
       } else {
         setNotice({
           tone: 'cinnabar',
-          text: `配置已保存，但自动测通未通过：${testRes.message}`,
+          text: `配置已保存，但子号通道测通未通过：${testRes.message}`,
         });
       }
     } catch (err) {
@@ -215,13 +234,13 @@ export function ProxySettingsPage({
     }
   }
 
-  async function runProxyTest() {
-    setBusy('test-proxy');
+  async function runProxyTest(target: 'mother' | 'child') {
+    setBusy(target === 'mother' ? 'test-mother' : 'test-child');
     setNotice(null);
     setTestResult(null);
     try {
-      const res = await api.testProxy();
-      setTestResult(res);
+      const res = await api.testProxy(target);
+      setTestResult({ label: target === 'mother' ? '母号通道' : '子号动态通道', res });
     } catch (err) {
       setNotice({ tone: 'cinnabar', text: err instanceof Error ? err.message : '测通失败' });
     } finally {
@@ -241,7 +260,6 @@ export function ProxySettingsPage({
         remoteAuthEnabled: remoteAuth,
         remotePassword: remotePassword || undefined,
       });
-      // 若刚刚设置了新远程密码或关闭了远程密码，同步更新本会话凭据避免把自己踢回解锁页
       if (!saved.remoteAuthEnabled) {
         setSavedRemotePassword('');
       } else if (remotePassword.trim()) {
@@ -278,23 +296,59 @@ export function ProxySettingsPage({
       <div className="tsw-proxy-layout">
         {/* 上半区：双列配置卡（独立控高，不撑破整屏） */}
         <div className="tsw-proxy-top-grid">
-          {/* 卡片 A：按需代理来源配置 */}
+          {/* 卡片 A：母子分流代理架构 */}
           <div className="tsw-proxy-card">
-            <Stack gap="sm">
-              <Group justify="space-between">
+            <Stack gap="xs">
+              <Group justify="space-between" wrap="wrap" gap={6}>
                 <Group gap={8}>
                   <Icon name="proxy" size={16} style={{ color: 'var(--tsw-primary)' }} />
                   <Text fw={600} size="sm">
-                    按需代理来源配置
+                    母子分流代理策略
                   </Text>
                 </Group>
-                <Badge size="xs" color={mode === 'direct' ? 'gray' : 'azure'} variant="light">
-                  {savedProxy?.mode === 'direct' ? '当前直连' : `当前：${savedProxy?.label ?? mode}`}
-                </Badge>
+                <Group gap={5}>
+                  <Badge size="xs" color="teal" variant="light">
+                    母号：{MOTHER_MODE_LABEL[savedProxy?.motherMode ?? motherMode]}
+                  </Badge>
+                  <Badge size="xs" color={mode === 'direct' ? 'gray' : 'blue'} variant="light">
+                    子号：{savedProxy?.mode === 'direct' ? '直连' : savedProxy?.label ?? mode}
+                  </Badge>
+                </Group>
               </Group>
 
+              {/* 母号独立通道（默认本机直连 / v2rayN TUN） */}
+              <div>
+                <Text size="xs" fw={600} c="dimmed" mb={4}>
+                  母号通道（发现空间 / 成员管理 / 发邀请 / 设 Owner）
+                </Text>
+                <SegmentedControl
+                  size="xs"
+                  fullWidth
+                  value={motherMode}
+                  onChange={(v) => setMotherMode(v as MotherProxyMode)}
+                  data={[
+                    { value: 'direct', label: '本机直连 / v2rayN TUN（推荐）' },
+                    { value: 'local_proxy', label: '本机代理端口' },
+                    { value: 'same_as_child', label: '复用子号动态代理' },
+                  ]}
+                />
+              </div>
+
+              {motherMode === 'local_proxy' ? (
+                <TextInput
+                  label="母号本机代理地址"
+                  size="xs"
+                  placeholder="如 http://127.0.0.1:10808 或 socks5h://127.0.0.1:10808"
+                  styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)', fontSize: 12 } }}
+                  value={motherLocalProxy}
+                  onChange={(e) => setMotherLocalProxy(e.currentTarget.value)}
+                />
+              ) : null}
+
+              <Divider label="子号通道（接受邀请入群 · 内置 IPv4 预解析与 us/sg 自动分流）" labelPosition="left" />
+
               <Select
-                label="代理模式"
+                label="子号动态代理模式"
                 size="xs"
                 allowDeselect={false}
                 data={MODE_OPTIONS}
@@ -311,7 +365,7 @@ export function ProxySettingsPage({
                       label="代理用户名"
                       size="xs"
                       autoComplete="off"
-                      placeholder="供应商账号"
+                      placeholder="供应商基础账号"
                       value={username}
                       onChange={(e) => setUsername(e.currentTarget.value)}
                     />
@@ -380,7 +434,7 @@ export function ProxySettingsPage({
                       max={180}
                       allowDecimal={false}
                       value={sessionMinutes}
-                      onChange={(v) => setSessionMinutes(Number(v) || 60)}
+                      onChange={(v) => setSessionMinutes(Number(v) || 30)}
                     />
                   </SimpleGrid>
                 </>
@@ -389,13 +443,13 @@ export function ProxySettingsPage({
               {mode === 'custom_template' ? (
                 <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="xs">
                   <TextInput
-                    label="动态 Sticky 模板 URL"
+                    label="粘贴 yhm-gpt--register 代理串（自动重写 sid / region / us-sg 网关）"
                     size="xs"
                     style={{ gridColumn: 'span 2' }}
                     placeholder={
                       savedProxy?.templateSet
                         ? `已保存：${savedProxy.templateMasked}（留空不变）`
-                        : 'socks5h://user-sid-{session}-t-{minutes}:pass@host:8000'
+                        : 'socks5h://user-region-US-sid-auto:pass@us.arxlabs.io:3010'
                     }
                     styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)', fontSize: 12 } }}
                     value={templateUrl}
@@ -408,7 +462,7 @@ export function ProxySettingsPage({
                     max={720}
                     allowDecimal={false}
                     value={sessionMinutes}
-                    onChange={(v) => setSessionMinutes(Number(v) || 60)}
+                    onChange={(v) => setSessionMinutes(Number(v) || 30)}
                   />
                 </SimpleGrid>
               ) : null}
@@ -426,32 +480,42 @@ export function ProxySettingsPage({
               ) : null}
 
               {testResult ? (
-                <Alert color={testResult.ok ? 'bamboo' : 'cinnabar'} variant="light" py={6}>
+                <Alert color={testResult.res.ok ? 'bamboo' : 'cinnabar'} variant="light" py={6}>
                   <Group justify="space-between" wrap="wrap">
                     <Text size="xs" fw={600}>
-                      {testResult.message}
+                      [{testResult.label}] {testResult.res.message}
                     </Text>
                     <Text size="xs" ff="monospace">
-                      {testResult.latencyMs}ms
+                      {testResult.res.latencyMs}ms
                     </Text>
                   </Group>
-                  {testResult.ok ? (
+                  {testResult.res.ok ? (
                     <Text size="xs" ff="monospace" mt={2}>
-                      会话：{testResult.sessionTag} · 指纹：{testResult.exitFingerprint} · 出口：{testResult.publicIpMasked}
+                      会话：{testResult.res.sessionTag} · 指纹：{testResult.res.exitFingerprint} · 出口：
+                      {testResult.res.publicIpMasked}
                     </Text>
                   ) : null}
                 </Alert>
               ) : null}
 
-              <Group justify="flex-end" mt={4}>
+              <Group justify="flex-end" mt={4} gap={6}>
                 <Button
                   variant="default"
                   size="xs"
-                  loading={busy === 'test-proxy'}
+                  loading={busy === 'test-mother'}
                   disabled={busy !== null}
-                  onClick={() => void runProxyTest()}
+                  onClick={() => void runProxyTest('mother')}
                 >
-                  1 秒测通
+                  测通母号
+                </Button>
+                <Button
+                  variant="default"
+                  size="xs"
+                  loading={busy === 'test-child'}
+                  disabled={busy !== null}
+                  onClick={() => void runProxyTest('child')}
+                >
+                  测通子号
                 </Button>
                 <Button
                   size="xs"
@@ -459,7 +523,7 @@ export function ProxySettingsPage({
                   disabled={busy !== null}
                   onClick={() => void saveProxy()}
                 >
-                  保存并测通
+                  保存配置并测通
                 </Button>
               </Group>
             </Stack>
@@ -563,7 +627,7 @@ export function ProxySettingsPage({
               </Badge>
             </Group>
             <Text size="xs" c="dimmed">
-              一账号一条独立 Sticky 链路，任务结束立即释放
+              母号默认直连本机 TUN；子号按需秒级生成独立 IPv4 Sticky 链路，结束自动释放
             </Text>
           </div>
 
@@ -574,8 +638,8 @@ export function ProxySettingsPage({
                   <Table.Tr>
                     <Table.Th w={96}>角色</Table.Th>
                     <Table.Th>绑定账号</Table.Th>
-                    <Table.Th>Sticky 会话</Table.Th>
-                    <Table.Th>脱敏出口指纹</Table.Th>
+                    <Table.Th>通道 / 会话</Table.Th>
+                    <Table.Th>出口 / 网关</Table.Th>
                     <Table.Th>已持续时长</Table.Th>
                   </Table.Tr>
                 </Table.Thead>
@@ -585,7 +649,7 @@ export function ProxySettingsPage({
                       <Table.Td>
                         <Badge
                           size="xs"
-                          color={lease.ownerKind === 'mother' ? 'azure' : 'celadon'}
+                          color={lease.ownerKind === 'mother' ? 'teal' : 'blue'}
                           variant="light"
                         >
                           {lease.ownerKind === 'mother' ? '母号链路' : '子号链路'}
@@ -606,7 +670,7 @@ export function ProxySettingsPage({
             ) : (
               <div className="tsw-empty-box" style={{ minHeight: 120 }}>
                 <Text c="dimmed" size="xs">
-                  当前空闲，暂无活跃代理链路（启动流水线时将按需秒级生成）
+                  当前空闲，暂无活跃代理链路（启动流水线时将按母子分流策略自动分配）
                 </Text>
               </div>
             )}

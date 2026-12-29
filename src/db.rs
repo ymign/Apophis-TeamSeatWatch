@@ -485,6 +485,8 @@ impl Database {
     pub async fn get_proxy_config_view(&self) -> AppResult<ProxyConfigView> {
         let (public, secret, updated_at) = self.load_proxy_config().await?;
         Ok(ProxyConfigView {
+            mother_mode: public.mother_mode,
+            mother_local_proxy: public.mother_local_proxy,
             mode: public.mode,
             label: public.label,
             host: public.host,

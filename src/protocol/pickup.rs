@@ -614,13 +614,30 @@ fn extract_explicit_code_from_value(val: &Value) -> Option<String> {
             }
         }
     }
-    if let Some(nested) = obj.get("data").and_then(Value::as_object) {
-        for key in ["verificationCode", "verification_code", "code", "otp"] {
-            if let Some(s) = nested.get(key).and_then(Value::as_str).map(str::trim) {
-                if is_six_digits(s) {
-                    return Some(s.to_string());
+    if let Some(data_val) = obj.get("data") {
+        match data_val {
+            Value::String(s) if is_six_digits(s.trim()) => return Some(s.trim().to_string()),
+            Value::Number(n) => {
+                let s = n.to_string();
+                if is_six_digits(&s) {
+                    return Some(s);
                 }
             }
+            Value::Object(nested) => {
+                for key in ["verificationCode", "verification_code", "code", "otp"] {
+                    if let Some(v) = nested.get(key) {
+                        let candidate = match v {
+                            Value::String(s) => s.trim().to_string(),
+                            Value::Number(n) => n.to_string(),
+                            _ => String::new(),
+                        };
+                        if is_six_digits(&candidate) {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     None
@@ -845,5 +862,20 @@ mod tests {
 
         let text = "To: user123456@outlook.com\nColor: #654321\nYour ChatGPT log-in code is 908172.";
         assert_eq!(extract_otp_from_text(text).as_deref(), Some("908172"));
+    }
+
+    #[test]
+    fn supports_plus_v4_getcode_api_format() {
+        let url = Url::parse("http://198.51.100.10:28017/api/plus/v4/getcode?id=demo_user@example.com").unwrap();
+        match detect_adapter(&url, "demo_user@example.com") {
+            PickupAdapter::GenericDirect { is_api_path, .. } => assert!(is_api_path),
+            other => panic!("expected GenericDirect api adapter, got {other:?}"),
+        }
+        assert!(parse_json_messages(r#"{"success":false,"code":"no_code","retryable":true}"#)
+            .unwrap()
+            .is_empty());
+        let msgs = parse_json_messages(r#"{"success":true,"data":"615294"}"#).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(extract_message_otp(&msgs[0]).as_deref(), Some("615294"));
     }
 }

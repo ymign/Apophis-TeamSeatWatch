@@ -636,8 +636,18 @@ async fn save_proxy_config(
     Ok(Json(saved))
 }
 
-async fn test_proxy(State(state): State<AppState>) -> AppResult<Json<ProxyTestResult>> {
-    Ok(Json(state.proxy.test_connectivity().await?))
+#[derive(Deserialize)]
+struct ProxyTestQuery {
+    target: Option<String>,
+}
+
+async fn test_proxy(
+    State(state): State<AppState>,
+    Query(q): Query<ProxyTestQuery>,
+) -> AppResult<Json<ProxyTestResult>> {
+    Ok(Json(
+        state.proxy.test_connectivity(q.target.as_deref()).await?,
+    ))
 }
 
 async fn list_active_proxies(

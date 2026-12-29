@@ -1539,7 +1539,11 @@ impl PipelineEngine {
             .count_claimable_pool_children(run_id, &ws_non_mother_emails)
             .await
             .unwrap_or(0);
-        if snapshot.remaining_default_seats <= 0 && existing_bound.is_empty() && claimable_own == 0 {
+        if run.run_mode != "discover_only"
+            && snapshot.remaining_default_seats <= 0
+            && existing_bound.is_empty()
+            && claimable_own == 0
+        {
             let msg = format!(
                 "空间「{}」已满席（已占 {}/{}），无剩余空位可邀请，已跳过",
                 ws_name, snapshot.seat_used, snapshot.seat_limit

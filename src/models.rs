@@ -42,11 +42,19 @@ pub struct UpdateSettingsRequest {
     pub remote_password: Option<String>,
 }
 
+fn default_mother_proxy_mode() -> String {
+    "direct".to_string()
+}
+
 /// 代理模式配置（不包含明文密码返回给前端）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyConfigView {
-    /// direct | cliproxy | b2proxy | proxy1024 | custom_template | static_list
+    /// 母号通道：direct（默认，走本机直连/v2rayN TUN）| local_proxy | same_as_child
+    pub mother_mode: String,
+    /// 母号本机代理地址（仅 mother_mode = local_proxy 时使用，如 http://127.0.0.1:10808）
+    pub mother_local_proxy: String,
+    /// 子号通道：direct | cliproxy | b2proxy | proxy1024 | custom_template | static_list
     pub mode: String,
     pub label: String,
     pub host: String,
@@ -59,7 +67,7 @@ pub struct ProxyConfigView {
     pub session_minutes: u32,
     pub username: String,
     pub password_set: bool,
-    /// 自定义动态模板（例如 socks5h://user-sid-{session}-t-{minutes}:pass@host:port），回传时隐藏密码段
+    /// 自定义动态模板（支持 yhm-gpt--register 原样代理串或 {session}/{minutes}），回传时隐藏密码段
     pub template_masked: String,
     pub template_set: bool,
     /// 静态代理条数
@@ -81,6 +89,10 @@ pub struct ProxySecretPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyPublicConfig {
+    #[serde(default = "default_mother_proxy_mode")]
+    pub mother_mode: String,
+    #[serde(default)]
+    pub mother_local_proxy: String,
     pub mode: String,
     pub label: String,
     pub host: String,
@@ -95,6 +107,8 @@ pub struct ProxyPublicConfig {
 impl Default for ProxyPublicConfig {
     fn default() -> Self {
         Self {
+            mother_mode: default_mother_proxy_mode(),
+            mother_local_proxy: String::new(),
             mode: "direct".to_string(),
             label: "本机直连".to_string(),
             host: String::new(),
@@ -111,6 +125,8 @@ impl Default for ProxyPublicConfig {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveProxyConfigRequest {
+    pub mother_mode: Option<String>,
+    pub mother_local_proxy: Option<String>,
     pub mode: String,
     pub label: Option<String>,
     pub host: Option<String>,

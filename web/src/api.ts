@@ -273,7 +273,10 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
-  testProxy: () => request<ProxyTestResult>('/proxy/test', { method: 'POST' }),
+  testProxy: (target?: 'mother' | 'child') =>
+    request<ProxyTestResult>(target ? `/proxy/test?target=${target}` : '/proxy/test', {
+      method: 'POST',
+    }),
   activeProxies: () => request<ActiveProxyLeaseView[]>('/proxy/active'),
 };
 
