@@ -23,6 +23,7 @@ import { PaginationFooter } from '../components/PaginationFooter';
 import {
   computeMotherMeta,
   copyToClipboard,
+  formatDateOnly,
   RUN_STATUS_META,
   workspaceRemainingSeats,
   type MotherComputedMeta,
@@ -33,9 +34,9 @@ type PresetTab =
   | 'all'
   | 'undiscovered'
   | 'available'
+  | 'pending_seats'
   | 'full'
   | 'running'
-  | 'partial'
   | 'completed'
   | 'unusable'
   | 'failed';
@@ -43,19 +44,19 @@ type PresetTab =
 const PRESET_TABS: { value: PresetTab; label: string }[] = [
   { value: 'all', label: '全部母号' },
   { value: 'undiscovered', label: '未发现' },
-  { value: 'available', label: '有空位可邀' },
+  { value: 'available', label: '有可用席位' },
+  { value: 'pending_seats', label: '有暂缓席位' },
   { value: 'full', label: '已满席' },
   { value: 'running', label: '执行中' },
-  { value: 'partial', label: '部分完成' },
   { value: 'completed', label: '已成Owner' },
   { value: 'unusable', label: '无可用空间' },
   { value: 'failed', label: '异常失败' },
 ];
 
 const DISCOVERY_OPTIONS = [
-  { value: 'all', label: '全部发现状态' },
+  { value: 'all', label: '全部空间状态' },
   { value: 'undiscovered', label: '尚未发现空间' },
-  { value: 'available', label: '已发现 · 有空位可用' },
+  { value: 'available', label: '已发现 · 有可用席位' },
   { value: 'full', label: '已发现 · 已满席' },
   { value: 'no_workspace', label: '无 Team 空间' },
   { value: 'not_owner', label: '非空间所有者' },
@@ -65,9 +66,10 @@ const DISCOVERY_OPTIONS = [
 
 const SEAT_OPTIONS = [
   { value: 'all', label: '全部席位情况' },
-  { value: 'has_seat', label: '有剩余空位 (余 ≥ 1)' },
-  { value: 'ge_4', label: '空位充足 (余 ≥ 4)' },
-  { value: 'full', label: '已满席 (余 0)' },
+  { value: 'has_seat', label: '有可用席位 (≥ 1)' },
+  { value: 'ge_4', label: '可用席位充足 (≥ 4)' },
+  { value: 'has_pending', label: '存在暂缓席位' },
+  { value: 'full', label: '已满席 (可用 0)' },
 ];
 
 const OWNER_OPTIONS = [
@@ -78,9 +80,10 @@ const OWNER_OPTIONS = [
 ];
 
 const TOTP_OPTIONS = [
-  { value: 'all', label: '全部安全配置' },
+  { value: 'all', label: '全部凭据配置' },
   { value: 'has_2fa', label: '已配置 2FA' },
   { value: 'no_2fa', label: '未配置 2FA' },
+  { value: 'has_pickup', label: '已配置取件 URL' },
 ];
 
 const SESSION_OPTIONS = [
@@ -94,10 +97,11 @@ function optionLabel(options: { value: string; label: string }[], value: string)
 }
 
 /**
- * 母号管理主工作台（默认首页，对标「少司命」账号管理 + Studio 批量执行范式）：
- * - 一母号一行，直显已发现空间、角色、已用/剩余席位与 Owner 进度；
- * - 顶部快捷状态标签 + 可折叠多维筛选器 + 激活筛选胶囊；
- * - 勾选母号后点击「发现空间」或「邀请并设 Owner」在宽屏 Studio 弹窗中执行；未勾选时弹窗确认按当前筛选全量带入。
+ * 母号管理与空间席位工作台（唯一主控台）：
+ * - 平时只需导入母号（支持 3 段 2FA 或 4 段含取件 URL）；
+ * - 一行直显：空间状态（名称/角色/订阅/有效期）、空间成员数、可用席位、暂缓席位；
+ * - 点击「空间成员」秒开查看所有席位账号并支持直接移除成员/撤回暂缓邀请；
+ * - 点击「邀请」弹出窗口现场粘贴/上传本次要邀请的子号（4 段含取件 URL 优先走邮箱验证码登录）。
  */
 export function MothersPage({
   mothers,
@@ -106,6 +110,7 @@ export function MothersPage({
   onReload,
   onOpenImport,
   onOpenStudio,
+  onOpenInviteModal,
   onOpenTaskCenter,
   onOpenDetail,
   onOpenLogs,
@@ -117,6 +122,7 @@ export function MothersPage({
   onReload: () => void;
   onOpenImport: () => void;
   onOpenStudio: (kind: BatchKind, motherIds: string[]) => void;
+  onOpenInviteModal: (mother: MotherAccountView, runId?: string) => void;
   onOpenTaskCenter: () => void;
   onOpenDetail: (mother: MotherAccountView) => void;
   onOpenLogs: (target: LogTarget) => void;
@@ -126,7 +132,6 @@ export function MothersPage({
   const [search, setSearch] = useState('');
   const [filterOpen, setFilterOpen] = useState(false);
 
-  // 结构化多维筛选条件
   const [filterDiscovery, setFilterDiscovery] = useState('all');
   const [filterSeat, setFilterSeat] = useState('all');
   const [filterOwner, setFilterOwner] = useState('all');
@@ -137,18 +142,16 @@ export function MothersPage({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'teal' | 'red' | 'blue'; text: string } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [confirmAction, setConfirmAction] = useState<{ kind: BatchKind; ids: string[] } | null>(null);
+  const [confirmDiscoverIds, setConfirmDiscoverIds] = useState<string[] | null>(null);
 
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
 
-  // 预先为每个母号计算空间发现分类与剩余席位汇总，避免重复遍历
   const enriched = useMemo(
     () => mothers.map((item) => ({ item, meta: computeMotherMeta(item) })),
     [mothers],
   );
 
-  // 清理已被删除母号的勾选 ID
   useEffect(() => {
     const valid = new Set(mothers.map((m) => m.id));
     setSelected((prev) => {
@@ -174,13 +177,13 @@ export function MothersPage({
       case 'undiscovered':
         return meta.discoveryCategory === 'undiscovered' && item.status !== 'running';
       case 'available':
-        return meta.hasAvailableSeat && item.status !== 'completed';
+        return meta.hasAvailableSeat;
+      case 'pending_seats':
+        return meta.totalPendingSeats > 0;
       case 'full':
         return meta.isFullSeat;
       case 'running':
         return item.status === 'running';
-      case 'partial':
-        return item.status === 'partial' || meta.ownerCategory === 'partial';
       case 'completed':
         return item.status === 'completed' || meta.ownerCategory === 'completed';
       case 'unusable':
@@ -192,15 +195,14 @@ export function MothersPage({
     }
   }
 
-  // 顶部各预设标签实时计数
   const tabCounts = useMemo(() => {
     const map: Record<PresetTab, number> = {
       all: enriched.length,
       undiscovered: 0,
       available: 0,
+      pending_seats: 0,
       full: 0,
       running: 0,
-      partial: 0,
       completed: 0,
       unusable: 0,
       failed: 0,
@@ -223,10 +225,12 @@ export function MothersPage({
       if (filterDiscovery !== 'all' && meta.discoveryCategory !== filterDiscovery) return false;
       if (filterSeat === 'has_seat' && !meta.hasAvailableSeat) return false;
       if (filterSeat === 'ge_4' && meta.totalRemainingSeats < 4) return false;
+      if (filterSeat === 'has_pending' && meta.totalPendingSeats <= 0) return false;
       if (filterSeat === 'full' && !meta.isFullSeat) return false;
       if (filterOwner !== 'all' && meta.ownerCategory !== filterOwner) return false;
       if (filterTotp === 'has_2fa' && !item.hasTotp) return false;
       if (filterTotp === 'no_2fa' && item.hasTotp) return false;
+      if (filterTotp === 'has_pickup' && !item.hasPickupUrl) return false;
       if (filterSession === 'valid' && !item.hasValidSession) return false;
       if (filterSession === 'need_login' && item.hasValidSession) return false;
 
@@ -244,14 +248,14 @@ export function MothersPage({
     if (filterDiscovery !== 'all') {
       chips.push({
         key: 'discovery',
-        label: `发现状态：${optionLabel(DISCOVERY_OPTIONS, filterDiscovery)}`,
+        label: `空间状态：${optionLabel(DISCOVERY_OPTIONS, filterDiscovery)}`,
         clear: () => setFilterDiscovery('all'),
       });
     }
     if (filterSeat !== 'all') {
       chips.push({
         key: 'seat',
-        label: `剩余席位：${optionLabel(SEAT_OPTIONS, filterSeat)}`,
+        label: `席位：${optionLabel(SEAT_OPTIONS, filterSeat)}`,
         clear: () => setFilterSeat('all'),
       });
     }
@@ -265,7 +269,7 @@ export function MothersPage({
     if (filterTotp !== 'all') {
       chips.push({
         key: 'totp',
-        label: `安全：${optionLabel(TOTP_OPTIONS, filterTotp)}`,
+        label: `凭据：${optionLabel(TOTP_OPTIONS, filterTotp)}`,
         clear: () => setFilterTotp('all'),
       });
     }
@@ -311,17 +315,16 @@ export function MothersPage({
     });
   }
 
-  /** 触发批量发现或批量邀请 Studio：有勾选即跑所选，无勾选则弹窗确认带入当前筛选全部母号。 */
-  function triggerBatchStudio(kind: BatchKind) {
+  function triggerBatchDiscover() {
     if (selected.size > 0) {
-      onOpenStudio(kind, [...selected]);
+      onOpenStudio('discover', [...selected]);
       return;
     }
     if (!filtered.length) {
-      setNotice({ tone: 'red', text: '当前筛选视图下没有可操作的母号，请先导入母号或调整筛选条件。' });
+      setNotice({ tone: 'red', text: '当前筛选视图下没有可同步的母号，请先导入母号或调整筛选条件。' });
       return;
     }
-    setConfirmAction({ kind, ids: filtered.map((r) => r.item.id) });
+    setConfirmDiscoverIds(filtered.map((r) => r.item.id));
   }
 
   async function handleExport(format: 'txt' | 'emails', useSelectedOnly: boolean) {
@@ -404,26 +407,38 @@ export function MothersPage({
                 leftSection={<Icon name="download" size={13} />}
                 rightSection={<Icon name="chevron-down" size={12} />}
               >
-                导出母号
+                导出
               </Button>
             </Menu.Target>
             <Menu.Dropdown>
-              <Menu.Label>按当前筛选导出 ({filtered.length})</Menu.Label>
+              <Menu.Label>母号导出 ({filtered.length})</Menu.Label>
               <Menu.Item onClick={() => void handleExport('txt', false)}>
-                导出当前筛选凭据 (TXT)
+                导出当前筛选母号 (TXT)
               </Menu.Item>
               <Menu.Item onClick={() => void handleExport('emails', false)}>
-                导出当前筛选纯邮箱 (TXT)
+                导出当前筛选母号邮箱 (TXT)
               </Menu.Item>
               {selected.size > 0 ? (
-                <>
-                  <Menu.Divider />
-                  <Menu.Label>按已勾选导出 ({selected.size})</Menu.Label>
-                  <Menu.Item onClick={() => void handleExport('txt', true)}>
-                    仅导出勾选母号凭据 (TXT)
-                  </Menu.Item>
-                </>
+                <Menu.Item onClick={() => void handleExport('txt', true)}>
+                  仅导出勾选母号 (TXT · {selected.size})
+                </Menu.Item>
               ) : null}
+              <Menu.Divider />
+              <Menu.Label>空间与子号成果导出</Menu.Label>
+              <Menu.Item
+                onClick={() =>
+                  void downloadFile('/exports/owner-children.txt', 'owner-children.txt')
+                }
+              >
+                导出全部已成 Owner 子号 (TXT)
+              </Menu.Item>
+              <Menu.Item
+                onClick={() =>
+                  void downloadFile('/exports/workspace-summary.csv', 'workspace-summary.csv')
+                }
+              >
+                导出空间成员汇总报表 (CSV)
+              </Menu.Item>
             </Menu.Dropdown>
           </Menu>
           <Button size="xs" leftSection={<Icon name="upload" size={13} />} onClick={onOpenImport}>
@@ -432,33 +447,33 @@ export function MothersPage({
         </Group>
       </div>
 
-      {/* 可折叠多维结构化筛选卡片（对标「少司命」筛选网格） */}
+      {/* 可折叠多维结构化筛选卡片 */}
       {filterOpen ? (
         <div className="tsw-filter-panel">
           <div className="tsw-filter-grid">
             <Select
-              label="空间发现状态"
+              label="空间状态"
               size="xs"
               data={DISCOVERY_OPTIONS}
               value={filterDiscovery}
               onChange={(v) => setFilterDiscovery(v ?? 'all')}
             />
             <Select
-              label="剩余席位条件"
+              label="可用 / 暂缓席位"
               size="xs"
               data={SEAT_OPTIONS}
               value={filterSeat}
               onChange={(v) => setFilterSeat(v ?? 'all')}
             />
             <Select
-              label="所有者完成进度"
+              label="所有者进度"
               size="xs"
               data={OWNER_OPTIONS}
               value={filterOwner}
               onChange={(v) => setFilterOwner(v ?? 'all')}
             />
             <Select
-              label="2FA 安全配置"
+              label="2FA / 取件 URL"
               size="xs"
               data={TOTP_OPTIONS}
               value={filterTotp}
@@ -493,7 +508,7 @@ export function MothersPage({
             <TextInput
               placeholder="搜索母号邮箱或空间名称..."
               size="xs"
-              w={236}
+              w={240}
               leftSection={<Icon name="search" size={13} />}
               value={search}
               onChange={(e) => setSearch(e.currentTarget.value)}
@@ -532,19 +547,12 @@ export function MothersPage({
               variant="light"
               color="cyan"
               leftSection={<Icon name="compass" size={13} />}
-              onClick={() => triggerBatchStudio('discover')}
+              onClick={triggerBatchDiscover}
             >
-              {selected.size > 0 ? `发现空间 (${selected.size})` : '发现空间'}
-            </Button>
-            <Button
-              size="xs"
-              leftSection={<Icon name="play" size={13} />}
-              onClick={() => triggerBatchStudio('invite_owner')}
-            >
-              {selected.size > 0 ? `邀请并设 Owner (${selected.size})` : '邀请并设 Owner'}
+              {selected.size > 0 ? `批量发现/同步空间 (${selected.size})` : '批量发现/同步空间'}
             </Button>
 
-            <Menu shadow="md" width={190} position="bottom-end">
+            <Menu shadow="md" width={200} position="bottom-end">
               <Menu.Target>
                 <Button
                   size="xs"
@@ -559,7 +567,17 @@ export function MothersPage({
                   leftSection={<Icon name="copy" size={13} />}
                   onClick={() => void handleCopyFilteredEmails()}
                 >
-                  {selected.size > 0 ? `复制已选邮箱 (${selected.size})` : `复制筛选邮箱 (${filtered.length})`}
+                  {selected.size > 0
+                    ? `复制已选邮箱 (${selected.size})`
+                    : `复制筛选邮箱 (${filtered.length})`}
+                </Menu.Item>
+                <Menu.Item
+                  leftSection={<Icon name="download" size={13} />}
+                  onClick={() =>
+                    void downloadFile('/exports/owner-children.txt', 'owner-children.txt')
+                  }
+                >
+                  导出全部 Owner 子号 (TXT)
                 </Menu.Item>
                 <Menu.Item
                   leftSection={<Icon name="download" size={13} />}
@@ -567,7 +585,7 @@ export function MothersPage({
                     void downloadFile('/exports/workspace-summary.csv', 'workspace-summary.csv')
                   }
                 >
-                  导出空间归属汇总 (CSV)
+                  导出空间汇总 (CSV)
                 </Menu.Item>
                 <Menu.Divider />
                 <Menu.Item
@@ -583,7 +601,6 @@ export function MothersPage({
           </Group>
         </Group>
 
-        {/* 已激活的多维筛选胶囊条 */}
         {activeFilterChips.length > 0 ? (
           <div className="tsw-active-chips">
             <span className="tsw-chips-prefix">当前筛选 {activeFilterChips.length}</span>
@@ -624,7 +641,7 @@ export function MothersPage({
       <div className="tsw-table-card">
         <div className="tsw-table-scroll">
           {pageItems.length > 0 ? (
-            <Table highlightOnHover verticalSpacing={8} horizontalSpacing={12} miw={980}>
+            <Table highlightOnHover verticalSpacing={8} horizontalSpacing={12} miw={1040}>
               <Table.Thead>
                 <Table.Tr>
                   <Table.Th w={40}>
@@ -635,11 +652,11 @@ export function MothersPage({
                       aria-label="全选当前页母号"
                     />
                   </Table.Th>
-                  <Table.Th w={248}>母号邮箱 / 安全</Table.Th>
-                  <Table.Th>已发现空间与席位</Table.Th>
-                  <Table.Th w={132}>Owner 进度</Table.Th>
-                  <Table.Th w={170}>当前状态</Table.Th>
-                  <Table.Th w={236} ta="right">
+                  <Table.Th w={248}>母号邮箱 / 凭据</Table.Th>
+                  <Table.Th w={230}>空间状态</Table.Th>
+                  <Table.Th w={218}>成员 / 可用席位 / 暂缓席位</Table.Th>
+                  <Table.Th w={140}>当前状态</Table.Th>
+                  <Table.Th w={254} ta="right">
                     操作
                   </Table.Th>
                 </Table.Tr>
@@ -651,10 +668,6 @@ export function MothersPage({
                     colorVar: 'var(--tsw-muted)',
                     badgeColor: 'gray',
                   };
-                  const failedChildTotal = (m.workspaces ?? []).reduce(
-                    (acc, w) => acc + (w.failedCount || 0),
-                    0,
-                  );
 
                   return (
                     <Table.Tr key={m.id}>
@@ -691,12 +704,17 @@ export function MothersPage({
                             <span className="tsw-mono-ellipsis">{m.email}</span>
                             <Icon name={copiedId === m.id ? 'check' : 'copy'} size={12} />
                           </button>
-                          <Group gap={5}>
+                          <Group gap={5} wrap="wrap">
                             <Badge size="xs" variant="light" color={m.hasTotp ? 'teal' : 'gray'}>
-                              {m.hasTotp ? '2FA' : '无 2FA'}
+                              {m.hasTotp ? '2FA' : '无2FA'}
                             </Badge>
-                            {m.hasValidSession ? (
+                            {m.hasPickupUrl ? (
                               <Badge size="xs" variant="light" color="blue">
+                                取件URL
+                              </Badge>
+                            ) : null}
+                            {m.hasValidSession ? (
+                              <Badge size="xs" variant="light" color="cyan">
                                 会话有效
                               </Badge>
                             ) : (
@@ -712,14 +730,13 @@ export function MothersPage({
                         {m.workspaces && m.workspaces.length > 0 ? (
                           <div className="tsw-ws-stack">
                             {m.workspaces.map((ws) => {
-                              const rem = workspaceRemainingSeats(ws);
                               const isOwner = ws.role === 'owner';
                               return (
                                 <Tooltip
                                   key={ws.runId}
-                                  label="点击直接查看已保存的空间详情、席位与成员列表（无需重新同步）"
+                                  label="点击直接查看空间成员、其他席位账号并支持移除成员（无需重新同步）"
                                   withArrow
-                                  openDelay={250}
+                                  openDelay={220}
                                 >
                                   <button
                                     type="button"
@@ -736,14 +753,19 @@ export function MothersPage({
                                     >
                                       {isOwner ? 'Owner' : ws.role}
                                     </Badge>
-                                    {ws.seatLimit != null && ws.seatUsed != null ? (
-                                      <span
-                                        className="tsw-ws-seat-pill"
-                                        data-available={rem && rem > 0 ? 'true' : undefined}
+                                    {ws.subscriptionActive != null ? (
+                                      <Badge
+                                        size="xs"
+                                        variant="light"
+                                        color={ws.subscriptionActive ? 'teal' : 'red'}
                                       >
-                                        {ws.seatUsed}/{ws.seatLimit}
-                                        {rem != null ? (rem > 0 ? ` · 余 ${rem}` : ' · 已满') : ''}
-                                      </span>
+                                        {ws.subscriptionActive ? '正常' : '异常'}
+                                      </Badge>
+                                    ) : null}
+                                    {ws.activeUntil ? (
+                                      <Text size="xs" c="dimmed" ff="monospace">
+                                        至 {formatDateOnly(ws.activeUntil)}
+                                      </Text>
                                     ) : null}
                                   </button>
                                 </Tooltip>
@@ -756,42 +778,47 @@ export function MothersPage({
                               ? '已扫描 · 无 Team 空间'
                               : meta.discoveryCategory === 'not_owner'
                                 ? '已扫描 · 非空间所有者'
-                                : '尚未发现空间'}
+                                : '尚未同步空间'}
                           </Text>
                         )}
                       </Table.Td>
 
                       <Table.Td>
-                        {m.workspaceCount > 0 ? (
-                          <button
-                            type="button"
-                            className="tsw-child-summary-btn"
-                            onClick={() => onOpenDetail(m)}
-                            title="点击查看空间与子号明细"
-                          >
-                            <Badge
-                              size="xs"
-                              variant="light"
-                              color={
-                                failedChildTotal > 0
-                                  ? 'red'
-                                  : m.ownerChildrenCount > 0
-                                    ? 'teal'
-                                    : 'gray'
-                              }
-                            >
-                              {m.ownerChildrenCount} Owner
-                            </Badge>
-                            {failedChildTotal > 0 ? (
-                              <Text size="xs" c="red" fw={600}>
-                                {failedChildTotal} 失败
-                              </Text>
-                            ) : meta.hasAvailableSeat ? (
-                              <Text size="xs" c="blue" ff="monospace">
-                                余 {meta.totalRemainingSeats}
-                              </Text>
-                            ) : null}
-                          </button>
+                        {m.workspaces && m.workspaces.length > 0 ? (
+                          <Stack gap={4}>
+                            {m.workspaces.map((ws) => {
+                              const rem = workspaceRemainingSeats(ws);
+                              const pending = ws.pendingInvitesCount ?? 0;
+                              const members = ws.memberCount ?? ws.seatUsed;
+                              return (
+                                <button
+                                  key={`seat-${ws.runId}`}
+                                  type="button"
+                                  className="tsw-child-summary-btn"
+                                  onClick={() => onOpenDetail(m)}
+                                  title="点击查看空间全部成员、暂缓席位与移除成员"
+                                >
+                                  <Badge size="xs" variant="light" color="gray">
+                                    成员 {members ?? '—'}/{ws.seatLimit ?? '—'}
+                                  </Badge>
+                                  <Badge
+                                    size="xs"
+                                    variant="light"
+                                    color={rem != null && rem > 0 ? 'blue' : 'gray'}
+                                  >
+                                    可用 {rem ?? '—'}
+                                  </Badge>
+                                  <Badge
+                                    size="xs"
+                                    variant="light"
+                                    color={pending > 0 ? 'orange' : 'gray'}
+                                  >
+                                    暂缓 {pending}
+                                  </Badge>
+                                </button>
+                              );
+                            })}
+                          </Stack>
                         ) : (
                           <Text size="xs" c="dimmed">
                             —
@@ -810,11 +837,15 @@ export function MothersPage({
                                 size="xs"
                                 c={m.status === 'failed' ? 'red' : 'dimmed'}
                                 lineClamp={1}
-                                style={{ maxWidth: 162 }}
+                                style={{ maxWidth: 132 }}
                               >
                                 {m.lastErrorMsg}
                               </Text>
                             </Tooltip>
+                          ) : m.ownerChildrenCount > 0 ? (
+                            <Text size="xs" c="teal">
+                              已设 {m.ownerChildrenCount} 位 Owner
+                            </Text>
                           ) : null}
                         </Stack>
                       </Table.Td>
@@ -823,17 +854,17 @@ export function MothersPage({
                         <Group gap={4} justify="flex-end" wrap="nowrap">
                           {m.workspaces && m.workspaces.length > 0 ? (
                             <>
-                              <Tooltip label="直接查看已保存的空间详情、席位与成员表（无需联网）">
+                              <Tooltip label="查看空间状态、其他席位账号、移除成员或撤回暂缓邀请">
                                 <Button
                                   variant="light"
                                   color="cyan"
                                   size="compact-xs"
                                   onClick={() => onOpenDetail(m)}
                                 >
-                                  空间
+                                  成员
                                 </Button>
                               </Tooltip>
-                              <Tooltip label="联网重新扫描该母号最新空间与席位">
+                              <Tooltip label="联网刷新该母号最新空间成员、可用席位与暂缓席位">
                                 <Button
                                   variant="subtle"
                                   color="cyan"
@@ -845,23 +876,23 @@ export function MothersPage({
                               </Tooltip>
                             </>
                           ) : (
-                            <Tooltip label="在发现空间 Studio 中扫描该母号空间与席位">
+                            <Tooltip label="登录母号并扫描其 Team 空间状态与席位">
                               <Button
-                                variant="subtle"
+                                variant="light"
                                 color="cyan"
                                 size="compact-xs"
                                 onClick={() => onOpenStudio('discover', [m.id])}
                               >
-                                发现
+                                发现空间
                               </Button>
                             </Tooltip>
                           )}
-                          <Tooltip label="在邀请设 Owner Studio 中对该母号执行邀请与赋权">
+                          <Tooltip label="弹出窗口现场导入需要邀请的子号（4 段含取件 URL 优先邮箱验证码登录）">
                             <Button
                               variant="light"
                               color="blue"
                               size="compact-xs"
-                              onClick={() => onOpenStudio('invite_owner', [m.id])}
+                              onClick={() => onOpenInviteModal(m)}
                             >
                               邀请
                             </Button>
@@ -886,6 +917,7 @@ export function MothersPage({
                                 id: m.id,
                                 email: m.email,
                                 hasTotp: m.hasTotp,
+                                hasPickupUrl: m.hasPickupUrl,
                               })
                             }
                           >
@@ -908,7 +940,7 @@ export function MothersPage({
               </Text>
               <Text size="xs" c="dimmed">
                 {mothers.length === 0
-                  ? '导入母号后，可勾选母号在 Studio 弹窗里一键批量发现空间或邀请子号并设所有者。'
+                  ? '只需导入母号即可查看空间状态、成员、可用席位与暂缓席位；点击「邀请」弹窗现场导入子号即可自动完成邮箱验证码入群与设所有者。'
                   : '可切换上方快捷标签或清空多维筛选条件查看全部母号。'}
               </Text>
               {mothers.length === 0 ? (
@@ -941,42 +973,38 @@ export function MothersPage({
         />
       </div>
 
-      {/* 未勾选母号时点击批量动作的清晰确认弹窗 */}
+      {/* 未勾选母号时点击批量发现空间的确认弹窗 */}
       <Modal
-        opened={confirmAction !== null}
-        onClose={() => setConfirmAction(null)}
+        opened={confirmDiscoverIds !== null}
+        onClose={() => setConfirmDiscoverIds(null)}
         size={430}
         centered
         radius={12}
+        zIndex={300}
         title={
           <Text fw={700} size="sm">
-            {confirmAction?.kind === 'discover'
-              ? '确认带入「批量发现空间工作台」'
-              : '确认带入「批量邀请并设所有者工作台」'}
+            确认批量发现 / 同步空间
           </Text>
         }
       >
         <Stack gap="md">
           <Text size="sm" c="dimmed" style={{ lineHeight: 1.6 }}>
-            当前列表未勾选母号，是否将<b>当前筛选视图下的全部 {confirmAction?.ids.length ?? 0} 个母号</b>带入{' '}
-            {confirmAction?.kind === 'discover' ? '发现空间 Studio' : '邀请并设所有者 Studio'}？
-            <br />
-            进入弹窗后仍可核对并发、席位策略与空闲子号池余量，确认后再点击开始。
+            当前列表未勾选母号，是否将<b>当前筛选视图下的全部 {confirmDiscoverIds?.length ?? 0} 个母号</b>带入「批量发现空间工作台」同步最新空间状态、成员名单、可用席位与暂缓席位？
           </Text>
           <Group justify="flex-end" gap={8}>
-            <Button size="xs" variant="default" onClick={() => setConfirmAction(null)}>
+            <Button size="xs" variant="default" onClick={() => setConfirmDiscoverIds(null)}>
               取消
             </Button>
             <Button
               size="xs"
               onClick={() => {
-                if (!confirmAction) return;
-                const { kind, ids } = confirmAction;
-                setConfirmAction(null);
-                onOpenStudio(kind, ids);
+                if (!confirmDiscoverIds) return;
+                const ids = confirmDiscoverIds;
+                setConfirmDiscoverIds(null);
+                onOpenStudio('discover', ids);
               }}
             >
-              打开工作台 ({confirmAction?.ids.length ?? 0})
+              打开工作台 ({confirmDiscoverIds?.length ?? 0})
             </Button>
           </Group>
         </Stack>

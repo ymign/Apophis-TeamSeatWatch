@@ -7,6 +7,7 @@ export interface EditMaterialTarget {
   id: string;
   email: string;
   hasTotp: boolean;
+  hasPickupUrl?: boolean | undefined;
 }
 
 export function EditMaterialModal({
@@ -21,6 +22,8 @@ export function EditMaterialModal({
   const [password, setPassword] = useState('');
   const [totpSecret, setTotpSecret] = useState('');
   const [clearTotp, setClearTotp] = useState(false);
+  const [pickupUrl, setPickupUrl] = useState('');
+  const [clearPickupUrl, setClearPickupUrl] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -28,12 +31,14 @@ export function EditMaterialModal({
     setPassword('');
     setTotpSecret('');
     setClearTotp(false);
+    setPickupUrl('');
+    setClearPickupUrl(false);
     setError('');
   }, [target?.id]);
 
   async function save() {
     if (!target) return;
-    if (!password && !totpSecret.trim() && !clearTotp) {
+    if (!password && !totpSecret.trim() && !clearTotp && !pickupUrl.trim() && !clearPickupUrl) {
       setError('请至少填写一项要修改的凭据');
       return;
     }
@@ -44,6 +49,8 @@ export function EditMaterialModal({
         password: password || undefined,
         totpSecret: clearTotp ? undefined : totpSecret.trim() || undefined,
         clearTotp,
+        pickupUrl: clearPickupUrl ? undefined : pickupUrl.trim() || undefined,
+        clearPickupUrl,
       };
       if (target.kind === 'mother') {
         await api.updateMother(target.id, payload);
@@ -67,6 +74,7 @@ export function EditMaterialModal({
       }}
       title={`修正${target?.kind === 'mother' ? '母号' : '子号'}资料`}
       centered
+      size="md"
       zIndex={340}
     >
       <Stack gap="md">
@@ -74,7 +82,9 @@ export function EditMaterialModal({
           {target?.email}
         </Text>
         <Text size="xs" c="dimmed">
-          保存后将自动清除该账号的旧缓存 Session，下次执行时会用新资料重新登录。
+          保存后将自动清除旧缓存 Session。{target?.kind === 'child'
+            ? '配置取件 URL 后，子号将优先走邮箱验证码登录（自动规避二验邮箱风控）。'
+            : '母号配置取件 URL 后，若密码登录触发二验邮箱将自动通过取件链接收码验证。'}
         </Text>
         {error ? (
           <Alert color="red" variant="light">
@@ -103,6 +113,23 @@ export function EditMaterialModal({
             label="清除当前 2FA（改为无 2FA 账号）"
             checked={clearTotp}
             onChange={(e) => setClearTotp(e.currentTarget.checked)}
+          />
+        ) : null}
+
+        <TextInput
+          label="取件 URL（可选，留空则保持不变）"
+          placeholder="https://remail.best/pickup?email=...&token=..."
+          disabled={clearPickupUrl}
+          styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)', fontSize: 12 } }}
+          value={pickupUrl}
+          onChange={(e) => setPickupUrl(e.currentTarget.value)}
+        />
+
+        {target?.hasPickupUrl ? (
+          <Checkbox
+            label="清除当前取件 URL"
+            checked={clearPickupUrl}
+            onChange={(e) => setClearPickupUrl(e.currentTarget.checked)}
           />
         ) : null}
 

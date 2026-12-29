@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS mother_accounts (
     password_enc TEXT NOT NULL,
     totp_enc TEXT,
     has_totp INTEGER NOT NULL DEFAULT 0,
+    pickup_url_enc TEXT,
+    has_pickup_url INTEGER NOT NULL DEFAULT 0,
     session_enc TEXT,
     session_expires_at TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
@@ -58,6 +60,8 @@ CREATE TABLE IF NOT EXISTS child_accounts (
     password_enc TEXT NOT NULL,
     totp_enc TEXT,
     has_totp INTEGER NOT NULL DEFAULT 0,
+    pickup_url_enc TEXT,
+    has_pickup_url INTEGER NOT NULL DEFAULT 0,
     session_enc TEXT,
     session_expires_at TEXT,
     pool_status TEXT NOT NULL DEFAULT 'idle',
@@ -278,6 +282,28 @@ impl Database {
                 .execute(&self.pool)
                 .await
                 .map_err(|e| format!("迁移 snapshot_json 列失败: {e}"))?;
+        }
+
+        // 兼容老版本数据库：幂等补齐 mother_accounts / child_accounts 的取件 URL 列
+        for table in ["mother_accounts", "child_accounts"] {
+            let cols = sqlx::query(&format!("PRAGMA table_info({table})"))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| format!("检查 {table} 表结构失败: {e}"))?;
+            if !cols.iter().any(|r| r.get::<String, _>("name") == "pickup_url_enc") {
+                sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN pickup_url_enc TEXT"))
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|e| format!("迁移 {table}.pickup_url_enc 列失败: {e}"))?;
+            }
+            if !cols.iter().any(|r| r.get::<String, _>("name") == "has_pickup_url") {
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ADD COLUMN has_pickup_url INTEGER NOT NULL DEFAULT 0"
+                ))
+                .execute(&self.pool)
+                .await
+                .map_err(|e| format!("迁移 {table}.has_pickup_url 列失败: {e}"))?;
+            }
         }
 
         Ok(())
@@ -517,6 +543,7 @@ impl Database {
         let mut duplicate = 0usize;
         let mut invalid = 0usize;
         let mut without_totp = 0usize;
+        let mut with_pickup_url = 0usize;
         let mut imported_ids = Vec::new();
         let mut rows = Vec::with_capacity(parsed.len());
         let now = now_iso();
@@ -528,6 +555,7 @@ impl Database {
                     line: item.line,
                     email: item.email,
                     has_totp: false,
+                    has_pickup_url: false,
                     status: "invalid".into(),
                     reason: Some(err),
                 });
@@ -539,6 +567,7 @@ impl Database {
                     line: item.line,
                     email: item.email,
                     has_totp: item.totp_secret.is_some(),
+                    has_pickup_url: item.pickup_url.is_some(),
                     status: "duplicate".into(),
                     reason: Some("母号已存在或文本内重复".into()),
                 });
@@ -555,15 +584,25 @@ impl Database {
                 }
             };
             let has_totp = if item.totp_secret.is_some() { 1 } else { 0 };
+            let pickup_url_enc = match &item.pickup_url {
+                Some(u) => {
+                    with_pickup_url += 1;
+                    Some(self.vault.seal(u).map_err(AppError::internal)?)
+                }
+                None => None,
+            };
+            let has_pickup_url = if item.pickup_url.is_some() { 1 } else { 0 };
 
             sqlx::query(
-                "INSERT INTO mother_accounts (id, email, password_enc, totp_enc, has_totp, status, current_step, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', 'pending', ?, ?)",
+                "INSERT INTO mother_accounts (id, email, password_enc, totp_enc, has_totp, pickup_url_enc, has_pickup_url, status, current_step, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 'pending', ?, ?)",
             )
             .bind(&id)
             .bind(&item.email)
             .bind(&password_enc)
             .bind(&totp_enc)
             .bind(has_totp)
+            .bind(&pickup_url_enc)
+            .bind(has_pickup_url)
             .bind(&now)
             .bind(&now)
             .execute(&mut *tx)
@@ -575,6 +614,7 @@ impl Database {
                 line: item.line,
                 email: item.email,
                 has_totp: item.totp_secret.is_some(),
+                has_pickup_url: item.pickup_url.is_some(),
                 status: "imported".into(),
                 reason: None,
             });
@@ -586,6 +626,7 @@ impl Database {
             duplicate,
             invalid,
             without_totp,
+            with_pickup_url,
             imported_ids,
             rows,
         })
@@ -599,7 +640,7 @@ impl Database {
         let rows = sqlx::query(
             r#"
             SELECT
-                m.id, m.email, m.has_totp, m.session_expires_at, m.status, m.current_step,
+                m.id, m.email, m.has_totp, m.has_pickup_url, m.session_expires_at, m.status, m.current_step,
                 m.last_error_code, m.last_error_msg, m.created_at, m.updated_at,
                 (SELECT COUNT(*) FROM workspace_runs r WHERE r.mother_id = m.id AND r.platform_workspace_id IS NOT NULL) AS workspace_count,
                 (SELECT COUNT(*) FROM workspace_run_children c JOIN workspace_runs r ON r.id = c.run_id WHERE r.mother_id = m.id AND c.step = 'owner' AND c.status = 'succeeded') AS owner_children_count
@@ -652,8 +693,12 @@ impl Database {
                     role,
                     seat_used: wr.get("seat_used"),
                     seat_limit: wr.get("seat_limit"),
+                    member_count: parsed_snap
+                        .as_ref()
+                        .map(|s| s.members.iter().filter(|m| m.status == "listed").count() as i64),
                     pending_invites_count: parsed_snap.as_ref().map(|s| s.pending_invites_default),
                     subscription_active: parsed_snap.as_ref().map(|s| s.subscription_active),
+                    active_until: parsed_snap.as_ref().and_then(|s| s.active_until.clone()),
                     synced_at: parsed_snap
                         .as_ref()
                         .map(|s| s.synced_at.clone())
@@ -701,6 +746,7 @@ impl Database {
                 id,
                 email,
                 has_totp: row.get::<i64, _>("has_totp") != 0,
+                has_pickup_url: row.get::<i64, _>("has_pickup_url") != 0,
                 has_valid_session,
                 session_expires_at,
                 status,
@@ -719,7 +765,7 @@ impl Database {
 
     pub async fn get_mother_material(&self, mother_id: &str) -> AppResult<AccountMaterial> {
         let row = sqlx::query(
-            "SELECT id, email, password_enc, totp_enc FROM mother_accounts WHERE id = ?",
+            "SELECT id, email, password_enc, totp_enc, pickup_url_enc FROM mother_accounts WHERE id = ?",
         )
         .bind(mother_id)
         .fetch_optional(&self.pool)
@@ -735,12 +781,18 @@ impl Database {
             Some(enc) if !enc.is_empty() => Some(self.vault.open(&enc).map_err(AppError::internal)?),
             _ => None,
         };
+        let pickup_url_enc: Option<String> = row.get("pickup_url_enc");
+        let pickup_url = match pickup_url_enc {
+            Some(enc) if !enc.is_empty() => Some(self.vault.open(&enc).map_err(AppError::internal)?),
+            _ => None,
+        };
 
         Ok(AccountMaterial {
             id: row.get("id"),
             email: row.get("email"),
             password,
             totp_secret,
+            pickup_url,
         })
     }
 
@@ -877,6 +929,30 @@ impl Database {
             }
         }
 
+        if req.clear_pickup_url {
+            sqlx::query(
+                "UPDATE mother_accounts SET pickup_url_enc = NULL, has_pickup_url = 0, updated_at = ? WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(mother_id)
+            .execute(&self.pool)
+            .await?;
+        } else if let Some(raw_url) = req.pickup_url.as_deref().map(str::trim) {
+            if !raw_url.is_empty() {
+                let norm = normalize_pickup_url(raw_url)
+                    .map_err(|msg| AppError::bad_request("invalid_pickup_url", msg))?;
+                let enc = self.vault.seal(&norm).map_err(AppError::internal)?;
+                sqlx::query(
+                    "UPDATE mother_accounts SET pickup_url_enc = ?, has_pickup_url = 1, updated_at = ? WHERE id = ?",
+                )
+                .bind(&enc)
+                .bind(&now)
+                .bind(mother_id)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+
         Ok(())
     }
 
@@ -945,6 +1021,7 @@ impl Database {
         let mut duplicate = 0usize;
         let mut invalid = 0usize;
         let mut without_totp = 0usize;
+        let mut with_pickup_url = 0usize;
         let mut imported_ids = Vec::new();
         let mut rows = Vec::with_capacity(parsed.len());
         let now = now_iso();
@@ -956,6 +1033,7 @@ impl Database {
                     line: item.line,
                     email: item.email,
                     has_totp: false,
+                    has_pickup_url: false,
                     status: "invalid".into(),
                     reason: Some(err),
                 });
@@ -967,6 +1045,7 @@ impl Database {
                     line: item.line,
                     email: item.email,
                     has_totp: item.totp_secret.is_some(),
+                    has_pickup_url: item.pickup_url.is_some(),
                     status: "duplicate".into(),
                     reason: Some("子号已存在或文本内重复".into()),
                 });
@@ -983,15 +1062,25 @@ impl Database {
                 }
             };
             let has_totp = if item.totp_secret.is_some() { 1 } else { 0 };
+            let pickup_url_enc = match &item.pickup_url {
+                Some(u) => {
+                    with_pickup_url += 1;
+                    Some(self.vault.seal(u).map_err(AppError::internal)?)
+                }
+                None => None,
+            };
+            let has_pickup_url = if item.pickup_url.is_some() { 1 } else { 0 };
 
             sqlx::query(
-                "INSERT INTO child_accounts (id, email, password_enc, totp_enc, has_totp, pool_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'idle', ?, ?)",
+                "INSERT INTO child_accounts (id, email, password_enc, totp_enc, has_totp, pickup_url_enc, has_pickup_url, pool_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)",
             )
             .bind(&id)
             .bind(&item.email)
             .bind(&password_enc)
             .bind(&totp_enc)
             .bind(has_totp)
+            .bind(&pickup_url_enc)
+            .bind(has_pickup_url)
             .bind(&now)
             .bind(&now)
             .execute(&mut *tx)
@@ -1003,6 +1092,7 @@ impl Database {
                 line: item.line,
                 email: item.email,
                 has_totp: item.totp_secret.is_some(),
+                has_pickup_url: item.pickup_url.is_some(),
                 status: "imported".into(),
                 reason: None,
             });
@@ -1014,6 +1104,7 @@ impl Database {
             duplicate,
             invalid,
             without_totp,
+            with_pickup_url,
             imported_ids,
             rows,
         })
@@ -1027,7 +1118,7 @@ impl Database {
         let rows = sqlx::query(
             r#"
             SELECT
-                c.id, c.email, c.has_totp, c.session_expires_at, c.pool_status, c.created_at, c.updated_at,
+                c.id, c.email, c.has_totp, c.has_pickup_url, c.session_expires_at, c.pool_status, c.created_at, c.updated_at,
                 rc.run_id, rc.step AS child_step, rc.status AS child_run_status, rc.error_code, rc.error_msg,
                 r.workspace_name, m.email AS mother_email
             FROM child_accounts c
@@ -1072,6 +1163,7 @@ impl Database {
                 id: row.get("id"),
                 email,
                 has_totp: row.get::<i64, _>("has_totp") != 0,
+                has_pickup_url: row.get::<i64, _>("has_pickup_url") != 0,
                 has_valid_session,
                 pool_status,
                 run_id: row.get("run_id"),
@@ -1090,7 +1182,7 @@ impl Database {
 
     pub async fn get_child_material(&self, child_id: &str) -> AppResult<AccountMaterial> {
         let row = sqlx::query(
-            "SELECT id, email, password_enc, totp_enc FROM child_accounts WHERE id = ?",
+            "SELECT id, email, password_enc, totp_enc, pickup_url_enc FROM child_accounts WHERE id = ?",
         )
         .bind(child_id)
         .fetch_optional(&self.pool)
@@ -1106,12 +1198,18 @@ impl Database {
             Some(enc) if !enc.is_empty() => Some(self.vault.open(&enc).map_err(AppError::internal)?),
             _ => None,
         };
+        let pickup_url_enc: Option<String> = row.get("pickup_url_enc");
+        let pickup_url = match pickup_url_enc {
+            Some(enc) if !enc.is_empty() => Some(self.vault.open(&enc).map_err(AppError::internal)?),
+            _ => None,
+        };
 
         Ok(AccountMaterial {
             id: row.get("id"),
             email: row.get("email"),
             password,
             totp_secret,
+            pickup_url,
         })
     }
 
@@ -1225,6 +1323,29 @@ impl Database {
                 let enc = self.vault.seal(&norm).map_err(AppError::internal)?;
                 sqlx::query(
                     "UPDATE child_accounts SET totp_enc = ?, has_totp = 1, session_enc = NULL, session_expires_at = NULL, pool_status = CASE WHEN pool_status = 'invalid' THEN 'idle' ELSE pool_status END, updated_at = ? WHERE id = ?",
+                )
+                .bind(&enc)
+                .bind(&now)
+                .bind(child_id)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+        if req.clear_pickup_url {
+            sqlx::query(
+                "UPDATE child_accounts SET pickup_url_enc = NULL, has_pickup_url = 0, pool_status = CASE WHEN pool_status = 'invalid' THEN 'idle' ELSE pool_status END, updated_at = ? WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(child_id)
+            .execute(&self.pool)
+            .await?;
+        } else if let Some(raw_url) = req.pickup_url.as_deref().map(str::trim) {
+            if !raw_url.is_empty() {
+                let norm = normalize_pickup_url(raw_url)
+                    .map_err(|msg| AppError::bad_request("invalid_pickup_url", msg))?;
+                let enc = self.vault.seal(&norm).map_err(AppError::internal)?;
+                sqlx::query(
+                    "UPDATE child_accounts SET pickup_url_enc = ?, has_pickup_url = 1, session_enc = NULL, session_expires_at = NULL, pool_status = CASE WHEN pool_status = 'invalid' THEN 'idle' ELSE pool_status END, updated_at = ? WHERE id = ?",
                 )
                 .bind(&enc)
                 .bind(&now)
@@ -1564,7 +1685,7 @@ impl Database {
 
         let next_idle = sqlx::query(
             r#"
-            SELECT id, email, has_totp FROM child_accounts
+            SELECT id, email, has_totp, has_pickup_url FROM child_accounts
             WHERE pool_status = 'idle'
               AND id NOT IN (SELECT child_id FROM workspace_run_children WHERE run_id = ?)
             ORDER BY created_at ASC
@@ -1579,6 +1700,7 @@ impl Database {
         let new_child_id: String = next_idle.get("id");
         let new_email: String = next_idle.get("email");
         let new_has_totp = next_idle.get::<i64, _>("has_totp") != 0;
+        let new_has_pickup_url = next_idle.get::<i64, _>("has_pickup_url") != 0;
         let ordinal: i64 = current.get("ordinal");
 
         // 标记旧绑定为 replaced，并把旧子号标为 invalid
@@ -1628,6 +1750,7 @@ impl Database {
             child_id: new_child_id,
             email: new_email,
             has_totp: new_has_totp,
+            has_pickup_url: new_has_pickup_url,
             ordinal,
             step: "assigned".into(),
             status: "pending".into(),
@@ -1644,7 +1767,7 @@ impl Database {
         let rows = sqlx::query(
             r#"
             SELECT
-                rc.id, rc.run_id, rc.child_id, c.email, c.has_totp, rc.ordinal,
+                rc.id, rc.run_id, rc.child_id, c.email, c.has_totp, c.has_pickup_url, rc.ordinal,
                 rc.step, rc.status, rc.platform_member_id, rc.role, rc.active_proxy_tag,
                 rc.error_code, rc.error_msg, rc.updated_at
             FROM workspace_run_children rc
@@ -1665,6 +1788,7 @@ impl Database {
                 child_id: r.get("child_id"),
                 email: r.get("email"),
                 has_totp: r.get::<i64, _>("has_totp") != 0,
+                has_pickup_url: r.get::<i64, _>("has_pickup_url") != 0,
                 ordinal: r.get("ordinal"),
                 step: r.get("step"),
                 status: r.get("status"),
@@ -1676,6 +1800,45 @@ impl Database {
                 updated_at: r.get("updated_at"),
             })
             .collect())
+    }
+
+    /// 当用户在空间成员面板移除某位成员（或撤回其暂缓邀请）时，若该邮箱对应我方已追踪子号，则同步清理其绑定状态。
+    pub async fn mark_run_child_removed_by_email(&self, run_id: &str, email: &str) -> AppResult<()> {
+        let now = now_iso();
+        let needle = email.trim().to_ascii_lowercase();
+        let child_id: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT rc.child_id
+            FROM workspace_run_children rc
+            JOIN child_accounts c ON c.id = rc.child_id
+            WHERE rc.run_id = ? AND lower(c.email) = ? AND rc.status != 'replaced'
+            LIMIT 1
+            "#,
+        )
+        .bind(run_id)
+        .bind(&needle)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some(cid) = child_id {
+            sqlx::query(
+                "UPDATE workspace_run_children SET status = 'replaced', error_code = 'member_removed', error_msg = '已从空间手动移除', updated_at = ? WHERE run_id = ? AND child_id = ?",
+            )
+            .bind(&now)
+            .bind(run_id)
+            .bind(&cid)
+            .execute(&self.pool)
+            .await?;
+
+            sqlx::query(
+                "UPDATE child_accounts SET pool_status = 'idle', updated_at = ? WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(&cid)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
     }
 
     pub async fn update_run_child(
@@ -2004,7 +2167,7 @@ impl Database {
         let child_rows = sqlx::query(
             r#"
             SELECT
-                rc.id, rc.run_id, rc.child_id, c.email, c.has_totp, rc.ordinal,
+                rc.id, rc.run_id, rc.child_id, c.email, c.has_totp, c.has_pickup_url, rc.ordinal,
                 rc.step, rc.status, rc.platform_member_id, rc.role, rc.active_proxy_tag,
                 rc.error_code, rc.error_msg, rc.updated_at
             FROM workspace_run_children rc
@@ -2026,6 +2189,7 @@ impl Database {
                     child_id: cr.get("child_id"),
                     email: cr.get("email"),
                     has_totp: cr.get::<i64, _>("has_totp") != 0,
+                    has_pickup_url: cr.get::<i64, _>("has_pickup_url") != 0,
                     ordinal: cr.get("ordinal"),
                     step: cr.get("step"),
                     status: cr.get("status"),
@@ -2298,10 +2462,10 @@ impl Database {
 
     // ==================== Export Helpers ====================
 
-    /// 导出指定状态的子号明文材料（`email----password----totp` 或 `email----password`）。
+    /// 导出指定状态的子号明文材料（保留 2FA 与取件 URL）。
     pub async fn export_children_txt(&self, pool_status: Option<&str>) -> AppResult<String> {
         let rows = sqlx::query(
-            "SELECT email, password_enc, totp_enc FROM child_accounts WHERE (? IS NULL OR pool_status = ?) ORDER BY created_at ASC",
+            "SELECT email, password_enc, totp_enc, pickup_url_enc FROM child_accounts WHERE (? IS NULL OR pool_status = ?) ORDER BY created_at ASC",
         )
         .bind(pool_status)
         .bind(pool_status)
@@ -2315,22 +2479,56 @@ impl Database {
                 .vault
                 .open(&row.get::<String, _>("password_enc"))
                 .map_err(AppError::internal)?;
-            let totp_enc: Option<String> = row.get("totp_enc");
-            match totp_enc {
-                Some(enc) if !enc.is_empty() => {
-                    let totp = self.vault.open(&enc).map_err(AppError::internal)?;
-                    out.push_str(&format!("{email}----{pw}----{totp}\n"));
-                }
-                _ => out.push_str(&format!("{email}----{pw}\n")),
-            }
+            let totp = open_optional_vault(&self.vault, row.get("totp_enc"))?;
+            let pickup = open_optional_vault(&self.vault, row.get("pickup_url_enc"))?;
+            out.push_str(&format_account_export_line(
+                &email,
+                &pw,
+                totp.as_deref(),
+                pickup.as_deref(),
+            ));
         }
         Ok(out)
     }
 
-    /// 导出选中母号明文材料。
+    /// 导出指定空间流水线下的我方邀请子号明文材料（保留 2FA 与取件 URL）。
+    pub async fn export_run_children_txt(&self, run_id: &str) -> AppResult<String> {
+        let rows = sqlx::query(
+            r#"
+            SELECT c.email, c.password_enc, c.totp_enc, c.pickup_url_enc
+            FROM workspace_run_children rc
+            JOIN child_accounts c ON c.id = rc.child_id
+            WHERE rc.run_id = ? AND rc.status != 'replaced'
+            ORDER BY rc.ordinal ASC
+            "#,
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = String::new();
+        for row in rows {
+            let email: String = row.get("email");
+            let pw = self
+                .vault
+                .open(&row.get::<String, _>("password_enc"))
+                .map_err(AppError::internal)?;
+            let totp = open_optional_vault(&self.vault, row.get("totp_enc"))?;
+            let pickup = open_optional_vault(&self.vault, row.get("pickup_url_enc"))?;
+            out.push_str(&format_account_export_line(
+                &email,
+                &pw,
+                totp.as_deref(),
+                pickup.as_deref(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// 导出选中母号明文材料（保留 2FA 与取件 URL）。
     pub async fn export_mothers_txt(&self, ids: Option<&[String]>) -> AppResult<String> {
         let rows = sqlx::query(
-            "SELECT id, email, password_enc, totp_enc FROM mother_accounts ORDER BY created_at ASC",
+            "SELECT id, email, password_enc, totp_enc, pickup_url_enc FROM mother_accounts ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -2349,14 +2547,14 @@ impl Database {
                 .vault
                 .open(&row.get::<String, _>("password_enc"))
                 .map_err(AppError::internal)?;
-            let totp_enc: Option<String> = row.get("totp_enc");
-            match totp_enc {
-                Some(enc) if !enc.is_empty() => {
-                    let totp = self.vault.open(&enc).map_err(AppError::internal)?;
-                    out.push_str(&format!("{email}----{pw}----{totp}\n"));
-                }
-                _ => out.push_str(&format!("{email}----{pw}\n")),
-            }
+            let totp = open_optional_vault(&self.vault, row.get("totp_enc"))?;
+            let pickup = open_optional_vault(&self.vault, row.get("pickup_url_enc"))?;
+            out.push_str(&format_account_export_line(
+                &email,
+                &pw,
+                totp.as_deref(),
+                pickup.as_deref(),
+            ));
         }
         Ok(out)
     }
@@ -2477,7 +2675,7 @@ impl Database {
         format: &str,
     ) -> AppResult<String> {
         let rows = sqlx::query(
-            "SELECT id, email, password_enc, totp_enc FROM child_accounts WHERE (? IS NULL OR pool_status = ?) ORDER BY created_at ASC",
+            "SELECT id, email, password_enc, totp_enc, pickup_url_enc FROM child_accounts WHERE (? IS NULL OR pool_status = ?) ORDER BY created_at ASC",
         )
         .bind(pool_status)
         .bind(pool_status)
@@ -2504,16 +2702,396 @@ impl Database {
                 .vault
                 .open(&row.get::<String, _>("password_enc"))
                 .map_err(AppError::internal)?;
-            let totp_enc: Option<String> = row.get("totp_enc");
-            match totp_enc {
-                Some(enc) if !enc.is_empty() => {
-                    let totp = self.vault.open(&enc).map_err(AppError::internal)?;
-                    out.push_str(&format!("{email}----{pw}----{totp}\n"));
-                }
-                _ => out.push_str(&format!("{email}----{pw}\n")),
-            }
+            let totp = open_optional_vault(&self.vault, row.get("totp_enc"))?;
+            let pickup = open_optional_vault(&self.vault, row.get("pickup_url_enc"))?;
+            out.push_str(&format_account_export_line(
+                &email,
+                &pw,
+                totp.as_deref(),
+                pickup.as_deref(),
+            ));
         }
         Ok(out)
+    }
+
+    /// 定向现场导入子号并立即为指定母号/空间创建「邀请并设所有者」批次（绝不从全局旧号池乱抽其他子号）。
+    pub async fn create_direct_invite_batch(
+        &self,
+        mother_id: &str,
+        req: DirectInviteChildrenRequest,
+        settings: &AppSettings,
+    ) -> AppResult<DirectInviteChildrenResponse> {
+        let parsed = parse_account_lines(&req.content);
+        if parsed.is_empty() {
+            return Err(AppError::bad_request(
+                "empty_invite_children",
+                "请先粘贴或上传本次要邀请的子号列表",
+            ));
+        }
+
+        let _guard = self.alloc_lock.lock().await;
+        let now = now_iso();
+        let mut tx = self.pool.begin().await?;
+
+        let mother_row = sqlx::query("SELECT id, email FROM mother_accounts WHERE id = ?")
+            .bind(mother_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::not_found("mother_not_found", "目标母号不存在"))?;
+        let mother_email: String = mother_row.get("email");
+
+        // 定位或创建目标 workspace_run
+        let target_run_id: String = if let Some(rid) = req.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let row = sqlx::query(
+                "SELECT id, status FROM workspace_runs WHERE id = ? AND mother_id = ?",
+            )
+            .bind(rid)
+            .bind(mother_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::not_found("run_not_found", "指定的空间任务不存在"))?;
+            if row.get::<String, _>("status") == "running" {
+                return Err(AppError::conflict(
+                    "run_running",
+                    "该空间正在执行任务，请等待当前任务结束后再发起新邀请",
+                ));
+            }
+            row.get("id")
+        } else {
+            let existing = sqlx::query(
+                "SELECT id, status FROM workspace_runs WHERE mother_id = ? ORDER BY created_at ASC LIMIT 1",
+            )
+            .bind(mother_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(row) = existing {
+                if row.get::<String, _>("status") == "running" {
+                    return Err(AppError::conflict(
+                        "run_running",
+                        "该母号正在执行任务，请等待当前任务结束后再发起新邀请",
+                    ));
+                }
+                row.get("id")
+            } else {
+                let new_run_id = Uuid::new_v4().to_string();
+                sqlx::query(
+                    r#"
+                    INSERT INTO workspace_runs (
+                        id, mother_id, target_count, seat_mode, run_mode, step, status, created_at, updated_at
+                    ) VALUES (?, ?, 4, 'explicit', 'full', 'pending', 'queued', ?, ?)
+                    "#,
+                )
+                .bind(&new_run_id)
+                .bind(mother_id)
+                .bind(&now)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+                new_run_id
+            }
+        };
+
+        let mut seen_in_input: HashSet<String> = HashSet::new();
+        let mut imported = 0usize;
+        let mut duplicate = 0usize;
+        let mut invalid = 0usize;
+        let mut without_totp = 0usize;
+        let mut with_pickup_url = 0usize;
+        let mut imported_ids = Vec::new();
+        let mut rows = Vec::with_capacity(parsed.len());
+
+        let mut next_ordinal: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(ordinal), 0) FROM workspace_run_children WHERE run_id = ?",
+        )
+        .bind(&target_run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        for item in parsed {
+            if let Some(err) = item.error {
+                invalid += 1;
+                rows.push(ImportRowOutcome {
+                    line: item.line,
+                    email: item.email,
+                    has_totp: false,
+                    has_pickup_url: false,
+                    status: "invalid".into(),
+                    reason: Some(err),
+                });
+                continue;
+            }
+            if item.email.eq_ignore_ascii_case(&mother_email) {
+                invalid += 1;
+                rows.push(ImportRowOutcome {
+                    line: item.line,
+                    email: item.email,
+                    has_totp: item.totp_secret.is_some(),
+                    has_pickup_url: item.pickup_url.is_some(),
+                    status: "invalid".into(),
+                    reason: Some("不能邀请母号自身作为子号".into()),
+                });
+                continue;
+            }
+            if !seen_in_input.insert(item.email.clone()) {
+                duplicate += 1;
+                rows.push(ImportRowOutcome {
+                    line: item.line,
+                    email: item.email,
+                    has_totp: item.totp_secret.is_some(),
+                    has_pickup_url: item.pickup_url.is_some(),
+                    status: "duplicate".into(),
+                    reason: Some("输入文本中邮箱重复，已去重".into()),
+                });
+                continue;
+            }
+
+            let password_enc = self.vault.seal(&item.password).map_err(AppError::internal)?;
+            let totp_enc = match &item.totp_secret {
+                Some(t) => Some(self.vault.seal(t).map_err(AppError::internal)?),
+                None => {
+                    without_totp += 1;
+                    None
+                }
+            };
+            let has_totp = if item.totp_secret.is_some() { 1 } else { 0 };
+            let pickup_url_enc = match &item.pickup_url {
+                Some(u) => {
+                    with_pickup_url += 1;
+                    Some(self.vault.seal(u).map_err(AppError::internal)?)
+                }
+                None => None,
+            };
+            let has_pickup_url = if item.pickup_url.is_some() { 1 } else { 0 };
+
+            // 若子号库中已存在此邮箱，刷新其最新凭据与取件 URL 并绑定到本空间
+            let existing_child_id: Option<String> =
+                sqlx::query_scalar("SELECT id FROM child_accounts WHERE email = ?")
+                    .bind(&item.email)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+
+            let child_id = if let Some(cid) = existing_child_id {
+                let busy_elsewhere: i64 = sqlx::query_scalar(
+                    r#"
+                    SELECT COUNT(*) FROM workspace_run_children rc
+                    JOIN workspace_runs r ON r.id = rc.run_id
+                    WHERE rc.child_id = ? AND rc.run_id != ? AND rc.status != 'replaced' AND r.status = 'running'
+                    "#,
+                )
+                .bind(&cid)
+                .bind(&target_run_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if busy_elsewhere > 0 {
+                    invalid += 1;
+                    rows.push(ImportRowOutcome {
+                        line: item.line,
+                        email: item.email,
+                        has_totp: item.totp_secret.is_some(),
+                        has_pickup_url: item.pickup_url.is_some(),
+                        status: "invalid".into(),
+                        reason: Some("该子号正在另一空间任务中运行".into()),
+                    });
+                    continue;
+                }
+
+                sqlx::query(
+                    r#"
+                    UPDATE child_accounts
+                    SET password_enc = ?, totp_enc = ?, has_totp = ?,
+                        pickup_url_enc = ?, has_pickup_url = ?,
+                        session_enc = NULL, session_expires_at = NULL,
+                        pool_status = 'assigned', updated_at = ?
+                    WHERE id = ?
+                    "#,
+                )
+                .bind(&password_enc)
+                .bind(&totp_enc)
+                .bind(has_totp)
+                .bind(&pickup_url_enc)
+                .bind(has_pickup_url)
+                .bind(&now)
+                .bind(&cid)
+                .execute(&mut *tx)
+                .await?;
+                cid
+            } else {
+                let new_cid = Uuid::new_v4().to_string();
+                sqlx::query(
+                    "INSERT INTO child_accounts (id, email, password_enc, totp_enc, has_totp, pickup_url_enc, has_pickup_url, pool_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'assigned', ?, ?)",
+                )
+                .bind(&new_cid)
+                .bind(&item.email)
+                .bind(&password_enc)
+                .bind(&totp_enc)
+                .bind(has_totp)
+                .bind(&pickup_url_enc)
+                .bind(has_pickup_url)
+                .bind(&now)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+                new_cid
+            };
+
+            // 绑定到目标 workspace_run_children（若已存在则按需复位为待执行）
+            let existing_link = sqlx::query(
+                "SELECT id, step, status FROM workspace_run_children WHERE run_id = ? AND child_id = ?",
+            )
+            .bind(&target_run_id)
+            .bind(&child_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            if let Some(link) = existing_link {
+                let link_id: String = link.get("id");
+                let prev_step: String = link.get("step");
+                let prev_status: String = link.get("status");
+                if prev_status == "replaced" || prev_step != "owner" {
+                    sqlx::query(
+                        r#"
+                        UPDATE workspace_run_children
+                        SET step = 'assigned', status = 'pending',
+                            platform_member_id = NULL, role = 'unknown',
+                            error_code = NULL, error_msg = NULL, updated_at = ?
+                        WHERE id = ?
+                        "#,
+                    )
+                    .bind(&now)
+                    .bind(&link_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            } else {
+                next_ordinal += 1;
+                sqlx::query(
+                    r#"
+                    INSERT INTO workspace_run_children (
+                        id, run_id, child_id, ordinal, step, status, role, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'assigned', 'pending', 'unknown', ?, ?)
+                    "#,
+                )
+                .bind(Uuid::new_v4().to_string())
+                .bind(&target_run_id)
+                .bind(&child_id)
+                .bind(next_ordinal)
+                .bind(&now)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            imported += 1;
+            imported_ids.push(child_id);
+            rows.push(ImportRowOutcome {
+                line: item.line,
+                email: item.email,
+                has_totp: item.totp_secret.is_some(),
+                has_pickup_url: item.pickup_url.is_some(),
+                status: "imported".into(),
+                reason: None,
+            });
+        }
+
+        if imported == 0 {
+            let first_reason = rows
+                .iter()
+                .find_map(|r| r.reason.as_deref())
+                .unwrap_or("未解析出有效子号");
+            return Err(AppError::bad_request(
+                "no_valid_invite_children",
+                format!("没有可邀请的有效子号：{first_reason}"),
+            ));
+        }
+
+        let total_active_children: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM workspace_run_children WHERE run_id = ? AND status != 'replaced'",
+        )
+        .bind(&target_run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let child_concurrency = req
+            .child_concurrency
+            .unwrap_or(settings.child_concurrency)
+            .clamp(1, 10);
+        if req.child_concurrency.is_some() {
+            sqlx::query("UPDATE app_settings SET child_concurrency = ?, updated_at = ? WHERE id = 1")
+                .bind(child_concurrency)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        // 将目标空间任务设为 explicit（仅邀请本次明确绑定的子号，不从全局号池自动抓号）并立即入队
+        sqlx::query(
+            r#"
+            UPDATE workspace_runs
+            SET status = 'queued',
+                run_mode = 'full',
+                seat_mode = 'explicit',
+                target_count = ?,
+                error_code = NULL,
+                error_msg = NULL,
+                started_at = NULL,
+                finished_at = NULL,
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(total_active_children.max(imported as i64))
+        .bind(&now)
+        .bind(&target_run_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let batch_id = Uuid::new_v4().to_string();
+        let title = format!("定向邀请设 Owner · {}（{} 个子号）", mother_email, imported);
+        sqlx::query(
+            r#"
+            INSERT INTO batch_tasks (
+                id, kind, title, status, seat_mode, target_seats,
+                mother_concurrency, child_concurrency, total_count,
+                created_at, finished_at, updated_at
+            ) VALUES (?, 'invite_owner', ?, 'running', 'explicit', ?, ?, ?, 1, ?, NULL, ?)
+            "#,
+        )
+        .bind(&batch_id)
+        .bind(&title)
+        .bind(imported as i64)
+        .bind(settings.mother_concurrency.clamp(1, 20))
+        .bind(child_concurrency)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO batch_task_items (id, batch_id, mother_id, run_id, ordinal, created_at) VALUES (?, ?, ?, ?, 1, ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&batch_id)
+        .bind(mother_id)
+        .bind(&target_run_id)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        let batch = self.get_batch_detail(&batch_id).await?;
+        Ok(DirectInviteChildrenResponse {
+            batch,
+            import_result: ImportAccountsResult {
+                imported,
+                duplicate,
+                invalid,
+                without_totp,
+                with_pickup_url,
+                imported_ids,
+                rows,
+            },
+        })
     }
 
     // ==================== Batch Studio Tasks & Task Center ====================
@@ -3246,6 +3824,28 @@ impl Database {
     }
 }
 
+fn open_optional_vault(vault: &Vault, enc: Option<String>) -> AppResult<Option<String>> {
+    match enc {
+        Some(v) if !v.is_empty() => Ok(Some(vault.open(&v).map_err(AppError::internal)?)),
+        _ => Ok(None),
+    }
+}
+
+/// 统一导出行格式：尽量保留用户原 4 段或 3 段结构。
+fn format_account_export_line(
+    email: &str,
+    pw: &str,
+    totp: Option<&str>,
+    pickup_url: Option<&str>,
+) -> String {
+    match (totp.filter(|s| !s.is_empty()), pickup_url.filter(|s| !s.is_empty())) {
+        (Some(t), Some(u)) => format!("{email}----{pw}----{t}----{u}\n"),
+        (None, Some(u)) => format!("{email}----{pw}--------{u}\n"),
+        (Some(t), None) => format!("{email}----{pw}----{t}\n"),
+        (None, None) => format!("{email}----{pw}\n"),
+    }
+}
+
 fn csv_escape(input: &str) -> String {
     if input.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", input.replace('"', "\"\""))
@@ -3367,5 +3967,53 @@ mod tests {
             .unwrap();
         assert!(after_partial.remote_auth_enabled);
         assert_eq!(after_partial.default_seats_per_workspace, 5);
+    }
+
+    #[tokio::test]
+    async fn direct_invite_batch_imports_four_part_children_and_exports_pickup_url() {
+        let vault = Vault::from_bytes([21u8; 32]);
+        let db = Database::connect_memory(vault).await;
+
+        let pickup = "https://remail.best/pickup?email=child123456%40example.com&token=st_00000000-0000-0000-0000-000000000000";
+        let m = db
+            .import_mothers(&format!(
+                "mother@example.com----MotherPass----JBSWY3DPEHPK3PXP----{pickup}"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(m.imported, 1);
+        assert_eq!(m.with_pickup_url, 1);
+        let mat = db.get_mother_material(&m.imported_ids[0]).await.unwrap();
+        assert_eq!(mat.pickup_url.as_deref(), Some(pickup));
+
+        let settings = db.get_settings().await.unwrap();
+        let resp = db
+            .create_direct_invite_batch(
+                &m.imported_ids[0],
+                DirectInviteChildrenRequest {
+                    content: format!(
+                        "child123456@example.com----DemoPass123!@----JBSWY3DPEHPK3PXP----{pickup}\nchild2@example.com----Pass2----JBSWY3DPEHPK3PXP"
+                    ),
+                    run_id: None,
+                    child_concurrency: Some(2),
+                },
+                &settings,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.import_result.imported, 2);
+        assert_eq!(resp.import_result.with_pickup_url, 1);
+        assert_eq!(resp.batch.items.len(), 1);
+        assert_eq!(resp.batch.items[0].run.seat_mode, "explicit");
+        assert_eq!(resp.batch.items[0].run.children.len(), 2);
+        assert!(resp.batch.items[0].run.children[0].has_pickup_url);
+        assert!(!resp.batch.items[0].run.children[1].has_pickup_url);
+
+        let exported = db
+            .export_run_children_txt(&resp.batch.items[0].run.id)
+            .await
+            .unwrap();
+        assert!(exported.contains(pickup));
     }
 }

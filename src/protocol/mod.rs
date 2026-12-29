@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod login;
+pub mod pickup;
 pub mod workspace;
 
 use std::sync::Arc;
@@ -25,6 +26,9 @@ pub enum ProtocolError {
 
     #[error("平台要求 2FA 验证码，但该账号未配置 2FA 密钥，请先补充")]
     NeedsTotp,
+
+    #[error("{detail}")]
+    EmailVerificationRequired { detail: String },
 
     #[error("账号需要手机号验证，无法自动完成登录")]
     PhoneVerificationRequired,
@@ -66,6 +70,7 @@ impl ProtocolError {
         match self {
             Self::InvalidCredentials { .. } => "invalid_credentials",
             Self::NeedsTotp => "needs_totp",
+            Self::EmailVerificationRequired { .. } => "email_verification_required",
             Self::PhoneVerificationRequired => "phone_verification_required",
             Self::CloudflareChallenge { .. } => "cloudflare_challenge",
             Self::RateLimited => "rate_limited",

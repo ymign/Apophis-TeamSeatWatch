@@ -56,6 +56,7 @@ pub struct WorkspaceSnapshot {
     pub pending_invites_default: i64,
     pub remaining_default_seats: i64,
     pub subscription_active: bool,
+    pub active_until: Option<String>,
     pub members: Vec<WorkspaceEntry>,
     pub invites: Vec<WorkspaceEntry>,
 }
@@ -397,6 +398,12 @@ pub async fn read_workspace_snapshot(
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let subscription_active = !delinquent && is_active;
+    let active_until = sub_json
+        .get("active_until")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let mut default_paid = sub_json
         .get("seats_entitled")
@@ -439,6 +446,7 @@ pub async fn read_workspace_snapshot(
         pending_invites_default,
         remaining_default_seats,
         subscription_active,
+        active_until,
         members,
         invites,
     })

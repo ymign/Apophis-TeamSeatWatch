@@ -331,6 +331,218 @@ pub async fn grant_workspace_owner(
     })
 }
 
+/// 母号复用自身 Sticky 代理链路，从 Team 空间移除指定成员并回读成员表确认已释放席位。
+/// 若传入的 `member_id` 为空（例如来自旧缓存快照），会自动先通过邮箱在实时成员表中解析精准 Member ID。
+pub async fn remove_workspace_member(
+    http: &AccountHttp,
+    access: &WorkspaceAccess,
+    member_id: &str,
+    member_email: &str,
+) -> Result<u16, ProtocolError> {
+    let before = read_workspace_members(http, access).await?;
+    let resolved_id = if !member_id.trim().is_empty()
+        && before
+            .iter()
+            .any(|m| m.status == "listed" && m.member_id == member_id.trim())
+    {
+        member_id.trim().to_string()
+    } else if let Some(found) = before
+        .iter()
+        .find(|m| m.status == "listed" && m.email.eq_ignore_ascii_case(member_email.trim()))
+    {
+        found.member_id.clone()
+    } else {
+        // 成员已不在空间内，按幂等成功返回
+        return Ok(200);
+    };
+
+    let encoded_ws: String =
+        url::form_urlencoded::byte_serialize(access.workspace_id.as_bytes()).collect();
+    let encoded_member: String =
+        url::form_urlencoded::byte_serialize(resolved_id.as_bytes()).collect();
+    let url = format!("{OFFICIAL_CHAT_BASE}/backend-api/accounts/{encoded_ws}/users/{encoded_member}");
+
+    let resp = http
+        .client
+        .delete(&url)
+        .header("Accept", "application/json")
+        .header("Authorization", format!("Bearer {}", access.access_token))
+        .header("Chatgpt-Account-Id", &access.workspace_id)
+        .header("Content-Type", "application/json")
+        .header("Origin", OFFICIAL_CHAT_BASE)
+        .header("Referer", format!("{OFFICIAL_CHAT_BASE}/admin/members"))
+        .header("User-Agent", BROWSER_AUTH_UA)
+        .header("Oai-Device-Id", &access.device_id)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
+        .send()
+        .await
+        .map_err(|e| ProtocolError::Network {
+            detail: e.to_string(),
+        })?;
+
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let body = resp.text().await.map_err(|e| ProtocolError::Network {
+        detail: e.to_string(),
+    })?;
+
+    if AccountHttp::is_cf_challenge(status, &headers, &body) {
+        return Err(ProtocolError::CloudflareChallenge {
+            http_status: Some(status),
+            detail: String::new(),
+        });
+    }
+    if status == 401 {
+        return Err(ProtocolError::SessionExpired);
+    }
+    if status == 403 {
+        return Err(ProtocolError::PermissionDenied {
+            http_status: Some(status),
+            detail: "无权移除该成员，请确认母号仍是空间 Owner 且目标非唯一所有者".into(),
+        });
+    }
+    if status == 429 {
+        return Err(ProtocolError::RateLimited);
+    }
+    if !(200..300).contains(&status) && status != 404 {
+        let up_code = upstream_error_code(&body);
+        return Err(ProtocolError::Other {
+            code: "member_remove_rejected",
+            http_status: Some(status),
+            message: format!("移除成员被平台拒绝 (HTTP {status} {up_code})"),
+        });
+    }
+
+    // 写后回读成员表确认目标已离开
+    for attempt in 0..4 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if let Ok(after) = read_workspace_members(http, access).await {
+            let still_present = after.iter().any(|m| {
+                m.status == "listed"
+                    && (m.member_id == resolved_id
+                        || (!member_email.trim().is_empty()
+                            && m.email.eq_ignore_ascii_case(member_email.trim())))
+            });
+            if !still_present {
+                return Ok(status);
+            }
+        }
+    }
+
+    Err(ProtocolError::Other {
+        code: "member_remove_unconfirmed",
+        http_status: Some(status),
+        message: "已发送移除成员请求，但回读成员表仍显示在籍，请稍后刷新空间核对".into(),
+    })
+}
+
+/// 母号复用自身 Sticky 代理链路，撤回空间中「暂缓席位 / 待接受邀请」的邀请并回读确认。
+pub async fn revoke_workspace_invite(
+    http: &AccountHttp,
+    access: &WorkspaceAccess,
+    invite_email: &str,
+) -> Result<u16, ProtocolError> {
+    let target = invite_email.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return Err(ProtocolError::Other {
+            code: "invalid_invite_email",
+            http_status: None,
+            message: "待撤回邀请邮箱不能为空".into(),
+        });
+    }
+
+    let path = format!("/backend-api/accounts/{}/invites", access.workspace_id);
+    let url = format!("{OFFICIAL_CHAT_BASE}{path}");
+    let payload = serde_json::json!({ "email_address": target });
+
+    let resp = http
+        .client
+        .delete(&url)
+        .header("Accept", "*/*")
+        .header("Authorization", format!("Bearer {}", access.access_token))
+        .header("chatgpt-account-id", &access.workspace_id)
+        .header("Content-Type", "application/json")
+        .header("Origin", OFFICIAL_CHAT_BASE)
+        .header("Referer", format!("{OFFICIAL_CHAT_BASE}/admin/members"))
+        .header("User-Agent", BROWSER_AUTH_UA)
+        .header("Oai-Device-Id", &access.device_id)
+        .header("Oai-Session-Id", &access.session_id)
+        .header("Oai-Client-Build-Number", "9432397")
+        .header(
+            "Oai-Client-Version",
+            "prod-1b777b39db92d7476d69bf3cd407f6b9a41f7410",
+        )
+        .header("Oai-Language", "zh-CN")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
+        .header("X-OpenAI-Target-Path", &path)
+        .header(
+            "X-OpenAI-Target-Route",
+            "/backend-api/accounts/{account_id}/invites",
+        )
+        .body(payload.to_string())
+        .send()
+        .await
+        .map_err(|e| ProtocolError::Network {
+            detail: e.to_string(),
+        })?;
+
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let body = resp.text().await.map_err(|e| ProtocolError::Network {
+        detail: e.to_string(),
+    })?;
+
+    if AccountHttp::is_cf_challenge(status, &headers, &body) {
+        return Err(ProtocolError::CloudflareChallenge {
+            http_status: Some(status),
+            detail: String::new(),
+        });
+    }
+    if status == 401 {
+        return Err(ProtocolError::SessionExpired);
+    }
+    if status == 403 {
+        return Err(ProtocolError::PermissionDenied {
+            http_status: Some(status),
+            detail: "无权撤回该空间邀请".into(),
+        });
+    }
+    if status == 429 {
+        return Err(ProtocolError::RateLimited);
+    }
+    if !(200..300).contains(&status) && status != 404 {
+        let up_code = upstream_error_code(&body);
+        return Err(ProtocolError::Other {
+            code: "invite_revoke_rejected",
+            http_status: Some(status),
+            message: format!("撤回暂缓邀请被平台拒绝 (HTTP {status} {up_code})"),
+        });
+    }
+
+    for attempt in 0..4 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if let Ok(after) = read_workspace_invites(http, access).await {
+            if !after.iter().any(|i| i.email.eq_ignore_ascii_case(&target)) {
+                return Ok(status);
+            }
+        }
+    }
+
+    Err(ProtocolError::Other {
+        code: "invite_revoke_unconfirmed",
+        http_status: Some(status),
+        message: "已发送撤回邀请请求，但回读待接受列表尚未移除，请稍后刷新空间核对".into(),
+    })
+}
+
 fn upstream_error_code(body: &str) -> String {
     let Ok(json) = serde_json::from_str::<Value>(body) else {
         return String::new();

@@ -47,16 +47,20 @@ pub fn api_router(state: AppState) -> Router {
         .route("/pipeline/pause", post(pause_pipeline))
         .route("/pipeline/resume", post(resume_pipeline))
         .route("/runs/{run_id}/retry", post(retry_run))
+        .route("/runs/{run_id}/members/remove", post(remove_run_member))
+        .route("/runs/{run_id}/invites/revoke", post(revoke_run_invite))
+        .route("/runs/{run_id}/export-children.txt", get(export_run_children_txt))
         .route("/runs/{run_id}/children/{child_id}/retry", post(retry_child))
         .route(
             "/runs/{run_id}/children/{child_id}/replace",
             post(replace_child),
         )
-        // 母号池
+        // 母号池与定向邀请
         .route("/mothers", get(list_mothers).delete(delete_mothers))
         .route("/mothers/import", post(import_mothers))
         .route("/mothers/export", post(export_mothers))
         .route("/mothers/{id}", patch(update_mother))
+        .route("/mothers/{id}/invite-children", post(invite_mother_children))
         // 子号池
         .route("/children", get(list_children).delete(delete_children))
         .route("/children/import", post(import_children))
@@ -333,6 +337,57 @@ async fn retry_run(
 ) -> AppResult<Json<WorkspaceRunView>> {
     let run = state.pipeline.retry_run(&run_id).await?;
     Ok(Json(run))
+}
+
+async fn remove_run_member(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+    Json(req): Json<RemoveWorkspaceMemberRequest>,
+) -> AppResult<Json<WorkspaceRunView>> {
+    let run = state
+        .pipeline
+        .remove_member_from_run(&run_id, &req.member_id, &req.email)
+        .await?;
+    Ok(Json(run))
+}
+
+async fn revoke_run_invite(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+    Json(req): Json<RevokeWorkspaceInviteRequest>,
+) -> AppResult<Json<WorkspaceRunView>> {
+    let run = state
+        .pipeline
+        .revoke_invite_from_run(&run_id, &req.email)
+        .await?;
+    Ok(Json(run))
+}
+
+async fn export_run_children_txt(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+) -> AppResult<Response> {
+    let text = state.db.export_run_children_txt(&run_id).await?;
+    Ok(download_response(
+        "workspace-children.txt",
+        "text/plain; charset=utf-8",
+        text,
+    ))
+}
+
+async fn invite_mother_children(
+    State(state): State<AppState>,
+    Path(mother_id): Path<String>,
+    Json(req): Json<DirectInviteChildrenRequest>,
+) -> AppResult<Json<DirectInviteChildrenResponse>> {
+    let settings = state.db.get_settings().await?;
+    let resp = state
+        .db
+        .create_direct_invite_batch(&mother_id, req, &settings)
+        .await?;
+    state.pipeline.resume();
+    let _ = state.events.send(SseEvent::StatsChanged);
+    Ok(Json(resp))
 }
 
 async fn retry_child(
@@ -814,5 +869,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(child_emails_txt.lines().count(), 4);
+
+        // 定向现场导入子号并发起邀请（4 段含 remail 取件 URL）
+        let pickup = "https://remail.best/pickup?email=child123456%40example.com&token=st_00000000-0000-0000-0000-000000000000";
+        let direct_invite: serde_json::Value = client
+            .post(format!("{base}/mothers/{}/invite-children", mother_ids[0]))
+            .header("X-TSW-Password", "secret-pass-123")
+            .json(&serde_json::json!({
+                "content": format!("child123456@example.com----DemoPass123!@----JBSWY3DPEHPK3PXP----{pickup}"),
+                "childConcurrency": 2
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(direct_invite["importResult"]["imported"], 1);
+        assert_eq!(direct_invite["importResult"]["withPickupUrl"], 1);
+        assert_eq!(direct_invite["batch"]["summary"]["seatMode"], "explicit");
+        assert_eq!(
+            direct_invite["batch"]["items"][0]["run"]["children"][0]["hasPickupUrl"],
+            true
+        );
     }
 }

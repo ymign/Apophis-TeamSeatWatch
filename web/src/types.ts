@@ -77,6 +77,7 @@ export type ChildStep = 'assigned' | 'invited' | 'accepting' | 'joined' | 'owner
 export type ChildRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'replaced';
 
 export interface WorkspaceMemberSummary {
+  memberId: string;
   email: string;
   role: string;
   seatType: string;
@@ -86,6 +87,7 @@ export interface WorkspaceMemberSummary {
 export interface WorkspaceSnapshotCache {
   syncedAt: string;
   subscriptionActive: boolean;
+  activeUntil?: string | null;
   seatLimit: number;
   seatUsed: number;
   pendingInvitesDefault: number;
@@ -101,8 +103,10 @@ export interface MotherWorkspaceSummary {
   role: string;
   seatUsed?: number | null;
   seatLimit?: number | null;
+  memberCount?: number | null;
   pendingInvitesCount?: number | null;
   subscriptionActive?: boolean | null;
+  activeUntil?: string | null;
   syncedAt?: string | null;
   ownerCount: number;
   targetCount: number;
@@ -117,6 +121,7 @@ export interface MotherAccountView {
   id: string;
   email: string;
   hasTotp: boolean;
+  hasPickupUrl: boolean;
   hasValidSession: boolean;
   sessionExpiresAt?: string | null;
   status: string;
@@ -134,6 +139,7 @@ export interface ChildAccountView {
   id: string;
   email: string;
   hasTotp: boolean;
+  hasPickupUrl: boolean;
   hasValidSession: boolean;
   poolStatus: 'idle' | 'assigned' | 'owner' | 'invalid';
   runId?: string | null;
@@ -153,6 +159,7 @@ export interface WorkspaceRunChildView {
   childId: string;
   email: string;
   hasTotp: boolean;
+  hasPickupUrl: boolean;
   ordinal: number;
   step: ChildStep;
   status: ChildRunStatus;
@@ -174,7 +181,7 @@ export interface WorkspaceRunView {
   seatLimit?: number | null;
   seatUsed?: number | null;
   targetCount: number;
-  seatMode: 'cap' | 'fill_all';
+  seatMode: SeatMode;
   runMode: 'full' | 'discover_only';
   step: MotherStep;
   status: RunStatus;
@@ -234,6 +241,7 @@ export interface ImportRowOutcome {
   line: number;
   email: string;
   hasTotp: boolean;
+  hasPickupUrl: boolean;
   status: 'imported' | 'duplicate' | 'invalid';
   reason?: string | null;
 }
@@ -243,12 +251,18 @@ export interface ImportAccountsResult {
   duplicate: number;
   invalid: number;
   withoutTotp: number;
+  withPickupUrl: number;
   importedIds: string[];
   rows: ImportRowOutcome[];
 }
 
+export interface DirectInviteChildrenResponse {
+  batch: BatchTaskDetailView;
+  importResult: ImportAccountsResult;
+}
+
 export type BatchKind = 'discover' | 'invite_owner';
-export type SeatMode = 'cap' | 'fill_all';
+export type SeatMode = 'cap' | 'fill_all' | 'explicit';
 
 export interface StepTrailEntry {
   stage: string;

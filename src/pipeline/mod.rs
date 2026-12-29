@@ -16,8 +16,11 @@ use crate::models::{
 };
 use crate::protocol::{
     AccountHttp, ProtocolError,
-    actions::{accept_workspace_invitation, grant_workspace_owner, send_workspace_invitation},
-    login::{login_personal, verify_cached_session},
+    actions::{
+        accept_workspace_invitation, grant_workspace_owner, remove_workspace_member,
+        revoke_workspace_invite, send_workspace_invitation,
+    },
+    login::{LoginPreference, login_personal, verify_cached_session},
     workspace::{
         DiscoveredWorkspace, WorkspaceAccess, discover_workspaces, exchange_workspace_token,
         read_workspace_members, read_workspace_snapshot,
@@ -496,81 +499,98 @@ impl PipelineEngine {
             .await;
         self.broadcast_run(run_id);
 
-        // 统计空间里已存在的非母号邮箱（供断点续跑优先认领我们自己的子号）
-        let mut existing_ws_emails: Vec<String> = snapshot
-            .members
-            .iter()
-            .filter(|m| m.status == "listed" && !m.email.eq_ignore_ascii_case(&mother_email))
-            .map(|m| m.email.clone())
-            .collect();
-        for inv in &snapshot.invites {
-            if !inv.email.eq_ignore_ascii_case(&mother_email) {
-                existing_ws_emails.push(inv.email.clone());
-            }
-        }
-
-        // 精确计算本空间目标子号数：仅把真正属于我方子号池的可认领邮箱计入名额，绝不把外部陌生人算作我方配额
-        let current_bound_count = self
-            .db
-            .list_run_children(run_id)
-            .await
-            .map(|v| v.len())
-            .unwrap_or(0);
-        let claimable_own_count = self
-            .db
-            .count_claimable_pool_children(run_id, &existing_ws_emails)
-            .await
-            .unwrap_or(0);
-        let capacity_ceiling = current_bound_count
-            .saturating_add(claimable_own_count)
-            .saturating_add(snapshot.remaining_default_seats.max(0) as usize);
-        let target_seats = if run.seat_mode == "fill_all" {
-            capacity_ceiling
+        let allocated = if run.seat_mode == "explicit" {
+            // 定向导入模式：严格只处理用户在邀请弹窗中明确导入并绑定到本空间的子号，绝不从旧号池乱抓其他子号
+            self.db.list_run_children(run_id).await.unwrap_or_default()
         } else {
-            let desired_cap = if run.target_count > 0 {
-                run.target_count as usize
-            } else {
-                settings.default_seats_per_workspace.max(1) as usize
-            };
-            desired_cap.min(capacity_ceiling)
-        };
+            // 统计空间里已存在的非母号邮箱（供断点续跑优先认领我们自己的子号）
+            let mut existing_ws_emails: Vec<String> = snapshot
+                .members
+                .iter()
+                .filter(|m| m.status == "listed" && !m.email.eq_ignore_ascii_case(&mother_email))
+                .map(|m| m.email.clone())
+                .collect();
+            for inv in &snapshot.invites {
+                if !inv.email.eq_ignore_ascii_case(&mother_email) {
+                    existing_ws_emails.push(inv.email.clone());
+                }
+            }
 
-        let allocated = match self
-            .db
-            .allocate_children_for_run(run_id, target_seats, &existing_ws_emails)
-            .await
-        {
-            Ok(list) => list,
-            Err(err) => {
-                let msg = format!("从空闲子号池分配子号失败: {err}");
-                self.emit_log(
-                    Some(run_id),
-                    Some(&mother_id),
-                    Some(mother_email.clone()),
-                    None,
-                    None,
-                    "mother",
-                    "invite",
-                    "error",
-                    Some(&proxy_tag),
-                    None,
-                    None,
-                    Some("child_allocation_failed"),
-                    &msg,
-                )
-                .await;
-                let _ = self
-                    .db
-                    .update_run_progress(run_id, "invite", "failed", None, Some("child_allocation_failed"), Some(&msg), true)
+            // 精确计算本空间目标子号数：仅把真正属于我方子号池的可认领邮箱计入名额，绝不把外部陌生人算作我方配额
+            let current_bound_count = self
+                .db
+                .list_run_children(run_id)
+                .await
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let claimable_own_count = self
+                .db
+                .count_claimable_pool_children(run_id, &existing_ws_emails)
+                .await
+                .unwrap_or(0);
+            let capacity_ceiling = current_bound_count
+                .saturating_add(claimable_own_count)
+                .saturating_add(snapshot.remaining_default_seats.max(0) as usize);
+            let target_seats = if run.seat_mode == "fill_all" {
+                capacity_ceiling
+            } else {
+                let desired_cap = if run.target_count > 0 {
+                    run.target_count as usize
+                } else {
+                    settings.default_seats_per_workspace.max(1) as usize
+                };
+                desired_cap.min(capacity_ceiling)
+            };
+
+            match self
+                .db
+                .allocate_children_for_run(run_id, target_seats, &existing_ws_emails)
+                .await
+            {
+                Ok(list) => list,
+                Err(err) => {
+                    let msg = format!("从空闲子号池分配子号失败: {err}");
+                    self.emit_log(
+                        Some(run_id),
+                        Some(&mother_id),
+                        Some(mother_email.clone()),
+                        None,
+                        None,
+                        "mother",
+                        "invite",
+                        "error",
+                        Some(&proxy_tag),
+                        None,
+                        None,
+                        Some("child_allocation_failed"),
+                        &msg,
+                    )
                     .await;
-                self.sync_mother_aggregate_status(&mother_id).await;
-                self.broadcast_run(run_id);
-                return;
+                    let _ = self
+                        .db
+                        .update_run_progress(
+                            run_id,
+                            "invite",
+                            "failed",
+                            None,
+                            Some("child_allocation_failed"),
+                            Some(&msg),
+                            true,
+                        )
+                        .await;
+                    self.sync_mother_aggregate_status(&mother_id).await;
+                    self.broadcast_run(run_id);
+                    return;
+                }
             }
         };
 
         if allocated.is_empty() {
-            let msg = "空闲子号池为空，无法为该空间分配子号，请先在「子号管理」导入子号".to_string();
+            let msg = if run.seat_mode == "explicit" {
+                "当前邀请任务未绑定任何有效子号，请点击「邀请」弹窗导入需要邀请的子号".to_string()
+            } else {
+                "当前未绑定可邀请的子号，请点击母号行的「邀请」按钮直接导入子号".to_string()
+            };
             self.emit_log(
                 Some(run_id),
                 Some(&mother_id),
@@ -1159,10 +1179,15 @@ impl PipelineEngine {
                 }
             }
 
-            // 2. 纯协议执行母号登录
-            match login_personal(&http, material).await {
-                Ok(session) => {
-                    let _ = self.db.save_mother_session(&material.id, &session).await;
+            // 2. 纯协议执行母号登录（母号优先密码+2FA，如遇平台二验邮箱则自动通过取件 URL 接码）
+            match login_personal(&http, material, LoginPreference::PasswordFirstWithEmailFallback)
+                .await
+            {
+                Ok(outcome) => {
+                    let _ = self
+                        .db
+                        .save_mother_session(&material.id, &outcome.session)
+                        .await;
                     self.emit_log(
                         Some(run_id),
                         Some(&material.id),
@@ -1176,10 +1201,13 @@ impl PipelineEngine {
                         Some(200),
                         Some(started.elapsed().as_millis() as i64),
                         None,
-                        "母号纯协议登录成功，已锁定此 Sticky 出口执行后续全链路",
+                        format!(
+                            "母号纯协议登录成功（方式：{}），已锁定此 Sticky 出口执行后续全链路",
+                            outcome.method_label
+                        ),
                     )
                     .await;
-                    return Ok((lease, http, session));
+                    return Ok((lease, http, outcome.session));
                 }
                 Err(err) => {
                     let msg = err.to_string();
@@ -1679,12 +1707,14 @@ impl PipelineEngine {
                 }
             }
 
+            let mut login_method = String::from("复用缓存会话");
             let personal_session = match session {
                 Some(s) => s,
-                None => match login_personal(&http, &material).await {
-                    Ok(s) => {
-                        let _ = self.db.save_child_session(child_id, &s).await;
-                        s
+                None => match login_personal(&http, &material, LoginPreference::EmailOtpFirst).await {
+                    Ok(outcome) => {
+                        login_method = outcome.method_label;
+                        let _ = self.db.save_child_session(child_id, &outcome.session).await;
+                        outcome.session
                     }
                     Err(err) => {
                         let msg = err.to_string();
@@ -1743,8 +1773,8 @@ impl PipelineEngine {
                         Some(started.elapsed().as_millis() as i64),
                         None,
                         format!(
-                            "子号 {} 已完成申请(HTTP {})并接受邀请(HTTP {})，等待母号成员表核对",
-                            child_email, req_code, acc_code
+                            "子号 {}（登录：{}）已完成申请(HTTP {})并接受邀请(HTTP {})，等待母号成员表核对",
+                            child_email, login_method, req_code, acc_code
                         ),
                     )
                     .await;
@@ -1766,12 +1796,14 @@ impl PipelineEngine {
                     return;
                 }
                 Err(ProtocolError::SessionExpired) if used_cached_session => {
-                    // 缓存会话刚失效：当场清空缓存并用同一 Sticky IP 重新登录再试
+                    // 缓存会话刚失效：当场清空缓存并用同一 Sticky IP 重新走子号优先邮箱验证码登录再试
                     let _ = self.db.clear_child_session(child_id).await;
-                    if let Ok(fresh) = login_personal(&http, &material).await {
-                        let _ = self.db.save_child_session(child_id, &fresh).await;
+                    if let Ok(fresh) =
+                        login_personal(&http, &material, LoginPreference::EmailOtpFirst).await
+                    {
+                        let _ = self.db.save_child_session(child_id, &fresh.session).await;
                         if let Ok((req_code, acc_code)) =
-                            accept_workspace_invitation(&http, &fresh, workspace_id).await
+                            accept_workspace_invitation(&http, &fresh.session, workspace_id).await
                         {
                             self.emit_log(
                                 Some(run_id),
@@ -1787,8 +1819,8 @@ impl PipelineEngine {
                                 Some(started.elapsed().as_millis() as i64),
                                 None,
                                 format!(
-                                    "子号 {} 重登刷新会话后已完成申请(HTTP {})并接受邀请(HTTP {})",
-                                    child_email, req_code, acc_code
+                                    "子号 {}（重登：{}）已完成申请(HTTP {})并接受邀请(HTTP {})",
+                                    child_email, fresh.method_label, req_code, acc_code
                                 ),
                             )
                             .await;
@@ -2001,6 +2033,261 @@ impl PipelineEngine {
             .await;
     }
 
+    /// 实时操作：使用母号单条 Sticky 代理从 Team 空间移除指定成员，并立刻刷新持久化快照。
+    pub async fn remove_member_from_run(
+        &self,
+        run_id: &str,
+        member_id: &str,
+        member_email: &str,
+    ) -> AppResult<WorkspaceRunView> {
+        let run = self.db.get_run_view(run_id).await?;
+        if run.status == "running" {
+            return Err(AppError::conflict(
+                "run_running",
+                "该空间正在执行流水线任务，请等待当前任务结束后再移除成员",
+            ));
+        }
+        let ws_id = run
+            .platform_workspace_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                AppError::bad_request("workspace_not_discovered", "该母号尚未发现空间，无法移除成员")
+            })?;
+        let ws_name = run.workspace_name.clone().unwrap_or_else(|| ws_id.clone());
+        let target_email = member_email.trim().to_ascii_lowercase();
+        if target_email.is_empty() && member_id.trim().is_empty() {
+            return Err(AppError::bad_request(
+                "invalid_member_target",
+                "缺少待移除成员的邮箱或成员 ID",
+            ));
+        }
+        if !target_email.is_empty() && target_email.eq_ignore_ascii_case(&run.mother_email) {
+            return Err(AppError::bad_request(
+                "cannot_remove_mother",
+                "不能移除母号自身",
+            ));
+        }
+
+        let settings = self.db.get_settings().await?;
+        let material = self.db.get_mother_material(&run.mother_id).await?;
+        let started = Instant::now();
+
+        let (lease, http, access) = self
+            .acquire_workspace_access_for_admin_action(run_id, &material, &ws_id, &settings)
+            .await?;
+        let proxy_tag = lease.display_tag.clone();
+
+        let remove_res = remove_workspace_member(&http, &access, member_id, &target_email).await;
+        match remove_res {
+            Ok(http_status) => {
+                let _ = self
+                    .db
+                    .mark_run_child_removed_by_email(run_id, &target_email)
+                    .await;
+                if let Ok(latest_snap) = read_workspace_snapshot(&http, &access).await {
+                    let _ = self
+                        .db
+                        .update_run_workspace_info(
+                            run_id,
+                            &ws_id,
+                            &ws_name,
+                            &latest_snap.member_role_for_email(&material.email),
+                            Some(latest_snap.seat_limit),
+                            Some(latest_snap.seat_used),
+                            run.target_count,
+                        )
+                        .await;
+                    let _ = self
+                        .db
+                        .save_run_snapshot(run_id, &to_snapshot_cache(&latest_snap))
+                        .await;
+                }
+                self.emit_log(
+                    Some(run_id),
+                    Some(&run.mother_id),
+                    Some(run.mother_email.clone()),
+                    None,
+                    None,
+                    "mother",
+                    "remove_member",
+                    "info",
+                    Some(&proxy_tag),
+                    Some(i64::from(http_status)),
+                    Some(started.elapsed().as_millis() as i64),
+                    None,
+                    format!(
+                        "已从空间「{}」移除成员 {} 并同步最新席位快照",
+                        ws_name,
+                        if target_email.is_empty() { member_id } else { &target_email }
+                    ),
+                )
+                .await;
+                self.broadcast_run(run_id);
+                drop(lease);
+                self.db.get_run_view(run_id).await
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.emit_log(
+                    Some(run_id),
+                    Some(&run.mother_id),
+                    Some(run.mother_email.clone()),
+                    None,
+                    None,
+                    "mother",
+                    "remove_member",
+                    "error",
+                    Some(&proxy_tag),
+                    err.http_status(),
+                    Some(started.elapsed().as_millis() as i64),
+                    Some(err.code()),
+                    format!("从空间「{}」移除成员 {} 失败: {}", ws_name, target_email, msg),
+                )
+                .await;
+                drop(lease);
+                Err(AppError::bad_request(err.code(), msg))
+            }
+        }
+    }
+
+    /// 实时操作：使用母号单条 Sticky 代理撤回空间内「暂缓席位 / 待接受邀请」，并立刻刷新持久化快照。
+    pub async fn revoke_invite_from_run(
+        &self,
+        run_id: &str,
+        invite_email: &str,
+    ) -> AppResult<WorkspaceRunView> {
+        let run = self.db.get_run_view(run_id).await?;
+        if run.status == "running" {
+            return Err(AppError::conflict(
+                "run_running",
+                "该空间正在执行流水线任务，请等待当前任务结束后再撤回邀请",
+            ));
+        }
+        let ws_id = run
+            .platform_workspace_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                AppError::bad_request("workspace_not_discovered", "该母号尚未发现空间，无法撤回邀请")
+            })?;
+        let ws_name = run.workspace_name.clone().unwrap_or_else(|| ws_id.clone());
+        let target_email = invite_email.trim().to_ascii_lowercase();
+        if target_email.is_empty() {
+            return Err(AppError::bad_request(
+                "invalid_invite_email",
+                "缺少待撤回的邀请邮箱",
+            ));
+        }
+
+        let settings = self.db.get_settings().await?;
+        let material = self.db.get_mother_material(&run.mother_id).await?;
+        let started = Instant::now();
+
+        let (lease, http, access) = self
+            .acquire_workspace_access_for_admin_action(run_id, &material, &ws_id, &settings)
+            .await?;
+        let proxy_tag = lease.display_tag.clone();
+
+        match revoke_workspace_invite(&http, &access, &target_email).await {
+            Ok(http_status) => {
+                let _ = self
+                    .db
+                    .mark_run_child_removed_by_email(run_id, &target_email)
+                    .await;
+                if let Ok(latest_snap) = read_workspace_snapshot(&http, &access).await {
+                    let _ = self
+                        .db
+                        .update_run_workspace_info(
+                            run_id,
+                            &ws_id,
+                            &ws_name,
+                            &latest_snap.member_role_for_email(&material.email),
+                            Some(latest_snap.seat_limit),
+                            Some(latest_snap.seat_used),
+                            run.target_count,
+                        )
+                        .await;
+                    let _ = self
+                        .db
+                        .save_run_snapshot(run_id, &to_snapshot_cache(&latest_snap))
+                        .await;
+                }
+                self.emit_log(
+                    Some(run_id),
+                    Some(&run.mother_id),
+                    Some(run.mother_email.clone()),
+                    None,
+                    None,
+                    "mother",
+                    "revoke_invite",
+                    "info",
+                    Some(&proxy_tag),
+                    Some(i64::from(http_status)),
+                    Some(started.elapsed().as_millis() as i64),
+                    None,
+                    format!("已撤回空间「{}」的暂缓邀请 {} 并释放席位", ws_name, target_email),
+                )
+                .await;
+                self.broadcast_run(run_id);
+                drop(lease);
+                self.db.get_run_view(run_id).await
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.emit_log(
+                    Some(run_id),
+                    Some(&run.mother_id),
+                    Some(run.mother_email.clone()),
+                    None,
+                    None,
+                    "mother",
+                    "revoke_invite",
+                    "error",
+                    Some(&proxy_tag),
+                    err.http_status(),
+                    Some(started.elapsed().as_millis() as i64),
+                    Some(err.code()),
+                    format!("撤回空间「{}」的暂缓邀请 {} 失败: {}", ws_name, target_email, msg),
+                )
+                .await;
+                drop(lease);
+                Err(AppError::bad_request(err.code(), msg))
+            }
+        }
+    }
+
+    /// 为单次管理写操作（移除成员 / 撤回暂缓邀请）获取母号单条 Sticky 代理与空间 Token（缓存失效时自动清缓存重登）。
+    async fn acquire_workspace_access_for_admin_action(
+        &self,
+        run_id: &str,
+        material: &AccountMaterial,
+        ws_id: &str,
+        settings: &AppSettings,
+    ) -> AppResult<(StickyLease, AccountHttp, WorkspaceAccess)> {
+        let (lease, http, session) = self
+            .acquire_mother_authenticated_session(run_id, material, settings)
+            .await
+            .map_err(|(_code, msg)| AppError::bad_request("mother_login_failed", msg))?;
+
+        match exchange_workspace_token(&http, &session, ws_id).await {
+            Ok(access) => Ok((lease, http, access)),
+            Err(ProtocolError::SessionExpired) => {
+                let _ = self.db.clear_mother_session(&material.id).await;
+                drop(lease);
+                let (fresh_lease, fresh_http, fresh_session) = self
+                    .acquire_mother_authenticated_session(run_id, material, settings)
+                    .await
+                    .map_err(|(_code, msg)| AppError::bad_request("mother_login_failed", msg))?;
+                let access = exchange_workspace_token(&fresh_http, &fresh_session, ws_id)
+                    .await
+                    .map_err(|e| AppError::bad_request(e.code(), e.to_string()))?;
+                Ok((fresh_lease, fresh_http, access))
+            }
+            Err(err) => Err(AppError::bad_request(err.code(), err.to_string())),
+        }
+    }
+
     fn broadcast_run(&self, run_id: &str) {
         let _ = self.events.send(SseEvent::RunUpdated {
             run_id: run_id.to_string(),
@@ -2053,6 +2340,7 @@ fn to_snapshot_cache(snap: &crate::protocol::workspace::WorkspaceSnapshot) -> Wo
     WorkspaceSnapshotCache {
         synced_at: now_iso(),
         subscription_active: snap.subscription_active,
+        active_until: snap.active_until.clone(),
         seat_limit: snap.seat_limit,
         seat_used: snap.seat_used,
         pending_invites_default: snap.pending_invites_default,
@@ -2061,6 +2349,7 @@ fn to_snapshot_cache(snap: &crate::protocol::workspace::WorkspaceSnapshot) -> Wo
             .members
             .iter()
             .map(|m| WorkspaceMemberSummary {
+                member_id: m.member_id.clone(),
                 email: m.email.clone(),
                 role: m.role.clone(),
                 seat_type: m.seat_type.clone(),
@@ -2071,6 +2360,7 @@ fn to_snapshot_cache(snap: &crate::protocol::workspace::WorkspaceSnapshot) -> Wo
             .invites
             .iter()
             .map(|i| WorkspaceMemberSummary {
+                member_id: i.member_id.clone(),
                 email: i.email.clone(),
                 role: i.role.clone(),
                 seat_type: i.seat_type.clone(),

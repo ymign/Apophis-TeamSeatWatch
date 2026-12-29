@@ -25,15 +25,16 @@ import { BatchStudioModal, type BatchStudioSession } from './components/BatchStu
 import { EditMaterialModal, type EditMaterialTarget } from './components/EditMaterialModal';
 import { Icon, type IconName } from './components/Icons';
 import { ImportModal } from './components/ImportModal';
+import { InviteChildrenModal, type InviteModalTarget } from './components/InviteChildrenModal';
 import type { LogTarget } from './components/LogDrawer';
 import { MotherDetailModal } from './components/MotherDetailModal';
 import { TaskCenterDrawer } from './components/TaskCenterDrawer';
 import { TerminalLogModal } from './components/TerminalLogModal';
-import { ChildrenPage } from './pages/ChildrenPage';
 import { MothersPage } from './pages/MothersPage';
 import { ProxySettingsPage } from './pages/ProxySettingsPage';
 import { RunsHistoryPage } from './pages/RunsHistoryPage';
 import BrandIdentity from './shared/BrandIdentity';
+import { computeMotherMeta } from './shared/format';
 import { appTheme } from './shared/theme';
 import type {
   AppSettings,
@@ -45,21 +46,18 @@ import type {
   MotherAccountView,
 } from './types';
 
-type PageId = 'mothers' | 'children' | 'history' | 'proxy';
+type PageId = 'mothers' | 'history' | 'proxy';
 
 interface NavGroup {
   groupLabel: string;
   items: { id: PageId; label: string; icon: IconName }[];
 }
 
-// 3+1 清爽分组菜单：以母号管理为默认首页和操作中枢，彻底移除冗余的流水线工作台页面
+// 精简 3 项分组菜单（已移除独立的子号管理页，所有子号在点击母号「邀请」弹窗现场导入并在空间成员明细中查看导出）
 const NAV_GROUPS: NavGroup[] = [
   {
     groupLabel: '账号资产',
-    items: [
-      { id: 'mothers', label: '母号管理', icon: 'mothers' },
-      { id: 'children', label: '子号管理', icon: 'children' },
-    ],
+    items: [{ id: 'mothers', label: '母号管理', icon: 'mothers' }],
   },
   {
     groupLabel: '任务审计',
@@ -178,10 +176,11 @@ function WorkbenchShell() {
 
   // 各类全局弹窗与抽屉状态
   const [studioSession, setStudioSession] = useState<BatchStudioSession | null>(null);
+  const [inviteTarget, setInviteTarget] = useState<InviteModalTarget | null>(null);
   const [taskCenterOpen, setTaskCenterOpen] = useState(false);
   const [detailMotherId, setDetailMotherId] = useState<string | null>(null);
   const [logTarget, setLogTarget] = useState<LogTarget | null>(null);
-  const [importKind, setImportKind] = useState<'mother' | 'child' | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<EditMaterialTarget | null>(null);
   const [importToast, setImportToast] = useState<string | null>(null);
 
@@ -264,18 +263,13 @@ function WorkbenchShell() {
     setStudioSession({ kind: batch.kind, motherIds: [], batchId: batch.id });
   }
 
-  function handleImported(
-    kind: 'mother' | 'child',
-    res: ImportAccountsResult,
-    openDiscoverAfter?: boolean,
-  ) {
-    const label = kind === 'mother' ? '母号' : '子号';
+  function handleImportedMothers(res: ImportAccountsResult, openDiscoverAfter?: boolean) {
     setImportToast(
-      `已导入 ${res.imported} 个${label}（重复 ${res.duplicate} · 无效 ${res.invalid}${res.withoutTotp ? ` · 无 2FA ${res.withoutTotp}` : ''}）`,
+      `已导入 ${res.imported} 个母号（重复 ${res.duplicate} · 无效 ${res.invalid}${res.withPickupUrl ? ` · 含取件 URL ${res.withPickupUrl}` : ''}${res.withoutTotp ? ` · 无 2FA ${res.withoutTotp}` : ''}）`,
     );
     void loadCoreData();
     setDataRevision((v) => v + 1);
-    if (kind === 'mother' && openDiscoverAfter && res.importedIds.length > 0) {
+    if (openDiscoverAfter && res.importedIds.length > 0) {
       openNewStudio('discover', res.importedIds);
     }
   }
@@ -284,6 +278,18 @@ function WorkbenchShell() {
     () => (detailMotherId ? mothers.find((m) => m.id === detailMotherId) ?? null : null),
     [detailMotherId, mothers],
   );
+
+  // 顶部全局席位汇总（可用席位 & 暂缓席位）
+  const seatAggregate = useMemo(() => {
+    let available = 0;
+    let pending = 0;
+    for (const m of mothers) {
+      const meta = computeMotherMeta(m);
+      available += meta.totalRemainingSeats;
+      pending += meta.totalPendingSeats;
+    }
+    return { available, pending };
+  }, [mothers]);
 
   if (locked) {
     return <RemotePasswordGate onUnlocked={() => void loadCoreData()} />;
@@ -296,7 +302,7 @@ function WorkbenchShell() {
 
   return (
     <div className="tsw-shell" data-collapsed={collapsed || undefined}>
-      {/* 左侧 3+1 分组菜单栏（100vh 锁高 + 底部收起按钮） */}
+      {/* 左侧 3 项分组菜单栏（100vh 锁高 + 底部收起按钮） */}
       <aside className="tsw-sidebar">
         <div className="tsw-sidebar-header">
           <BrandIdentity compact={collapsed} />
@@ -366,10 +372,21 @@ function WorkbenchShell() {
                 <span className="tsw-stat-pill" title="已导入母号总数">
                   母号 <strong>{stats.totalMothers}</strong>
                 </span>
-                <span className="tsw-stat-pill" title="空闲可用子号 / 已成所有者子号">
-                  空闲子号 <strong style={{ color: 'var(--tsw-primary)' }}>{stats.idleChildren}</strong>
+                <span className="tsw-stat-pill" title="已发现空间可用席位 / 暂缓席位">
+                  可用席位{' '}
+                  <strong style={{ color: 'var(--tsw-primary)' }}>{seatAggregate.available}</strong>
                   <span style={{ opacity: 0.35 }}>|</span>
-                  Owner <strong style={{ color: 'var(--tsw-bamboo)' }}>{stats.ownerChildren}</strong>
+                  暂缓{' '}
+                  <strong
+                    style={{
+                      color: seatAggregate.pending > 0 ? 'var(--tsw-amber)' : 'var(--tsw-muted)',
+                    }}
+                  >
+                    {seatAggregate.pending}
+                  </strong>
+                </span>
+                <span className="tsw-stat-pill" title="我方已成功设为所有者的子号总数">
+                  已设 Owner <strong style={{ color: 'var(--tsw-bamboo)' }}>{stats.ownerChildren}</strong>
                 </span>
                 <span className="tsw-stat-pill" title="当前活跃按需 Sticky 代理链路数">
                   活跃代理 <strong>{stats.activeProxyCount}</strong>
@@ -417,19 +434,11 @@ function WorkbenchShell() {
               loading={loadingCore}
               runningBatchCount={runningBatchCount}
               onReload={() => void loadCoreData()}
-              onOpenImport={() => setImportKind('mother')}
+              onOpenImport={() => setImportOpen(true)}
               onOpenStudio={openNewStudio}
+              onOpenInviteModal={(mother, runId) => setInviteTarget({ mother, runId })}
               onOpenTaskCenter={() => setTaskCenterOpen(true)}
               onOpenDetail={(m) => setDetailMotherId(m.id)}
-              onOpenLogs={setLogTarget}
-              onEditMaterial={setEditTarget}
-            />
-          ) : null}
-
-          {page === 'children' ? (
-            <ChildrenPage
-              revision={dataRevision}
-              onOpenImport={() => setImportKind('child')}
               onOpenLogs={setLogTarget}
               onEditMaterial={setEditTarget}
             />
@@ -457,7 +466,7 @@ function WorkbenchShell() {
         </main>
       </div>
 
-      {/* 宽屏批量执行 Studio 弹窗（发现空间 / 邀请并设所有者） */}
+      {/* 宽屏实时执行 Studio 弹窗（批量发现空间 / 定向邀请设 Owner 实时监控） */}
       <BatchStudioModal
         session={studioSession}
         mothers={mothers}
@@ -471,10 +480,33 @@ function WorkbenchShell() {
           setDataRevision((v) => v + 1);
         }}
         onHandoffToInvite={(motherIds) => {
-          setStudioSession({ kind: 'invite_owner', motherIds, batchId: null });
+          const first = mothers.find((m) => motherIds.includes(m.id));
+          setStudioSession(null);
+          if (first) {
+            setInviteTarget({ mother: first });
+          }
         }}
         onOpenLogs={setLogTarget}
         onEditMaterial={setEditTarget}
+      />
+
+      {/* 定向邀请子号现场导入弹窗 */}
+      <InviteChildrenModal
+        target={inviteTarget}
+        settings={settings}
+        onClose={() => setInviteTarget(null)}
+        onStarted={(batch, importedCount) => {
+          setImportToast(
+            `已导入 ${importedCount} 个子号并启动「邀请 → 邮箱验证码入群 → 授予所有者」流水线`,
+          );
+          void loadCoreData();
+          setDataRevision((v) => v + 1);
+          setStudioSession({
+            kind: 'invite_owner',
+            motherIds: [],
+            batchId: batch.summary.id,
+          });
+        }}
       />
 
       {/* 后台任务中心抽屉 */}
@@ -487,7 +519,7 @@ function WorkbenchShell() {
         onOpenBatch={openExistingBatch}
       />
 
-      {/* 母号空间与子号明细弹窗 */}
+      {/* 母号空间状态、席位与成员管理弹窗 */}
       <MotherDetailModal
         mother={detailMother}
         runs={dashboard?.runs ?? []}
@@ -497,7 +529,7 @@ function WorkbenchShell() {
           setDataRevision((v) => v + 1);
         }}
         onLaunchDiscover={(id) => openNewStudio('discover', [id])}
-        onLaunchInvite={(id) => openNewStudio('invite_owner', [id])}
+        onLaunchInvite={(mother, runId) => setInviteTarget({ mother, runId })}
         onOpenLogs={setLogTarget}
         onEditMaterial={setEditTarget}
       />
@@ -509,16 +541,15 @@ function WorkbenchShell() {
         onClose={() => setLogTarget(null)}
       />
 
-      {/* 导入与凭据修正弹窗 */}
+      {/* 导入母号弹窗 */}
       <ImportModal
-        kind={importKind ?? 'mother'}
-        opened={importKind !== null}
-        onClose={() => setImportKind(null)}
-        onImported={(res, openDiscover) =>
-          handleImported(importKind ?? 'mother', res, openDiscover)
-        }
+        kind="mother"
+        opened={importOpen}
+        onClose={() => setImportOpen(false)}
+        onImported={(res, openDiscover) => handleImportedMothers(res, openDiscover)}
       />
 
+      {/* 凭据修正弹窗 */}
       <EditMaterialModal
         target={editTarget}
         onClose={() => setEditTarget(null)}

@@ -12,27 +12,35 @@ import {
   Text,
 } from '@mantine/core';
 import { useState } from 'react';
+import { api } from '../api';
 import {
   copyToClipboard,
+  formatDateOnly,
   formatShortTime,
   RUN_STATUS_META,
   workspaceRemainingSeats,
 } from '../shared/format';
-import type { MotherAccountView, WorkspaceRunView } from '../types';
+import type { MotherAccountView, WorkspaceMemberSummary, WorkspaceRunView } from '../types';
 import { ChildSeatsPanel } from './ChildSeatsPanel';
 import type { EditMaterialTarget } from './EditMaterialModal';
 import { Icon } from './Icons';
 import type { LogTarget } from './LogDrawer';
 
+type PendingAdminAction =
+  | { kind: 'remove_member'; member: WorkspaceMemberSummary }
+  | { kind: 'revoke_invite'; email: string };
+
 /**
- * 单个已发现空间的完整信息卡片（免联网秒开，持久化直显）：
- * 展示空间 ID、母号角色、订阅状态、5 格席位统计、上次同步时间，并支持在「空间成员与邀请」与「我方子号明细」间切换。
+ * 单个已发现空间的完整信息与成员管理卡片（免联网秒开，持久化直显）：
+ * - 展示空间状态（订阅/到期）、总席位、当前成员、可用席位、暂缓席位；
+ * - 完整列出当前母号下的所有其他席位账号，并支持一键移除成员与撤回暂缓邀请（实时同步最新快照）。
  */
 function WorkspaceSnapshotCard({
   mother,
   run,
   onMutated,
   onSyncLatest,
+  onOpenInvite,
   onOpenLogs,
   onEditMaterial,
 }: {
@@ -40,6 +48,7 @@ function WorkspaceSnapshotCard({
   run: WorkspaceRunView;
   onMutated: () => void;
   onSyncLatest: () => void;
+  onOpenInvite: (runId: string) => void;
   onOpenLogs: (target: LogTarget) => void;
   onEditMaterial: (target: EditMaterialTarget) => void;
 }) {
@@ -49,9 +58,17 @@ function WorkspaceSnapshotCard({
       : 'children',
   );
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<PendingAdminAction | null>(null);
+  const [actingKey, setActingKey] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<{ tone: 'teal' | 'red'; text: string } | null>(
+    null,
+  );
 
   const snap = run.snapshot ?? null;
   const rem = snap ? snap.remainingDefaultSeats : workspaceRemainingSeats(run);
+  const listedMembers = snap ? snap.members.filter((m) => m.status === 'listed') : [];
+  const pendingInvites = snap?.invites ?? [];
+  const runIsActive = run.status === 'running';
   const rMeta = RUN_STATUS_META[run.status] ?? {
     label: run.status,
     colorVar: 'var(--tsw-muted)',
@@ -63,6 +80,54 @@ function WorkspaceSnapshotCard({
     if (await copyToClipboard(text)) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey(null), 1200);
+    }
+  }
+
+  async function executeAdminAction() {
+    if (!confirmAction) return;
+    const action = confirmAction;
+    setConfirmAction(null);
+    setActionNotice(null);
+
+    if (action.kind === 'remove_member') {
+      const key = `rm-${action.member.email}`;
+      setActingKey(key);
+      try {
+        await api.removeRunMember(run.id, {
+          memberId: action.member.memberId || '',
+          email: action.member.email,
+        });
+        setActionNotice({
+          tone: 'teal',
+          text: `已成功移除成员 ${action.member.email}，空间席位快照已实时更新`,
+        });
+        onMutated();
+      } catch (err) {
+        setActionNotice({
+          tone: 'red',
+          text: err instanceof Error ? err.message : '移除成员失败',
+        });
+      } finally {
+        setActingKey(null);
+      }
+    } else {
+      const key = `rev-${action.email}`;
+      setActingKey(key);
+      try {
+        await api.revokeRunInvite(run.id, { email: action.email });
+        setActionNotice({
+          tone: 'teal',
+          text: `已撤回暂缓邀请 ${action.email}，席位已释放并刷新快照`,
+        });
+        onMutated();
+      } catch (err) {
+        setActionNotice({
+          tone: 'red',
+          text: err instanceof Error ? err.message : '撤回暂缓邀请失败',
+        });
+      } finally {
+        setActingKey(null);
+      }
     }
   }
 
@@ -83,6 +148,11 @@ function WorkspaceSnapshotCard({
             {snap ? (
               <Badge size="xs" variant="light" color={snap.subscriptionActive ? 'teal' : 'red'}>
                 {snap.subscriptionActive ? '订阅正常' : '订阅异常'}
+              </Badge>
+            ) : null}
+            {snap?.activeUntil ? (
+              <Badge size="xs" variant="outline" color="gray">
+                有效期至 {formatDateOnly(snap.activeUntil)}
               </Badge>
             ) : null}
             <span className="tsw-status-dot" style={{ color: rMeta.colorVar, fontSize: 12 }}>
@@ -111,6 +181,16 @@ function WorkspaceSnapshotCard({
         <Group gap={6}>
           <Button
             size="compact-xs"
+            variant="light"
+            color="blue"
+            disabled={runIsActive}
+            leftSection={<Icon name="play" size={11} />}
+            onClick={() => onOpenInvite(run.id)}
+          >
+            邀请子号
+          </Button>
+          <Button
+            size="compact-xs"
             variant="default"
             leftSection={<Icon name="terminal" size={12} />}
             onClick={() =>
@@ -125,31 +205,47 @@ function WorkspaceSnapshotCard({
         </Group>
       </Group>
 
-      {/* 5 格席位与成员概览 */}
+      {/* 5 格空间状态与席位核心指标 */}
       <div className="tsw-ws-metrics-grid">
         <div className="tsw-ws-metric">
           <span className="m-label">总席位上限</span>
           <span className="m-val">{run.seatLimit ?? snap?.seatLimit ?? '—'}</span>
         </div>
         <div className="tsw-ws-metric">
-          <span className="m-label">当前已占席位</span>
-          <span className="m-val">{run.seatUsed ?? snap?.seatUsed ?? '—'}</span>
-        </div>
-        <div className="tsw-ws-metric">
-          <span className="m-label">待接受邀请</span>
-          <span className="m-val">{snap?.pendingInvitesDefault ?? '—'}</span>
+          <span className="m-label">当前成员</span>
+          <span className="m-val">{snap ? listedMembers.length : (run.seatUsed ?? '—')}</span>
         </div>
         <div className="tsw-ws-metric" data-highlight={rem != null && rem > 0 ? 'blue' : undefined}>
-          <span className="m-label">剩余可用空位</span>
+          <span className="m-label">可用席位</span>
           <span className="m-val">{rem != null ? (rem > 0 ? rem : '0 (已满)') : '—'}</span>
         </div>
+        <div
+          className="tsw-ws-metric"
+          data-highlight={snap && snap.pendingInvitesDefault > 0 ? 'amber' : undefined}
+        >
+          <span className="m-label">暂缓席位</span>
+          <span className="m-val">{snap?.pendingInvitesDefault ?? '—'}</span>
+        </div>
         <div className="tsw-ws-metric" data-highlight={run.ownerCount > 0 ? 'teal' : undefined}>
-          <span className="m-label">已设 Owner 子号</span>
+          <span className="m-label">我方已设 Owner</span>
           <span className="m-val">
             {run.ownerCount} / {run.children.length || run.targetCount}
           </span>
         </div>
       </div>
+
+      {actionNotice ? (
+        <Alert
+          color={actionNotice.tone}
+          variant="light"
+          py={6}
+          my={8}
+          withCloseButton
+          onClose={() => setActionNotice(null)}
+        >
+          <Text size="xs">{actionNotice.text}</Text>
+        </Alert>
+      ) : null}
 
       {run.errorMsg ? (
         <Alert color={run.status === 'failed' ? 'red' : 'orange'} variant="light" py={5} my={8}>
@@ -157,7 +253,7 @@ function WorkspaceSnapshotCard({
         </Alert>
       ) : null}
 
-      {/* 双视图切换：空间真实成员清单 vs 我方邀请子号明细 */}
+      {/* 双视图切换：空间成员与暂缓席位（含移除成员/撤回邀请） vs 我方邀请子号进度 */}
       <Group justify="space-between" align="center" mt={10} mb={8} wrap="wrap" gap={8}>
         <SegmentedControl
           size="xs"
@@ -166,33 +262,36 @@ function WorkspaceSnapshotCard({
           data={[
             {
               value: 'members',
-              label: `空间成员与邀请 (${(snap?.members.length ?? 0) + (snap?.invites.length ?? 0)})`,
+              label: `空间成员与暂缓席位 (${listedMembers.length + pendingInvites.length})`,
             },
             {
               value: 'children',
-              label: `我方子号明细 (${run.children.length})`,
+              label: `我方邀请子号 (${run.children.length})`,
             },
           ]}
         />
         <Text size="xs" c="dimmed">
           {subTab === 'members'
-            ? '以下为本地已保存的空间成员快照，无需联网即可直接查阅'
-            : '支持对单个失败子号直接重试、改密或从空闲池换号'}
+            ? '支持查看当前母号下的所有席位账号，并直接移除成员或撤回暂缓邀请'
+            : '查看本系统定向导入邀请的子号执行进度与导出凭据'}
         </Text>
       </Group>
 
       {subTab === 'members' ? (
-        snap && (snap.members.length > 0 || snap.invites.length > 0) ? (
-          <Stack gap={8}>
+        snap && (snap.members.length > 0 || pendingInvites.length > 0) ? (
+          <Stack gap={10}>
             {snap.members.length > 0 ? (
               <Table verticalSpacing={6} horizontalSpacing={10} highlightOnHover>
                 <Table.Thead>
                   <Table.Tr>
                     <Table.Th>成员邮箱</Table.Th>
                     <Table.Th w={110}>身份归属</Table.Th>
-                    <Table.Th w={100}>空间角色</Table.Th>
-                    <Table.Th w={96}>席位类型</Table.Th>
-                    <Table.Th w={86}>状态</Table.Th>
+                    <Table.Th w={92}>空间角色</Table.Th>
+                    <Table.Th w={84}>席位类型</Table.Th>
+                    <Table.Th w={72}>状态</Table.Th>
+                    <Table.Th w={96} ta="right">
+                      操作
+                    </Table.Th>
                   </Table.Tr>
                 </Table.Thead>
                 <Table.Tbody>
@@ -200,8 +299,12 @@ function WorkspaceSnapshotCard({
                     const emailLc = mem.email.toLowerCase();
                     const isMother = emailLc === mother.email.toLowerCase();
                     const isOurChild = ourChildEmails.has(emailLc);
+                    const isBusy = actingKey === `rm-${mem.email}`;
+                    const canRemove =
+                      !isMother && mem.status === 'listed' && run.motherRole === 'owner' && !runIsActive;
+
                     return (
-                      <Table.Tr key={`${mem.email}-${idx}`}>
+                      <Table.Tr key={`${mem.memberId || mem.email}-${idx}`}>
                         <Table.Td>
                           <button
                             type="button"
@@ -219,7 +322,7 @@ function WorkspaceSnapshotCard({
                             variant="light"
                             color={isMother ? 'blue' : isOurChild ? 'teal' : 'gray'}
                           >
-                            {isMother ? '当前母号' : isOurChild ? '我方子号' : '原有成员'}
+                            {isMother ? '当前母号' : isOurChild ? '我方邀请子号' : '其他席位账号'}
                           </Badge>
                         </Table.Td>
                         <Table.Td>
@@ -241,6 +344,26 @@ function WorkspaceSnapshotCard({
                             {mem.status === 'listed' ? '在籍' : mem.status}
                           </Text>
                         </Table.Td>
+                        <Table.Td ta="right">
+                          {isMother ? (
+                            <Text size="xs" c="dimmed">
+                              母号本人
+                            </Text>
+                          ) : (
+                            <Button
+                              size="compact-xs"
+                              variant="subtle"
+                              color="red"
+                              disabled={!canRemove || (actingKey !== null && !isBusy)}
+                              loading={isBusy}
+                              onClick={() =>
+                                setConfirmAction({ kind: 'remove_member', member: mem })
+                              }
+                            >
+                              移除成员
+                            </Button>
+                          )}
+                        </Table.Td>
                       </Table.Tr>
                     );
                   })}
@@ -248,32 +371,53 @@ function WorkspaceSnapshotCard({
               </Table>
             ) : null}
 
-            {snap.invites.length > 0 ? (
+            {pendingInvites.length > 0 ? (
               <div>
-                <Text size="xs" fw={600} c="dimmed" mb={4}>
-                  待接受邀请 ({snap.invites.length})
+                <Text size="xs" fw={600} c="orange" mb={4}>
+                  暂缓席位 / 待接受邀请 ({pendingInvites.length})
                 </Text>
-                <Table verticalSpacing={5} horizontalSpacing={10}>
+                <Table verticalSpacing={5} horizontalSpacing={10} highlightOnHover>
                   <Table.Tbody>
-                    {snap.invites.map((inv, idx) => (
-                      <Table.Tr key={`inv-${inv.email}-${idx}`}>
-                        <Table.Td>
-                          <Text size="xs" ff="monospace">
-                            {inv.email}
-                          </Text>
-                        </Table.Td>
-                        <Table.Td w={100}>
-                          <Badge size="xs" variant="light" color="orange">
-                            待接受
-                          </Badge>
-                        </Table.Td>
-                        <Table.Td w={100}>
-                          <Text size="xs" c="dimmed">
-                            {inv.role}
-                          </Text>
-                        </Table.Td>
-                      </Table.Tr>
-                    ))}
+                    {pendingInvites.map((inv, idx) => {
+                      const isBusy = actingKey === `rev-${inv.email}`;
+                      return (
+                        <Table.Tr key={`inv-${inv.email}-${idx}`}>
+                          <Table.Td>
+                            <Text size="xs" ff="monospace">
+                              {inv.email}
+                            </Text>
+                          </Table.Td>
+                          <Table.Td w={100}>
+                            <Badge size="xs" variant="light" color="orange">
+                              暂缓席位
+                            </Badge>
+                          </Table.Td>
+                          <Table.Td w={90}>
+                            <Text size="xs" c="dimmed">
+                              {inv.role}
+                            </Text>
+                          </Table.Td>
+                          <Table.Td w={110} ta="right">
+                            <Button
+                              size="compact-xs"
+                              variant="subtle"
+                              color="orange"
+                              disabled={
+                                runIsActive ||
+                                run.motherRole !== 'owner' ||
+                                (actingKey !== null && !isBusy)
+                              }
+                              loading={isBusy}
+                              onClick={() =>
+                                setConfirmAction({ kind: 'revoke_invite', email: inv.email })
+                              }
+                            >
+                              撤回邀请
+                            </Button>
+                          </Table.Td>
+                        </Table.Tr>
+                      );
+                    })}
                   </Table.Tbody>
                 </Table>
               </div>
@@ -283,7 +427,7 @@ function WorkspaceSnapshotCard({
           <Alert color="blue" variant="light" py={8}>
             <Group justify="space-between" align="center" wrap="wrap" gap={8}>
               <Text size="xs">
-                当前空间已保存基本席位摘要（{run.seatUsed ?? '—'}/{run.seatLimit ?? '—'}），但尚未缓存完整成员清单（旧版本发现记录）；点击右侧按钮同步一次即可永久保存全部成员与邀请信息。
+                当前空间已保存基本席位摘要（{run.seatUsed ?? '—'}/{run.seatLimit ?? '—'}），尚未缓存完整成员与暂缓席位清单；点击右侧同步一次即可永久保存。
               </Text>
               <Button size="compact-xs" variant="light" color="cyan" onClick={onSyncLatest}>
                 立即同步一次
@@ -299,13 +443,61 @@ function WorkspaceSnapshotCard({
           onEditMaterial={onEditMaterial}
         />
       )}
+
+      {/* 移除成员 / 撤回暂缓邀请二次确认弹窗 */}
+      <Modal
+        opened={confirmAction !== null}
+        onClose={() => setConfirmAction(null)}
+        size={440}
+        centered
+        radius={12}
+        zIndex={360}
+        title={
+          <Text fw={700} size="sm" c={confirmAction?.kind === 'remove_member' ? 'red' : 'orange'}>
+            {confirmAction?.kind === 'remove_member' ? '确认移除空间成员' : '确认撤回暂缓邀请'}
+          </Text>
+        }
+      >
+        <Stack gap="md">
+          {confirmAction?.kind === 'remove_member' ? (
+            <Text size="sm" style={{ lineHeight: 1.6 }}>
+              确定要从空间 <b>「{run.workspaceName || run.platformWorkspaceId}」</b> 移除成员{' '}
+              <code style={{ fontWeight: 600 }}>{confirmAction.member.email}</code>（角色：
+              {confirmAction.member.role}）？
+              <br />
+              <Text span size="xs" c="dimmed">
+                将通过母号专属 Sticky 代理实时执行官方移除接口，并立即回读更新成员清单与可用席位。
+              </Text>
+            </Text>
+          ) : confirmAction?.kind === 'revoke_invite' ? (
+            <Text size="sm" style={{ lineHeight: 1.6 }}>
+              确定撤回发往 <code style={{ fontWeight: 600 }}>{confirmAction.email}</code> 的待接受邀请？
+              <br />
+              <Text span size="xs" c="dimmed">
+                撤回后将立即释放该暂缓席位并刷新空间快照。
+              </Text>
+            </Text>
+          ) : null}
+          <Group justify="flex-end" gap={8}>
+            <Button size="xs" variant="default" onClick={() => setConfirmAction(null)}>
+              取消
+            </Button>
+            <Button
+              size="xs"
+              color={confirmAction?.kind === 'remove_member' ? 'red' : 'orange'}
+              onClick={() => void executeAdminAction()}
+            >
+              {confirmAction?.kind === 'remove_member' ? '确认移除成员' : '确认撤回邀请'}
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
     </Paper>
   );
 }
 
 /**
- * 母号空间与子号明细弹窗（从母号管理页点击空间标签或「空间信息」直接打开）：
- * 直接展示已持久化的完整空间信息（名称、ID、角色、席位、真实成员表、待接受邀请及我方子号进度），无需重新同步即可查看。
+ * 母号空间状态、席位与成员管理弹窗（从母号管理页点击空间状态或「空间成员」直接秒开）。
  */
 export function MotherDetailModal({
   mother,
@@ -322,7 +514,7 @@ export function MotherDetailModal({
   onClose: () => void;
   onMutated: () => void;
   onLaunchDiscover: (motherId: string) => void;
-  onLaunchInvite: (motherId: string) => void;
+  onLaunchInvite: (mother: MotherAccountView, runId?: string) => void;
   onOpenLogs: (target: LogTarget) => void;
   onEditMaterial: (target: EditMaterialTarget) => void;
 }) {
@@ -339,7 +531,7 @@ export function MotherDetailModal({
     <Modal
       opened
       onClose={onClose}
-      size={980}
+      size={1020}
       centered
       radius={12}
       zIndex={260}
@@ -356,7 +548,12 @@ export function MotherDetailModal({
               <Badge size="xs" variant="light" color={mother.hasTotp ? 'teal' : 'gray'}>
                 {mother.hasTotp ? '已配 2FA' : '无 2FA'}
               </Badge>
-              <Badge size="xs" variant="light" color={mother.hasValidSession ? 'blue' : 'gray'}>
+              {mother.hasPickupUrl ? (
+                <Badge size="xs" variant="light" color="blue">
+                  已配取件URL
+                </Badge>
+              ) : null}
+              <Badge size="xs" variant="light" color={mother.hasValidSession ? 'teal' : 'gray'}>
                 {mother.hasValidSession ? '会话有效' : '需重新登录'}
               </Badge>
               <span className="tsw-status-dot" style={{ color: st.colorVar, fontSize: 12 }}>
@@ -364,7 +561,8 @@ export function MotherDetailModal({
               </span>
             </Group>
             <Text size="xs" c="dimmed" mt={2}>
-              已发现空间 {mother.workspaceCount} 个 · 已成 Owner 子号 {mother.ownerChildrenCount} 个 · 更新于 {formatShortTime(mother.updatedAt)}
+              已发现空间 {mother.workspaceCount} 个 · 已成 Owner 子号 {mother.ownerChildrenCount} 个 · 更新于{' '}
+              {formatShortTime(mother.updatedAt)}
             </Text>
           </div>
         </Group>
@@ -391,10 +589,10 @@ export function MotherDetailModal({
               leftSection={<Icon name="play" size={13} />}
               onClick={() => {
                 onClose();
-                onLaunchInvite(mother.id);
+                onLaunchInvite(mother);
               }}
             >
-              邀请并设 Owner
+              导入子号并邀请
             </Button>
           </Group>
           <Group gap={8}>
@@ -408,6 +606,7 @@ export function MotherDetailModal({
                   id: mother.id,
                   email: mother.email,
                   hasTotp: mother.hasTotp,
+                  hasPickupUrl: mother.hasPickupUrl,
                 })
               }
             >
@@ -429,11 +628,11 @@ export function MotherDetailModal({
           </Group>
         </Group>
 
-        <ScrollArea.Autosize mah="66vh" offsetScrollbars>
+        <ScrollArea.Autosize mah="68vh" offsetScrollbars>
           {!motherRuns.length ? (
             <Paper withBorder p="lg" radius={10} ta="center">
               <Text size="sm" c="dimmed">
-                该母号尚未发现过空间，点击上方「同步最新空间信息」即可纯协议登录扫描其 Team 空间与成员席位。
+                该母号尚未发现过空间，点击上方「同步最新空间信息」即可纯协议登录扫描其 Team 空间状态、成员名单、可用席位与暂缓席位。
               </Text>
             </Paper>
           ) : (
@@ -447,6 +646,10 @@ export function MotherDetailModal({
                   onSyncLatest={() => {
                     onClose();
                     onLaunchDiscover(mother.id);
+                  }}
+                  onOpenInvite={(runId) => {
+                    onClose();
+                    onLaunchInvite(mother, runId);
                   }}
                   onOpenLogs={onOpenLogs}
                   onEditMaterial={onEditMaterial}

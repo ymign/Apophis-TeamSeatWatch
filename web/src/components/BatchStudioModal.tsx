@@ -134,6 +134,10 @@ export function BatchStudioModal({
       setTargetSeats(next.summary.targetSeats);
       setMotherConcurrency(next.summary.motherConcurrency);
       setChildConcurrency(next.summary.childConcurrency);
+      if (next.summary.seatMode === 'explicit' && next.items.length === 1 && next.items[0]) {
+        const onlyRunId = next.items[0].run.id;
+        setExpandedRuns((prev) => (prev.size === 0 ? new Set([onlyRunId]) : prev));
+      }
     } catch (err) {
       setBanner({ tone: 'red', text: err instanceof Error ? err.message : '加载批次详情失败' });
     }
@@ -527,7 +531,7 @@ export function BatchStudioModal({
         {configOpen ? (
           <div className="tsw-studio-config-card">
             <Group justify="space-between" align="flex-end" wrap="wrap" gap="sm">
-              {!isDiscover ? (
+              {!isDiscover && seatMode !== 'explicit' ? (
                 <div>
                   <Text size="xs" fw={600} c="dimmed" mb={4}>
                     席位分配策略（自动检测各空间剩余空位）
@@ -543,6 +547,10 @@ export function BatchStudioModal({
                     ]}
                   />
                 </div>
+              ) : !isDiscover && seatMode === 'explicit' ? (
+                <Badge size="sm" variant="light" color="blue">
+                  定向子号模式（严格邀请本次弹窗导入的子号 · 含取件 URL 优先邮箱验证码登录）
+                </Badge>
               ) : null}
 
               {!isDiscover && seatMode === 'cap' ? (
@@ -624,7 +632,7 @@ export function BatchStudioModal({
                     : ''}
                   。
                   {idleChildrenCount === 0
-                    ? ' 空闲子号池为空，请先到「子号管理」导入子号！'
+                    ? ' 空闲子号池为空，请点击母号行的「邀请」按钮直接粘贴导入本次要邀请的子号。'
                     : !seatPrecheck.enoughForKnown
                       ? ' 空闲子号不足以覆盖全部已发现空位，将按队列顺序先分配可用子号。'
                       : ' 子号池充足，可直接启动。'}
@@ -911,7 +919,7 @@ export function BatchStudioModal({
                             <Table.Td>
                               {isDiscover ? (
                                 r.seatLimit != null && r.seatUsed != null ? (
-                                  <Group gap={5} wrap="nowrap">
+                                  <Group gap={4} wrap="wrap">
                                     <Text size="xs" ff="monospace" fw={600}>
                                       {r.seatUsed}/{r.seatLimit}
                                     </Text>
@@ -920,8 +928,13 @@ export function BatchStudioModal({
                                       variant="light"
                                       color={rem && rem > 0 ? 'blue' : 'gray'}
                                     >
-                                      {rem && rem > 0 ? `余 ${rem}` : '已满'}
+                                      {rem && rem > 0 ? `可用 ${rem}` : '已满'}
                                     </Badge>
+                                    {(r.snapshot?.pendingInvitesDefault ?? 0) > 0 ? (
+                                      <Badge size="xs" variant="light" color="orange">
+                                        暂缓 {r.snapshot?.pendingInvitesDefault}
+                                      </Badge>
+                                    ) : null}
                                   </Group>
                                 ) : (
                                   <Text size="xs" c="dimmed">
@@ -1093,7 +1106,7 @@ export function BatchStudioModal({
           {isRunning ? '关闭窗口后任务继续在后台运行，可从「任务中心」随时重开' : '执行结果已自动持久化至母号表与运行记录'}
         </Text>
         <Group gap={8}>
-          {/* 发现空间完成后：一键接力送入「邀请并设 Owner」 */}
+          {/* 发现空间完成后：一键打开现场导入子号邀请弹窗 */}
           {isDiscover && !isRunning && stats.availableMotherIds.length > 0 ? (
             <Button
               size="xs"
@@ -1102,7 +1115,7 @@ export function BatchStudioModal({
               leftSection={<Icon name="arrow-up-right" size={13} />}
               onClick={() => onHandoffToInvite(stats.availableMotherIds)}
             >
-              送入「邀请并设 Owner」({stats.availableMotherIds.length})
+              导入子号去邀请 ({stats.availableMotherIds.length})
             </Button>
           ) : null}
 

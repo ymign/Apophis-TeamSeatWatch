@@ -6,6 +6,7 @@ import type {
   ChildAccountView,
   CreateBatchPayload,
   DashboardResponse,
+  DirectInviteChildrenResponse,
   ExecutionLogView,
   ImportAccountsResult,
   MotherAccountView,
@@ -134,6 +135,18 @@ export const api = {
   retryRun: (runId: string) =>
     request<WorkspaceRunView>(`/runs/${encodeURIComponent(runId)}/retry`, { method: 'POST' }),
 
+  removeRunMember: (runId: string, payload: { memberId: string; email: string }) =>
+    request<WorkspaceRunView>(`/runs/${encodeURIComponent(runId)}/members/remove`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  revokeRunInvite: (runId: string, payload: { email: string }) =>
+    request<WorkspaceRunView>(`/runs/${encodeURIComponent(runId)}/invites/revoke`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   retryChild: (runId: string, childId: string) =>
     request<WorkspaceRunView>(`/runs/${encodeURIComponent(runId)}/children/${encodeURIComponent(childId)}/retry`, {
       method: 'POST',
@@ -177,10 +190,25 @@ export const api = {
 
   updateMother: (
     id: string,
-    payload: { password?: string | undefined; totpSecret?: string | undefined; clearTotp?: boolean | undefined },
+    payload: {
+      password?: string | undefined;
+      totpSecret?: string | undefined;
+      clearTotp?: boolean | undefined;
+      pickupUrl?: string | undefined;
+      clearPickupUrl?: boolean | undefined;
+    },
   ) =>
     request<{ ok: boolean }>(`/mothers/${encodeURIComponent(id)}`, {
       method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  inviteMotherChildren: (
+    motherId: string,
+    payload: { content: string; runId?: string | undefined; childConcurrency?: number | undefined },
+  ) =>
+    request<DirectInviteChildrenResponse>(`/mothers/${encodeURIComponent(motherId)}/invite-children`, {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
 
@@ -206,7 +234,13 @@ export const api = {
 
   updateChild: (
     id: string,
-    payload: { password?: string | undefined; totpSecret?: string | undefined; clearTotp?: boolean | undefined },
+    payload: {
+      password?: string | undefined;
+      totpSecret?: string | undefined;
+      clearTotp?: boolean | undefined;
+      pickupUrl?: string | undefined;
+      clearPickupUrl?: boolean | undefined;
+    },
   ) =>
     request<{ ok: boolean }>(`/children/${encodeURIComponent(id)}`, {
       method: 'PATCH',

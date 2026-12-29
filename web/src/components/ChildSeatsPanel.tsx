@@ -1,6 +1,6 @@
 import { ActionIcon, Alert, Badge, Button, Group, Table, Text, Tooltip } from '@mantine/core';
 import { useState } from 'react';
-import { api } from '../api';
+import { api, downloadFile } from '../api';
 import { copyToClipboard } from '../shared/format';
 import type { WorkspaceRunChildView, WorkspaceRunView } from '../types';
 import type { EditMaterialTarget } from './EditMaterialModal';
@@ -13,13 +13,13 @@ const CHILD_STATUS_LABEL: Record<string, { label: string; colorVar: string }> = 
   running: { label: '执行中', colorVar: 'var(--tsw-primary)' },
   succeeded: { label: '已成Owner', colorVar: 'var(--tsw-bamboo)' },
   failed: { label: '异常失败', colorVar: 'var(--tsw-cinnabar)' },
-  replaced: { label: '已替换', colorVar: 'var(--tsw-muted)' },
+  replaced: { label: '已移除', colorVar: 'var(--tsw-muted)' },
 };
 
 /**
- * 单空间下的子号明细与单号异常处理子表：
- * 同时复用于「邀请并设 Owner Studio 弹窗展开行」与「母号管理详情弹窗」。
- * 支持查看每个子号的 4 步进度、独立粘性代理标签、失败诊断，并一键执行单号重试 / 改密重试 / 空闲池换号 / 日志查看。
+ * 单空间下的我方邀请子号明细与单号异常处理子表：
+ * 同时复用于「邀请并设 Owner Studio 弹窗展开行」与「母号空间详情弹窗」。
+ * 显示每个子号的登录模式（邮箱OTP / 密码+2FA）、4 步进度、独立代理与诊断，并支持单号重试、修正凭据与导出。
  */
 export function ChildSeatsPanel({
   run,
@@ -33,6 +33,7 @@ export function ChildSeatsPanel({
   onEditMaterial: (target: EditMaterialTarget) => void;
 }) {
   const [busyChildId, setBusyChildId] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -51,16 +52,19 @@ export function ChildSeatsPanel({
     }
   }
 
-  async function handleReplace(child: WorkspaceRunChildView) {
-    setBusyChildId(child.childId);
+  async function handleExportRunChildren() {
+    setExporting(true);
     setError(null);
     try {
-      await api.replaceChild(run.id, child.childId);
-      onMutated();
+      const safeName = (run.workspaceName || run.motherEmail || 'workspace').replace(/[^a-zA-Z0-9._-]+/g, '_');
+      await downloadFile(
+        `/runs/${encodeURIComponent(run.id)}/export-children.txt`,
+        `${safeName}-children.txt`,
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : '空闲池换号失败');
+      setError(err instanceof Error ? err.message : '导出子号失败');
     } finally {
-      setBusyChildId(null);
+      setExporting(false);
     }
   }
 
@@ -76,7 +80,7 @@ export function ChildSeatsPanel({
     return (
       <div className="tsw-child-subpanel">
         <Text size="xs" c="dimmed">
-          当前空间尚未分配子号（可先启动「邀请并设 Owner」自动从空闲子号池锁定并邀请）。
+          当前空间尚未通过本系统邀请子号；点击上方「邀请子号」即可粘贴 4 段格式子号并自动完成邀请、邮箱验证码入群与授予所有者。
         </Text>
       </div>
     );
@@ -90,15 +94,30 @@ export function ChildSeatsPanel({
         </Alert>
       ) : null}
 
+      <Group justify="space-between" align="center" mb={6}>
+        <Text size="xs" c="dimmed">
+          本空间追踪子号 {run.children.length} 个（已成 Owner {run.ownerCount} 个）
+        </Text>
+        <Button
+          size="compact-xs"
+          variant="default"
+          loading={exporting}
+          leftSection={<Icon name="download" size={12} />}
+          onClick={() => void handleExportRunChildren()}
+        >
+          导出本空间子号 (TXT)
+        </Button>
+      </Group>
+
       <Table verticalSpacing={6} horizontalSpacing={10} highlightOnHover>
         <Table.Thead>
           <Table.Tr>
-            <Table.Th w={44}>#</Table.Th>
-            <Table.Th>子号邮箱</Table.Th>
-            <Table.Th w={96}>状态</Table.Th>
+            <Table.Th w={40}>#</Table.Th>
+            <Table.Th>子号邮箱 / 登录方式</Table.Th>
+            <Table.Th w={92}>状态</Table.Th>
             <Table.Th>4 步进度（邀→登→入→Owner）</Table.Th>
             <Table.Th w={156}>独立代理 / 诊断</Table.Th>
-            <Table.Th w={230} ta="right">
+            <Table.Th w={180} ta="right">
               单号操作
             </Table.Th>
           </Table.Tr>
@@ -120,7 +139,7 @@ export function ChildSeatsPanel({
                   </Text>
                 </Table.Td>
                 <Table.Td>
-                  <Group gap={6} wrap="nowrap">
+                  <Group gap={5} wrap="wrap">
                     <button
                       type="button"
                       className="tsw-email-copy-btn"
@@ -130,6 +149,15 @@ export function ChildSeatsPanel({
                       <span className="tsw-mono-ellipsis">{child.email}</span>
                       <Icon name={copiedId === child.id ? 'check' : 'copy'} size={12} />
                     </button>
+                    {child.hasPickupUrl ? (
+                      <Badge size="xs" variant="light" color="blue">
+                        邮箱OTP
+                      </Badge>
+                    ) : (
+                      <Badge size="xs" variant="light" color="orange">
+                        密码登录
+                      </Badge>
+                    )}
                     <Badge size="xs" variant="light" color={child.hasTotp ? 'teal' : 'gray'}>
                       {child.hasTotp ? '2FA' : '无2FA'}
                     </Badge>
@@ -181,7 +209,7 @@ export function ChildSeatsPanel({
                             重试
                           </Button>
                         </Tooltip>
-                        <Tooltip label="修正该子号密码或 2FA 密钥">
+                        <Tooltip label="修正该子号密码、2FA 密钥或取件 URL">
                           <Button
                             size="compact-xs"
                             variant="default"
@@ -192,22 +220,11 @@ export function ChildSeatsPanel({
                                 id: child.childId,
                                 email: child.email,
                                 hasTotp: child.hasTotp,
+                                hasPickupUrl: child.hasPickupUrl,
                               })
                             }
                           >
-                            改密
-                          </Button>
-                        </Tooltip>
-                        <Tooltip label={runIsActive ? '等待本轮结束后换号' : '将该子号标为异常并从空闲子号池补位新号'}>
-                          <Button
-                            size="compact-xs"
-                            variant="light"
-                            color="orange"
-                            disabled={runIsActive}
-                            loading={isBusy}
-                            onClick={() => void handleReplace(child)}
-                          >
-                            换号
+                            修正
                           </Button>
                         </Tooltip>
                       </>

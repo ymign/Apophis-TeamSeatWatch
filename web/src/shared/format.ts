@@ -8,6 +8,8 @@ export const STAGE_LABELS: Record<string, string> = {
   invite: '发送邀请',
   accept: '接受邀请',
   grant_owner: '授予所有者',
+  remove_member: '移除成员',
+  revoke_invite: '撤回邀请',
   done: '流程完结',
   retry: '单号重试',
   replace: '补位换号',
@@ -100,12 +102,23 @@ export function formatRunDuration(
   return formatDurationMs(Math.max(0, end - start));
 }
 
+export function formatDateOnly(iso?: string | null): string {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+}
+
 export function workspaceRemainingSeats(ws: {
   seatLimit?: number | null;
   seatUsed?: number | null;
+  pendingInvitesCount?: number | null;
+  snapshot?: { remainingDefaultSeats: number } | null;
 }): number | null {
+  if (ws.snapshot) return Math.max(0, ws.snapshot.remainingDefaultSeats);
   if (ws.seatLimit == null || ws.seatUsed == null) return null;
-  return Math.max(0, ws.seatLimit - ws.seatUsed);
+  return Math.max(0, ws.seatLimit - ws.seatUsed - (ws.pendingInvitesCount ?? 0));
 }
 
 export type MotherDiscoveryCategory =
@@ -122,8 +135,10 @@ export type MotherOwnerCategory = 'none' | 'partial' | 'completed';
 export interface MotherComputedMeta {
   discoveredCount: number;
   ownerWorkspaces: MotherWorkspaceSummary[];
-  /** 所有 Owner 空间剩余空位总和（未知席位不计入） */
+  /** 所有 Owner 空间剩余可用空位总和（已扣除暂缓席位） */
   totalRemainingSeats: number;
+  /** 所有空间暂缓席位（待接受邀请）总和 */
+  totalPendingSeats: number;
   hasAvailableSeat: boolean;
   isFullSeat: boolean;
   discoveryCategory: MotherDiscoveryCategory;
@@ -131,16 +146,21 @@ export interface MotherComputedMeta {
 }
 
 /**
- * 统一计算母号的空间发现分类、剩余空位汇总与 Owner 进度分类，
- * 供「母号管理」顶部标签、折叠多维筛选器与邀请前空闲池预估复用。
+ * 统一计算母号的空间发现分类、剩余空位汇总、暂缓席位汇总与 Owner 进度分类，
+ * 供「母号管理」顶部标签、折叠多维筛选器与顶部概览栏复用。
  */
 export function computeMotherMeta(m: MotherAccountView): MotherComputedMeta {
   const workspaces = m.workspaces ?? [];
   const ownerWorkspaces = workspaces.filter((w) => w.role === 'owner');
   let totalRemainingSeats = 0;
+  let totalPendingSeats = 0;
   let knownSeatOwnerWs = 0;
   let hasAvailableSeat = false;
   let allOwnerFull = ownerWorkspaces.length > 0;
+
+  for (const ws of workspaces) {
+    totalPendingSeats += ws.pendingInvitesCount ?? 0;
+  }
 
   for (const ws of ownerWorkspaces) {
     const rem = workspaceRemainingSeats(ws);
@@ -201,6 +221,7 @@ export function computeMotherMeta(m: MotherAccountView): MotherComputedMeta {
     discoveredCount: workspaces.length,
     ownerWorkspaces,
     totalRemainingSeats,
+    totalPendingSeats,
     hasAvailableSeat,
     isFullSeat,
     discoveryCategory,

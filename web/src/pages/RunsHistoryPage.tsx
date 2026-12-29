@@ -229,7 +229,11 @@ export function RunsHistoryPage({
                               </Badge>
                               {!isDiscover ? (
                                 <Badge size="xs" variant="outline" color="gray">
-                                  {b.seatMode === 'fill_all' ? '填满空位' : `上限 ${b.targetSeats}`}
+                                  {b.seatMode === 'explicit'
+                                    ? `定向 ${b.targetSeats} 子号`
+                                    : b.seatMode === 'fill_all'
+                                      ? '填满空位'
+                                      : `上限 ${b.targetSeats}`}
                                 </Badge>
                               ) : null}
                             </Group>

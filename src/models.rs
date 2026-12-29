@@ -154,10 +154,12 @@ pub struct ActiveProxyLeaseView {
     pub expires_at: Option<String>,
 }
 
-/// 空间内单个成员或待接受邀请的持久化摘要（供已发现空间免同步直接查看）。
+/// 空间内单个成员或待接受邀请的持久化摘要（供已发现空间免同步直接查看与移除成员）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceMemberSummary {
+    #[serde(default)]
+    pub member_id: String,
     pub email: String,
     pub role: String,
     pub seat_type: String,
@@ -170,6 +172,8 @@ pub struct WorkspaceMemberSummary {
 pub struct WorkspaceSnapshotCache {
     pub synced_at: String,
     pub subscription_active: bool,
+    #[serde(default)]
+    pub active_until: Option<String>,
     pub seat_limit: i64,
     pub seat_used: i64,
     pub pending_invites_default: i64,
@@ -188,8 +192,10 @@ pub struct MotherWorkspaceSummary {
     pub role: String,
     pub seat_used: Option<i64>,
     pub seat_limit: Option<i64>,
+    pub member_count: Option<i64>,
     pub pending_invites_count: Option<i64>,
     pub subscription_active: Option<bool>,
+    pub active_until: Option<String>,
     pub synced_at: Option<String>,
     pub owner_count: i64,
     pub target_count: i64,
@@ -200,13 +206,14 @@ pub struct MotherWorkspaceSummary {
     pub error_msg: Option<String>,
 }
 
-/// 母号池视图（不暴露密码与 2FA 明文）。
+/// 母号池视图（不暴露密码、2FA 与取件 URL 明文）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MotherAccountView {
     pub id: String,
     pub email: String,
     pub has_totp: bool,
+    pub has_pickup_url: bool,
     pub has_valid_session: bool,
     pub session_expires_at: Option<String>,
     /// pending | running | discovered | completed | partial | failed | skipped
@@ -229,6 +236,7 @@ pub struct ChildAccountView {
     pub id: String,
     pub email: String,
     pub has_totp: bool,
+    pub has_pickup_url: bool,
     pub has_valid_session: bool,
     /// idle | assigned | owner | invalid
     pub pool_status: String,
@@ -254,6 +262,7 @@ pub struct WorkspaceRunChildView {
     pub child_id: String,
     pub email: String,
     pub has_totp: bool,
+    pub has_pickup_url: bool,
     pub ordinal: i64,
     /// assigned | invited | accepting | joined | owner
     pub step: String,
@@ -366,6 +375,7 @@ pub struct ImportRowOutcome {
     pub line: usize,
     pub email: String,
     pub has_totp: bool,
+    pub has_pickup_url: bool,
     /// imported | duplicate | invalid
     pub status: String,
     pub reason: Option<String>,
@@ -378,6 +388,7 @@ pub struct ImportAccountsResult {
     pub duplicate: usize,
     pub invalid: usize,
     pub without_totp: usize,
+    pub with_pickup_url: usize,
     pub imported_ids: Vec<String>,
     pub rows: Vec<ImportRowOutcome>,
 }
@@ -390,6 +401,41 @@ pub struct UpdateAccountMaterialRequest {
     /// 若传 true 且 totp_secret 为空，则清除原有 2FA
     #[serde(default)]
     pub clear_totp: bool,
+    pub pickup_url: Option<String>,
+    /// 若传 true 且 pickup_url 为空，则清除原有取件 URL
+    #[serde(default)]
+    pub clear_pickup_url: bool,
+}
+
+/// 点击母号「邀请」时现场粘贴/导入本次需要邀请的子号并直接发起定向邀请设所有者流水线。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectInviteChildrenRequest {
+    pub content: String,
+    pub run_id: Option<String>,
+    pub child_concurrency: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectInviteChildrenResponse {
+    pub batch: BatchTaskDetailView,
+    pub import_result: ImportAccountsResult,
+}
+
+/// 从已发现空间中移除指定成员的请求。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveWorkspaceMemberRequest {
+    pub member_id: String,
+    pub email: String,
+}
+
+/// 撤回空间中处于「暂缓席位 / 待接受邀请」状态的邀请请求。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokeWorkspaceInviteRequest {
+    pub email: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -535,6 +581,7 @@ pub struct AccountMaterial {
     pub email: String,
     pub password: String,
     pub totp_secret: Option<String>,
+    pub pickup_url: Option<String>,
 }
 
 /// 持久化缓存的网页 Personal Session（加密存储）。
@@ -556,43 +603,86 @@ pub struct StoredCookie {
     pub host: String,
 }
 
+/// 标准化并校验取件 URL（自动兼容 remail.aishop6.com 迁移至 remail.best，保留完整路径与凭据参数）。
+pub fn normalize_pickup_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("取件 URL 为空".to_string());
+    }
+    if trimmed.len() > 2048 || trimmed.chars().any(char::is_whitespace) {
+        return Err("取件 URL 长度超限或包含空白字符".to_string());
+    }
+    let mut parsed =
+        url::Url::parse(trimmed).map_err(|_| "取件 URL 格式无效，需以 http:// 或 https:// 开头".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("取件 URL 仅支持合法的 http(s):// 地址".to_string());
+    }
+    // 兼容 Remail 旧域名自动迁移
+    if parsed
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("remail.aishop6.com"))
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && matches!(parsed.port(), None | Some(80) | Some(443))
+    {
+        let _ = parsed.set_scheme("https");
+        let _ = parsed.set_host(Some("remail.best"));
+        let _ = parsed.set_port(None);
+    }
+    Ok(parsed.to_string())
+}
+
 /// 统一账号文本解析器：自动识别 `----`、`---`、`|`、Tab 分隔符，
-/// 兼容「邮箱+密码+2FA」与「邮箱+密码（无 2FA）」两种格式。
+/// 完整兼容：
+/// - `账号----密码`
+/// - `账号----密码----2FA`
+/// - `账号----密码----取件URL`（无 2FA 但带取件 URL）
+/// - `账号----密码----2FA----取件URL`（4 段完整格式，2FA 可留空）
 pub struct ParsedAccountLine {
     pub line: usize,
     pub email: String,
     pub password: String,
     pub totp_secret: Option<String>,
+    pub pickup_url: Option<String>,
     pub error: Option<String>,
 }
 
 pub fn parse_account_lines(content: &str) -> Vec<ParsedAccountLine> {
     let mut results = Vec::new();
     for (idx, raw_line) in content.lines().enumerate() {
-        let trimmed = raw_line.trim();
+        let cleaned = raw_line
+            .replace('\u{feff}', "")
+            .replace('\u{200b}', "")
+            .replace('\u{3000}', " ");
+        let trimmed = cleaned.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let line_no = idx + 1;
+        // 优先用 4 段上限切分，防止取件 URL 内部参数意外包含分隔符被截断
         let parts: Vec<&str> = if trimmed.contains("----") {
-            trimmed.split("----").map(str::trim).collect()
+            trimmed.splitn(4, "----").map(str::trim).collect()
         } else if trimmed.contains("---") {
-            trimmed.split("---").map(str::trim).collect()
+            trimmed.splitn(4, "---").map(str::trim).collect()
         } else if trimmed.contains('\t') {
-            trimmed.split('\t').map(str::trim).collect()
+            trimmed.splitn(4, '\t').map(str::trim).collect()
         } else if trimmed.contains('|') {
-            trimmed.split('|').map(str::trim).collect()
+            trimmed.splitn(4, '|').map(str::trim).collect()
         } else {
             vec![trimmed]
         };
 
-        if parts.len() < 2 || parts.len() > 4 {
+        if parts.len() < 2 {
             results.push(ParsedAccountLine {
                 line: line_no,
                 email: parts.first().copied().unwrap_or("—").to_string(),
                 password: String::new(),
                 totp_secret: None,
-                error: Some("格式无效，应为 邮箱----密码 或 邮箱----密码----2FA".to_string()),
+                pickup_url: None,
+                error: Some(
+                    "格式无效，应为 账号----密码----2FA 或 账号----密码----2FA----取件URL"
+                        .to_string(),
+                ),
             });
             continue;
         }
@@ -605,6 +695,7 @@ pub fn parse_account_lines(content: &str) -> Vec<ParsedAccountLine> {
                 email,
                 password: String::new(),
                 totp_secret: None,
+                pickup_url: None,
                 error: Some("邮箱格式无效".to_string()),
             });
             continue;
@@ -615,12 +706,24 @@ pub fn parse_account_lines(content: &str) -> Vec<ParsedAccountLine> {
                 email,
                 password: String::new(),
                 totp_secret: None,
+                pickup_url: None,
                 error: Some("密码为空或过长".to_string()),
             });
             continue;
         }
 
-        let raw_totp = parts.get(2).copied().unwrap_or("").trim();
+        let raw_third = parts.get(2).copied().unwrap_or("").trim();
+        let raw_fourth = parts.get(3).copied().unwrap_or("").trim();
+
+        // 智能识别：若只有 3 段且第 3 段以 http(s):// 开头，自动归类为无 2FA + 取件 URL
+        let (raw_totp, raw_pickup) = if raw_fourth.is_empty()
+            && (raw_third.starts_with("http://") || raw_third.starts_with("https://"))
+        {
+            ("", raw_third)
+        } else {
+            (raw_third, raw_fourth)
+        };
+
         let totp_secret = if raw_totp.is_empty() {
             None
         } else {
@@ -632,7 +735,27 @@ pub fn parse_account_lines(content: &str) -> Vec<ParsedAccountLine> {
                         email,
                         password: String::new(),
                         totp_secret: None,
+                        pickup_url: None,
                         error: Some("2FA 密钥不是合法 Base32 格式".to_string()),
+                    });
+                    continue;
+                }
+            }
+        };
+
+        let pickup_url = if raw_pickup.is_empty() {
+            None
+        } else {
+            match normalize_pickup_url(raw_pickup) {
+                Ok(norm) => Some(norm),
+                Err(msg) => {
+                    results.push(ParsedAccountLine {
+                        line: line_no,
+                        email,
+                        password: String::new(),
+                        totp_secret: None,
+                        pickup_url: None,
+                        error: Some(msg),
                     });
                     continue;
                 }
@@ -644,6 +767,7 @@ pub fn parse_account_lines(content: &str) -> Vec<ParsedAccountLine> {
             email,
             password,
             totp_secret,
+            pickup_url,
             error: None,
         });
     }
@@ -663,4 +787,53 @@ fn is_valid_email(value: &str) -> bool {
         && domain.contains('.')
         && !domain.starts_with('.')
         && !domain.ends_with('.')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_four_part_with_remail_pickup_url() {
+        let sample = concat!(
+            "child123456@example.com----DemoPass123!@----JBSWY3DPEHPK3PXP----",
+            "https://remail.best/pickup?email=child123456%40example.com&token=st_00000000-0000-0000-0000-000000000000\n",
+            "plain@example.com----Secret123----https://remail.aishop6.com/pickup?email=plain%40example.com&token=st_123\n",
+            "legacy@example.com----Pass123----JBSWY3DPEHPK3PXP\n",
+            "no2fa@example.com----Pass456--------https://remail.best/pickup?email=no2fa%40example.com&token=st_456\n"
+        );
+        let parsed = parse_account_lines(sample);
+        assert_eq!(parsed.len(), 4);
+        assert!(parsed[0].error.is_none());
+        assert_eq!(parsed[0].email, "child123456@example.com");
+        assert_eq!(parsed[0].password, "DemoPass123!@");
+        assert_eq!(
+            parsed[0].totp_secret.as_deref(),
+            Some("JBSWY3DPEHPK3PXP")
+        );
+        assert!(
+            parsed[0]
+                .pickup_url
+                .as_deref()
+                .unwrap()
+                .starts_with("https://remail.best/pickup?email=")
+        );
+
+        assert!(parsed[1].error.is_none());
+        assert!(parsed[1].totp_secret.is_none());
+        assert!(
+            parsed[1]
+                .pickup_url
+                .as_deref()
+                .unwrap()
+                .starts_with("https://remail.best/pickup?")
+        );
+
+        assert!(parsed[2].error.is_none());
+        assert!(parsed[2].pickup_url.is_none());
+
+        assert!(parsed[3].error.is_none());
+        assert!(parsed[3].totp_secret.is_none());
+        assert!(parsed[3].pickup_url.is_some());
+    }
 }
