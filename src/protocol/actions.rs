@@ -242,20 +242,60 @@ pub async fn grant_workspace_owner(
     member_id: &str,
     child_email: &str,
 ) -> Result<u16, ProtocolError> {
-    // 写前幂等检查：若已是 owner 则直接跳过 PATCH
-    let before = read_workspace_members(http, access).await?;
-    if let Some(m) = before.iter().find(|m| {
-        m.status == "listed"
-            && (m.member_id == member_id || m.email.eq_ignore_ascii_case(child_email))
-    }) {
-        if m.role == "owner" {
-            return Ok(200);
-        }
-    }
+    set_workspace_member_role(http, access, member_id, child_email, "owner").await
+}
 
-    let path = format!("/backend-api/accounts/{}/users/{}", access.workspace_id, member_id);
-    let url = format!("{OFFICIAL_CHAT_BASE}{path}");
-    let payload = serde_json::json!({ "role": "account-owner" });
+/// 母号通过官方 `PATCH /backend-api/accounts/{ws}/users/{member_id}` 修改空间成员角色，并回读成员表确认生效：
+/// - `"owner"`  -> `account-owner`（所有者 / 最高管理权）
+/// - `"admin"`  -> `account-admin`（管理员）
+/// - `"member"` -> `standard-user`（普通成员）
+pub async fn set_workspace_member_role(
+    http: &AccountHttp,
+    access: &WorkspaceAccess,
+    member_id: &str,
+    member_email: &str,
+    target_role: &str,
+) -> Result<u16, ProtocolError> {
+    let (normalized_role, api_role, role_zh) = match target_role.trim().to_ascii_lowercase().as_str() {
+        "owner" | "account-owner" => ("owner", "account-owner", "所有者 (Owner)"),
+        "admin" | "account-admin" => ("admin", "account-admin", "管理员 (Admin)"),
+        "member" | "standard-user" => ("member", "standard-user", "普通成员 (Member)"),
+        _ => {
+            return Err(ProtocolError::Other {
+                code: "invalid_target_role",
+                http_status: None,
+                message: "不支持的目标角色，仅支持 owner / admin / member".into(),
+            });
+        }
+    };
+
+    // 写前幂等检查与 member_id 兜底解析
+    let before = read_workspace_members(http, access).await?;
+    let matched = before.iter().find(|m| {
+        m.status == "listed"
+            && ((!member_id.trim().is_empty() && m.member_id == member_id.trim())
+                || (!member_email.trim().is_empty()
+                    && m.email.eq_ignore_ascii_case(member_email.trim())))
+    });
+    let resolved_id = match matched {
+        Some(m) if m.role == normalized_role => return Ok(200),
+        Some(m) => m.member_id.clone(),
+        None if !member_id.trim().is_empty() => member_id.trim().to_string(),
+        None => {
+            return Err(ProtocolError::Other {
+                code: "member_not_found",
+                http_status: Some(404),
+                message: format!("空间成员表中未找到 {}，请先同步最新空间信息", member_email),
+            });
+        }
+    };
+
+    let encoded_ws: String =
+        url::form_urlencoded::byte_serialize(access.workspace_id.as_bytes()).collect();
+    let encoded_member: String =
+        url::form_urlencoded::byte_serialize(resolved_id.as_bytes()).collect();
+    let url = format!("{OFFICIAL_CHAT_BASE}/backend-api/accounts/{encoded_ws}/users/{encoded_member}");
+    let payload = serde_json::json!({ "role": api_role });
 
     let resp = http
         .client
@@ -293,7 +333,7 @@ pub async fn grant_workspace_owner(
     if status == 403 {
         return Err(ProtocolError::PermissionDenied {
             http_status: Some(status),
-            detail: "平台拒绝授予所有者权限，请确认母号仍是该空间 Owner".into(),
+            detail: format!("平台拒绝修改为{role_zh}，请确认母号仍是该空间 Owner"),
         });
     }
     if status == 429 {
@@ -302,13 +342,13 @@ pub async fn grant_workspace_owner(
     if !(200..300).contains(&status) {
         let up_code = upstream_error_code(&body);
         return Err(ProtocolError::Other {
-            code: "owner_grant_rejected",
+            code: "member_role_update_rejected",
             http_status: Some(status),
-            message: format!("授予所有者权限被拒 (HTTP {status} {up_code})"),
+            message: format!("修改角色为{role_zh}被拒 (HTTP {status} {up_code})"),
         });
     }
 
-    // 写后回读成员列表确认角色确实已变更为 owner（短间隔轮询最多 4 次）
+    // 写后回读成员列表确认角色确实已变更（短间隔轮询最多 4 次）
     for attempt in 0..4 {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -316,8 +356,10 @@ pub async fn grant_workspace_owner(
         if let Ok(after) = read_workspace_members(http, access).await {
             if after.iter().any(|m| {
                 m.status == "listed"
-                    && (m.member_id == member_id || m.email.eq_ignore_ascii_case(child_email))
-                    && m.role == "owner"
+                    && (m.member_id == resolved_id
+                        || (!member_email.trim().is_empty()
+                            && m.email.eq_ignore_ascii_case(member_email.trim())))
+                    && m.role == normalized_role
             }) {
                 return Ok(status);
             }
@@ -325,9 +367,9 @@ pub async fn grant_workspace_owner(
     }
 
     Err(ProtocolError::Other {
-        code: "owner_grant_unconfirmed",
+        code: "member_role_update_unconfirmed",
         http_status: Some(status),
-        message: "已发送设为所有者请求，但回读成员表尚未确认生效，可点击重试核对".into(),
+        message: format!("已发送修改为{role_zh}请求，但回读成员表尚未确认生效，可稍后刷新核对"),
     })
 }
 

@@ -48,6 +48,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/pipeline/resume", post(resume_pipeline))
         .route("/runs/{run_id}/retry", post(retry_run))
         .route("/runs/{run_id}/members/remove", post(remove_run_member))
+        .route("/runs/{run_id}/members/role", post(update_run_member_role))
         .route("/runs/{run_id}/invites/revoke", post(revoke_run_invite))
         .route("/runs/{run_id}/export-children.txt", get(export_run_children_txt))
         .route("/runs/{run_id}/children/{child_id}/retry", post(retry_child))
@@ -347,6 +348,18 @@ async fn remove_run_member(
     let run = state
         .pipeline
         .remove_member_from_run(&run_id, &req.member_id, &req.email)
+        .await?;
+    Ok(Json(run))
+}
+
+async fn update_run_member_role(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+    Json(req): Json<UpdateWorkspaceMemberRoleRequest>,
+) -> AppResult<Json<WorkspaceRunView>> {
+    let run = state
+        .pipeline
+        .update_member_role_in_run(&run_id, &req.member_id, &req.email, &req.role)
         .await?;
     Ok(Json(run))
 }

@@ -447,6 +447,16 @@ pub struct RemoveWorkspaceMemberRequest {
     pub email: String,
 }
 
+/// 修改空间内已有成员角色（owner 所有者 / admin 管理员 / member 普通成员）的请求。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateWorkspaceMemberRoleRequest {
+    pub member_id: String,
+    pub email: String,
+    /// owner | admin | member
+    pub role: String,
+}
+
 /// 撤回空间中处于「暂缓席位 / 待接受邀请」状态的邀请请求。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -18,7 +18,7 @@ use crate::protocol::{
     AccountHttp, ProtocolError,
     actions::{
         accept_workspace_invitation, grant_workspace_owner, remove_workspace_member,
-        revoke_workspace_invite, send_workspace_invitation,
+        revoke_workspace_invite, send_workspace_invitation, set_workspace_member_role,
     },
     login::{LoginPreference, login_personal, verify_cached_session},
     workspace::{
@@ -287,7 +287,7 @@ impl PipelineEngine {
         self.broadcast_run(run_id);
 
         let (mut mother_lease, mut mother_http, mut mother_session) = match self
-            .acquire_mother_authenticated_session(run_id, &mother_material, &settings)
+            .acquire_mother_authenticated_session(run_id, &mother_material, &settings, true)
             .await
         {
             Ok(v) => v,
@@ -361,7 +361,7 @@ impl PipelineEngine {
                 // 先释放旧租约再重新申请完整认证会话（内置风控自动换线重试）
                 drop(mother_lease);
                 match self
-                    .acquire_mother_authenticated_session(run_id, &mother_material, &settings)
+                    .acquire_mother_authenticated_session(run_id, &mother_material, &settings, true)
                     .await
                 {
                     Ok((fresh_lease, fresh_http, fresh_session)) => {
@@ -1073,11 +1073,14 @@ impl PipelineEngine {
     }
 
     /// 获取已登录的母号会话与专属 Sticky 代理链路（遇 CF 盾 / 超时自动换全新 Sticky IP 重试）。
+    /// `mutate_run_status`: 仅在正式流水线 `execute_run` 传 `true`；成员移除/改角色/撤回邀请等管理写操作传 `false`，
+    /// 绝不覆写 `workspace_runs.status = 'running'` 导致空间被误锁。
     async fn acquire_mother_authenticated_session(
         &self,
         run_id: &str,
         material: &AccountMaterial,
         settings: &AppSettings,
+        mutate_run_status: bool,
     ) -> Result<(StickyLease, AccountHttp, StoredPersonalSession), (String, String)> {
         let max_attempts = (settings.proxy_max_retries.max(0) as usize) + 1;
         let mut last_err = ("login_failed".to_string(), "母号登录失败".to_string());
@@ -1116,11 +1119,21 @@ impl PipelineEngine {
             };
 
             let proxy_tag = lease.display_tag.clone();
-            let _ = self
-                .db
-                .update_run_progress(run_id, "login", "running", Some(&proxy_tag), None, None, false)
-                .await;
-            self.broadcast_run(run_id);
+            if mutate_run_status {
+                let _ = self
+                    .db
+                    .update_run_progress(
+                        run_id,
+                        "login",
+                        "running",
+                        Some(&proxy_tag),
+                        None,
+                        None,
+                        false,
+                    )
+                    .await;
+                self.broadcast_run(run_id);
+            }
 
             let http = match AccountHttp::new(&lease) {
                 Ok(h) => h,
@@ -2106,6 +2119,13 @@ impl PipelineEngine {
                         .db
                         .save_run_snapshot(run_id, &to_snapshot_cache(&latest_snap))
                         .await;
+                    if run.status == "skipped" && latest_snap.remaining_default_seats > 0 {
+                        let _ = self
+                            .db
+                            .update_run_progress(run_id, "discover", "discovered", None, None, None, true)
+                            .await;
+                        self.sync_mother_aggregate_status(&run.mother_id).await;
+                    }
                 }
                 self.emit_log(
                     Some(run_id),
@@ -2147,6 +2167,136 @@ impl PipelineEngine {
                     Some(started.elapsed().as_millis() as i64),
                     Some(err.code()),
                     format!("从空间「{}」移除成员 {} 失败: {}", ws_name, target_email, msg),
+                )
+                .await;
+                drop(lease);
+                Err(AppError::bad_request(err.code(), msg))
+            }
+        }
+    }
+
+    /// 实时操作：使用母号通道修改空间内任意已有成员的角色（所有者 Owner / 管理员 Admin / 普通成员 Member），并立刻回读刷新快照。
+    pub async fn update_member_role_in_run(
+        &self,
+        run_id: &str,
+        member_id: &str,
+        member_email: &str,
+        target_role: &str,
+    ) -> AppResult<WorkspaceRunView> {
+        let run = self.db.get_run_view(run_id).await?;
+        if run.status == "running" {
+            return Err(AppError::conflict(
+                "run_running",
+                "该空间正在执行流水线任务，请等待当前任务结束后再修改成员角色",
+            ));
+        }
+        let ws_id = run
+            .platform_workspace_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                AppError::bad_request("workspace_not_discovered", "该母号尚未发现空间，无法修改成员角色")
+            })?;
+        let ws_name = run.workspace_name.clone().unwrap_or_else(|| ws_id.clone());
+        let target_email = member_email.trim().to_ascii_lowercase();
+        if target_email.is_empty() && member_id.trim().is_empty() {
+            return Err(AppError::bad_request(
+                "invalid_member_target",
+                "缺少目标成员邮箱或成员 ID",
+            ));
+        }
+        if !target_email.is_empty() && target_email.eq_ignore_ascii_case(&run.mother_email) {
+            return Err(AppError::bad_request(
+                "cannot_change_mother_role",
+                "不能修改母号自身角色",
+            ));
+        }
+
+        let role_label = match target_role.trim().to_ascii_lowercase().as_str() {
+            "owner" | "account-owner" => "所有者 (Owner)",
+            "admin" | "account-admin" => "管理员 (Admin)",
+            "member" | "standard-user" => "普通成员 (Member)",
+            _ => {
+                return Err(AppError::bad_request(
+                    "invalid_target_role",
+                    "目标角色仅支持 owner / admin / member",
+                ));
+            }
+        };
+
+        let settings = self.db.get_settings().await?;
+        let material = self.db.get_mother_material(&run.mother_id).await?;
+        let started = Instant::now();
+
+        let (lease, http, access) = self
+            .acquire_workspace_access_for_admin_action(run_id, &material, &ws_id, &settings)
+            .await?;
+        let proxy_tag = lease.display_tag.clone();
+
+        match set_workspace_member_role(&http, &access, member_id, &target_email, target_role).await {
+            Ok(http_status) => {
+                if let Ok(latest_snap) = read_workspace_snapshot(&http, &access).await {
+                    let _ = self
+                        .db
+                        .update_run_workspace_info(
+                            run_id,
+                            &ws_id,
+                            &ws_name,
+                            &latest_snap.member_role_for_email(&material.email),
+                            Some(latest_snap.seat_limit),
+                            Some(latest_snap.seat_used),
+                            run.target_count,
+                        )
+                        .await;
+                    let _ = self
+                        .db
+                        .save_run_snapshot(run_id, &to_snapshot_cache(&latest_snap))
+                        .await;
+                }
+                self.emit_log(
+                    Some(run_id),
+                    Some(&run.mother_id),
+                    Some(run.mother_email.clone()),
+                    None,
+                    None,
+                    "mother",
+                    "grant_owner",
+                    "info",
+                    Some(&proxy_tag),
+                    Some(i64::from(http_status)),
+                    Some(started.elapsed().as_millis() as i64),
+                    None,
+                    format!(
+                        "已将空间「{}」成员 {} 的角色修改为{}（已回读确认）",
+                        ws_name,
+                        if target_email.is_empty() { member_id } else { &target_email },
+                        role_label
+                    ),
+                )
+                .await;
+                self.broadcast_run(run_id);
+                drop(lease);
+                self.db.get_run_view(run_id).await
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.emit_log(
+                    Some(run_id),
+                    Some(&run.mother_id),
+                    Some(run.mother_email.clone()),
+                    None,
+                    None,
+                    "mother",
+                    "grant_owner",
+                    "error",
+                    Some(&proxy_tag),
+                    err.http_status(),
+                    Some(started.elapsed().as_millis() as i64),
+                    Some(err.code()),
+                    format!(
+                        "将空间「{}」成员 {} 修改为{}失败: {}",
+                        ws_name, target_email, role_label, msg
+                    ),
                 )
                 .await;
                 drop(lease);
@@ -2270,7 +2420,7 @@ impl PipelineEngine {
         settings: &AppSettings,
     ) -> AppResult<(StickyLease, AccountHttp, WorkspaceAccess)> {
         let (lease, http, session) = self
-            .acquire_mother_authenticated_session(run_id, material, settings)
+            .acquire_mother_authenticated_session(run_id, material, settings, false)
             .await
             .map_err(|(_code, msg)| AppError::bad_request("mother_login_failed", msg))?;
 
@@ -2280,7 +2430,7 @@ impl PipelineEngine {
                 let _ = self.db.clear_mother_session(&material.id).await;
                 drop(lease);
                 let (fresh_lease, fresh_http, fresh_session) = self
-                    .acquire_mother_authenticated_session(run_id, material, settings)
+                    .acquire_mother_authenticated_session(run_id, material, settings, false)
                     .await
                     .map_err(|(_code, msg)| AppError::bad_request("mother_login_failed", msg))?;
                 let access = exchange_workspace_token(&fresh_http, &fresh_session, ws_id)

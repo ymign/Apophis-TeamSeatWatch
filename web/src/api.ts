@@ -141,6 +141,15 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  updateRunMemberRole: (
+    runId: string,
+    payload: { memberId: string; email: string; role: 'owner' | 'admin' | 'member' },
+  ) =>
+    request<WorkspaceRunView>(`/runs/${encodeURIComponent(runId)}/members/role`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   revokeRunInvite: (runId: string, payload: { email: string }) =>
     request<WorkspaceRunView>(`/runs/${encodeURIComponent(runId)}/invites/revoke`, {
       method: 'POST',

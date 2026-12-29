@@ -3,6 +3,7 @@ import {
   Badge,
   Button,
   Group,
+  Menu,
   Modal,
   Paper,
   ScrollArea,
@@ -25,6 +26,12 @@ import { ChildSeatsPanel } from './ChildSeatsPanel';
 import type { EditMaterialTarget } from './EditMaterialModal';
 import { Icon } from './Icons';
 import type { LogTarget } from './LogDrawer';
+
+const ROLE_ZH: Record<string, string> = {
+  owner: '所有者 (Owner)',
+  admin: '管理员 (Admin)',
+  member: '普通成员',
+};
 
 type PendingAdminAction =
   | { kind: 'remove_member'; member: WorkspaceMemberSummary }
@@ -80,6 +87,34 @@ function WorkspaceSnapshotCard({
     if (await copyToClipboard(text)) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey(null), 1200);
+    }
+  }
+
+  async function handleChangeRole(
+    member: WorkspaceMemberSummary,
+    nextRole: 'owner' | 'admin' | 'member',
+  ) {
+    const key = `role-${member.email}`;
+    setActingKey(key);
+    setActionNotice(null);
+    try {
+      await api.updateRunMemberRole(run.id, {
+        memberId: member.memberId || '',
+        email: member.email,
+        role: nextRole,
+      });
+      setActionNotice({
+        tone: 'teal',
+        text: `已将 ${member.email} 的角色修改为「${ROLE_ZH[nextRole]}」并同步最新成员快照`,
+      });
+      onMutated();
+    } catch (err) {
+      setActionNotice({
+        tone: 'red',
+        text: err instanceof Error ? err.message : '修改成员角色失败',
+      });
+    } finally {
+      setActingKey(null);
     }
   }
 
@@ -272,7 +307,7 @@ function WorkspaceSnapshotCard({
         />
         <Text size="xs" c="dimmed">
           {subTab === 'members'
-            ? '支持查看当前母号下的所有席位账号，并直接移除成员或撤回暂缓邀请'
+            ? '支持查看当前母号下所有席位账号，并直接设置所有者/管理员或移除成员'
             : '查看本系统定向导入邀请的子号执行进度与导出凭据'}
         </Text>
       </Group>
@@ -285,11 +320,11 @@ function WorkspaceSnapshotCard({
                 <Table.Thead>
                   <Table.Tr>
                     <Table.Th>成员邮箱</Table.Th>
-                    <Table.Th w={110}>身份归属</Table.Th>
-                    <Table.Th w={92}>空间角色</Table.Th>
-                    <Table.Th w={84}>席位类型</Table.Th>
-                    <Table.Th w={72}>状态</Table.Th>
-                    <Table.Th w={96} ta="right">
+                    <Table.Th w={106}>身份归属</Table.Th>
+                    <Table.Th w={116}>空间角色</Table.Th>
+                    <Table.Th w={78}>席位类型</Table.Th>
+                    <Table.Th w={64}>状态</Table.Th>
+                    <Table.Th w={172} ta="right">
                       操作
                     </Table.Th>
                   </Table.Tr>
@@ -299,8 +334,9 @@ function WorkspaceSnapshotCard({
                     const emailLc = mem.email.toLowerCase();
                     const isMother = emailLc === mother.email.toLowerCase();
                     const isOurChild = ourChildEmails.has(emailLc);
-                    const isBusy = actingKey === `rm-${mem.email}`;
-                    const canRemove =
+                    const isRemoving = actingKey === `rm-${mem.email}`;
+                    const isChangingRole = actingKey === `role-${mem.email}`;
+                    const canManage =
                       !isMother && mem.status === 'listed' && run.motherRole === 'owner' && !runIsActive;
 
                     return (
@@ -331,7 +367,7 @@ function WorkspaceSnapshotCard({
                             variant={mem.role === 'owner' ? 'filled' : 'light'}
                             color={mem.role === 'owner' ? 'teal' : mem.role === 'admin' ? 'blue' : 'gray'}
                           >
-                            {mem.role === 'owner' ? 'Owner' : mem.role}
+                            {ROLE_ZH[mem.role] ?? mem.role}
                           </Badge>
                         </Table.Td>
                         <Table.Td>
@@ -350,18 +386,55 @@ function WorkspaceSnapshotCard({
                               母号本人
                             </Text>
                           ) : (
-                            <Button
-                              size="compact-xs"
-                              variant="subtle"
-                              color="red"
-                              disabled={!canRemove || (actingKey !== null && !isBusy)}
-                              loading={isBusy}
-                              onClick={() =>
-                                setConfirmAction({ kind: 'remove_member', member: mem })
-                              }
-                            >
-                              移除成员
-                            </Button>
+                            <Group gap={4} justify="flex-end" wrap="nowrap">
+                              <Menu shadow="md" width={200} position="bottom-end" zIndex={340}>
+                                <Menu.Target>
+                                  <Button
+                                    size="compact-xs"
+                                    variant="light"
+                                    color="blue"
+                                    disabled={!canManage || (actingKey !== null && !isChangingRole)}
+                                    loading={isChangingRole}
+                                    rightSection={<Icon name="chevron-down" size={11} />}
+                                  >
+                                    改角色
+                                  </Button>
+                                </Menu.Target>
+                                <Menu.Dropdown>
+                                  <Menu.Label>修改空间权限</Menu.Label>
+                                  <Menu.Item
+                                    disabled={mem.role === 'owner'}
+                                    onClick={() => void handleChangeRole(mem, 'owner')}
+                                  >
+                                    设为所有者 (Owner · 最高权限)
+                                  </Menu.Item>
+                                  <Menu.Item
+                                    disabled={mem.role === 'admin'}
+                                    onClick={() => void handleChangeRole(mem, 'admin')}
+                                  >
+                                    设为管理员 (Admin)
+                                  </Menu.Item>
+                                  <Menu.Item
+                                    disabled={mem.role === 'member'}
+                                    onClick={() => void handleChangeRole(mem, 'member')}
+                                  >
+                                    设为普通成员 (Member)
+                                  </Menu.Item>
+                                </Menu.Dropdown>
+                              </Menu>
+                              <Button
+                                size="compact-xs"
+                                variant="subtle"
+                                color="red"
+                                disabled={!canManage || (actingKey !== null && !isRemoving)}
+                                loading={isRemoving}
+                                onClick={() =>
+                                  setConfirmAction({ kind: 'remove_member', member: mem })
+                                }
+                              >
+                                移除
+                              </Button>
+                            </Group>
                           )}
                         </Table.Td>
                       </Table.Tr>
