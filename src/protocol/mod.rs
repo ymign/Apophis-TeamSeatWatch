@@ -3,10 +3,12 @@ pub mod login;
 pub mod pickup;
 pub mod workspace;
 
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use wreq::{Client, cookie::Jar};
+use wreq::{Client, Proxy, cookie::Jar, redirect::Policy};
+use wreq_util::{Emulation, Platform, Profile};
 
 use crate::models::StoredPersonalSession;
 use crate::proxy::StickyLease;
@@ -148,19 +150,158 @@ impl ProtocolError {
 }
 
 /// 绑定到单条账号专属 StickyLease 的纯协议 HTTP 会话上下文。
-/// 保证同一账号的所有步骤共享完全一致的 Chrome TLS/H2 指纹、CookieJar 与出口 IP。
+/// 保证同一账号的所有步骤共享完全一致的 Chrome TLS/H2 指纹、CookieJar 与出口 IP；
+/// 内置单请求传输层自愈重试：遇到代理隧道僵死（`SendRequest` / `Connect` / 瞬时超时）时，
+/// 在不更换出口 IP、不丢 Cookie 的前提下重建干净 TCP/TLS 连接池并秒级重发。
 pub struct AccountHttp {
-    pub client: Client,
+    client: RwLock<Client>,
     pub jar: Arc<Jar>,
+    proxy_url: Option<String>,
+    timeout: Duration,
 }
 
 impl AccountHttp {
     pub fn new(lease: &StickyLease) -> Result<Self, ProtocolError> {
         let jar = Arc::new(Jar::default());
+        let timeout = Duration::from_secs(30);
         let client = lease
-            .build_client(Arc::clone(&jar), Duration::from_secs(35))
+            .build_client(Arc::clone(&jar), timeout)
             .map_err(|detail| ProtocolError::Network { detail })?;
-        Ok(Self { client, jar })
+        Ok(Self {
+            client: RwLock::new(client),
+            jar,
+            proxy_url: lease.proxy_url.clone(),
+            timeout,
+        })
+    }
+
+    /// 获取当前底层 HTTP 客户端快照（共享同一 CookieJar）。
+    pub fn client(&self) -> Client {
+        self.client.read().unwrap().clone()
+    }
+
+    /// 在保持相同 Sticky 代理与相同 CookieJar 的前提下重建连接池，彻底清除僵死的 HTTP/2 代理隧道。
+    pub fn reset_connection_pool(&self) {
+        let mut builder = Client::builder()
+            .emulation(
+                Emulation::builder()
+                    .profile(Profile::Chrome142)
+                    .platform(Platform::Windows)
+                    .build(),
+            )
+            .cookie_provider(Arc::clone(&self.jar))
+            .redirect(Policy::none())
+            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(15)))
+            .pool_idle_timeout(Some(Duration::from_secs(15)))
+            .connect_timeout(Duration::from_secs(8))
+            .read_timeout(Duration::from_secs(20))
+            .timeout(self.timeout);
+
+        match &self.proxy_url {
+            Some(raw) => {
+                if let Ok(proxy) = Proxy::all(raw) {
+                    builder = builder.proxy(proxy);
+                } else {
+                    return;
+                }
+            }
+            None => {
+                builder = builder.no_proxy();
+            }
+        }
+
+        if let Ok(fresh) = builder.build() {
+            *self.client.write().unwrap() = fresh;
+        }
+    }
+
+    /// 统一的高可靠协议请求执行器：
+    /// - 任意接口遇到 TCP Connect 超时、代理隧道断流（`SendRequest`）或响应体读取中断时，
+    ///   自动重置底层连接池（保留全部 Cookie 与原 Sticky 出口）并短退避重试，极大降低共享节点与住宅代理抖动导致的失败率；
+    /// - 对 502/503/504 等非 Cloudflare 盾的上游网关瞬时错误同样自动重试；
+    /// - `max_retries` 建议：GET/幂等读传 `3`（共 4 次），写操作传 `2`（共 3 次，且仅在网络传输失败或 502/503/504 时重试）。
+    pub async fn send_resilient(
+        &self,
+        method: http::Method,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+        max_retries: usize,
+    ) -> Result<(u16, http::HeaderMap, String), ProtocolError> {
+        let mut last_err = ProtocolError::Network {
+            detail: "网络请求失败".into(),
+        };
+
+        for attempt in 0..=max_retries {
+            if attempt > 0 {
+                let backoff_ms = match attempt {
+                    1 => 450,
+                    2 => 1100,
+                    _ => 2000,
+                };
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
+
+            let client = self.client();
+            let mut req = client.request(method.clone(), url);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            if let Some(payload) = body {
+                req = req.body(payload.to_string());
+            }
+
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let detail = sanitize_network_error(&e.to_string());
+                    last_err = ProtocolError::Network { detail };
+                    if attempt < max_retries {
+                        // 隧道 Connect / SendRequest / 超时：立刻丢弃僵死连接池换新 TCP/TLS 握手
+                        self.reset_connection_pool();
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            };
+
+            let status = resp.status().as_u16();
+            let resp_headers = resp.headers().clone();
+            let text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    let detail = sanitize_network_error(&e.to_string());
+                    last_err = ProtocolError::Network { detail };
+                    if attempt < max_retries {
+                        self.reset_connection_pool();
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            };
+
+            if Self::is_cf_challenge(status, &resp_headers, &text) {
+                return Err(ProtocolError::CloudflareChallenge {
+                    http_status: Some(status),
+                    detail: String::new(),
+                });
+            }
+
+            // 上游 502/503/504 临时网关抖动（已排除 CF 盾），自动短退避重试
+            if matches!(status, 502 | 503 | 504) && attempt < max_retries {
+                self.reset_connection_pool();
+                last_err = ProtocolError::Network {
+                    detail: format!("上游网关临时波动 (HTTP {status})"),
+                };
+                continue;
+            }
+
+            return Ok((status, resp_headers, text));
+        }
+
+        Err(last_err)
     }
 
     /// 将持久化缓存的 Personal Session Cookies 注入到当前 CookieJar。

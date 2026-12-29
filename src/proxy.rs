@@ -110,9 +110,14 @@ impl StickyLease {
             )
             .cookie_provider(jar)
             .redirect(Policy::none())
-            // 强制绑定 IPv4 栈：防止 Windows + v2rayN「V4-绕过大陆」TUN 下解析到 IPv6 AAAA 地址时触发 12 秒 TCP Connect 黑洞超时
+            // 强制绑定 IPv4 栈：防止 Windows + v2rayN「V4-绕过大陆」TUN 下解析到 IPv6 AAAA 地址时触发 TCP 黑洞超时
             .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            .connect_timeout(Duration::from_secs(12))
+            // 代理隧道防僵死调优：禁用 Nagle、短空闲回收防止复用已被 v2rayN/住宅网关静默断掉的 H2 隧道，快速失败交由传输层换新连接秒级自愈
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(15)))
+            .pool_idle_timeout(Some(Duration::from_secs(15)))
+            .connect_timeout(Duration::from_secs(8))
+            .read_timeout(Duration::from_secs(20))
             .timeout(timeout);
 
         match &self.proxy_url {

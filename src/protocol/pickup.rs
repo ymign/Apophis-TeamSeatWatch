@@ -89,10 +89,14 @@ impl PickupSession {
                     .platform(Platform::Windows)
                     .build(),
             )
-            // 强制 IPv4 栈，防止 Windows + V4 TUN 场景下取件域名因 IPv6 黑洞卡死
+            // 强制 IPv4 栈与短空闲连接回收，防止 Windows + V4 TUN 场景下取件域名因 IPv6 黑洞或僵死连接卡死
             .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(15)))
+            .pool_idle_timeout(Some(Duration::from_secs(15)))
             .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(15));
+            .read_timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(16));
         if let Some(sys_proxy) = sys_proxy_url {
             if let Ok(proxy) = wreq::Proxy::all(&sys_proxy) {
                 builder = builder.proxy(proxy);

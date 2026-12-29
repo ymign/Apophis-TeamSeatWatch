@@ -283,6 +283,15 @@ impl Database {
                 .await
                 .map_err(|e| format!("迁移 snapshot_json 列失败: {e}"))?;
         }
+        let has_ws_access = run_cols
+            .iter()
+            .any(|r| r.get::<String, _>("name") == "workspace_access_enc");
+        if !has_ws_access {
+            sqlx::query("ALTER TABLE workspace_runs ADD COLUMN workspace_access_enc TEXT")
+                .execute(&self.pool)
+                .await
+                .map_err(|e| format!("迁移 workspace_access_enc 列失败: {e}"))?;
+        }
 
         // 兼容老版本数据库：幂等补齐 mother_accounts / child_accounts 的取件 URL 列
         for table in ["mother_accounts", "child_accounts"] {
@@ -857,13 +866,15 @@ impl Database {
     }
 
     pub async fn clear_mother_session(&self, mother_id: &str) -> AppResult<()> {
+        let now = now_iso();
         sqlx::query(
             "UPDATE mother_accounts SET session_enc = NULL, session_expires_at = NULL, updated_at = ? WHERE id = ?",
         )
-        .bind(now_iso())
+        .bind(&now)
         .bind(mother_id)
         .execute(&self.pool)
         .await?;
+        let _ = self.clear_mother_workspace_accesses(mother_id).await;
         Ok(())
     }
 
@@ -2048,6 +2059,82 @@ impl Database {
         Ok(())
     }
 
+    /// 将空间专属操作凭据（Bearer Token + Cookies）AES-256-GCM 加密持久化至 SQLite，跨重启直接复用免反复换 Token。
+    pub async fn save_run_workspace_access(
+        &self,
+        run_id: &str,
+        access: &crate::protocol::workspace::WorkspaceAccess,
+    ) -> AppResult<()> {
+        let json = serde_json::to_string(access).map_err(|e| AppError::internal(e.to_string()))?;
+        let enc = self.vault.seal(&json).map_err(AppError::internal)?;
+        sqlx::query(
+            "UPDATE workspace_runs SET workspace_access_enc = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&enc)
+        .bind(now_iso())
+        .bind(run_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 读取指定空间已持久化的未过期 WorkspaceAccess（要求距过期仍剩至少 2 分钟）。
+    pub async fn get_run_workspace_access(
+        &self,
+        run_id: &str,
+        expected_workspace_id: &str,
+    ) -> AppResult<Option<crate::protocol::workspace::WorkspaceAccess>> {
+        let enc: Option<String> = sqlx::query_scalar(
+            "SELECT workspace_access_enc FROM workspace_runs WHERE id = ?",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        let Some(enc) = enc.filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let plain = match self.vault.open(&enc) {
+            Ok(p) => p,
+            Err(_) => return Ok(None),
+        };
+        let access: crate::protocol::workspace::WorkspaceAccess =
+            match serde_json::from_str(&plain) {
+                Ok(a) => a,
+                Err(_) => return Ok(None),
+            };
+        if access.workspace_id != expected_workspace_id {
+            return Ok(None);
+        }
+        if access.expires_at > Utc::now() + chrono::Duration::minutes(2) {
+            return Ok(Some(access));
+        }
+        Ok(None)
+    }
+
+    /// 清空指定空间（或母号名下所有空间）已缓存的 WorkspaceAccess（当收到 HTTP 401 或清除母号会话时调用）。
+    pub async fn clear_run_workspace_access(&self, run_id: &str) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE workspace_runs SET workspace_access_enc = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(now_iso())
+        .bind(run_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn clear_mother_workspace_accesses(&self, mother_id: &str) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE workspace_runs SET workspace_access_enc = NULL, updated_at = ? WHERE mother_id = ?",
+        )
+        .bind(now_iso())
+        .bind(mother_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// 当单个母号发现多个可管理空间时，为第 2 个及以后的空间创建独立流水线记录，并自动归入父任务所属活跃批次。
     #[allow(clippy::too_many_arguments)]
     pub async fn create_sibling_workspace_run(
@@ -2975,12 +3062,12 @@ impl Database {
                     continue;
                 }
 
+                // 若同一子号再次被导入邀请，保留其已存入数据库的有效登录 Session（仅刷新凭据与取件 URL，免重复登录）
                 sqlx::query(
                     r#"
                     UPDATE child_accounts
                     SET password_enc = ?, totp_enc = ?, has_totp = ?,
                         pickup_url_enc = ?, has_pickup_url = ?,
-                        session_enc = NULL, session_expires_at = NULL,
                         pool_status = 'assigned', updated_at = ?
                     WHERE id = ?
                     "#,
@@ -4137,6 +4224,35 @@ mod tests {
         assert!(
             matched[0].has_valid_session,
             "updating remark alone must preserve cached session"
+        );
+
+        // 验证空间专属 Token 加密持久化至 SQLite，并在清理母号会话时联动清空
+        let run_ids = db.enqueue_mother_runs(&[id.clone()], "discover_only", 4).await.unwrap();
+        let ws_access = crate::protocol::workspace::WorkspaceAccess {
+            workspace_id: "ws-persist-1".into(),
+            access_token: "ws-bearer-secret".into(),
+            device_id: "dev-1".into(),
+            session_id: "sess-1".into(),
+            cookies: vec![],
+            expires_at: Utc::now() + chrono::Duration::minutes(40),
+        };
+        db.save_run_workspace_access(&run_ids[0], &ws_access)
+            .await
+            .unwrap();
+        let loaded = db
+            .get_run_workspace_access(&run_ids[0], "ws-persist-1")
+            .await
+            .unwrap()
+            .expect("persisted workspace access should load");
+        assert_eq!(loaded.access_token, "ws-bearer-secret");
+
+        db.clear_mother_session(id).await.unwrap();
+        assert!(
+            db.get_run_workspace_access(&run_ids[0], "ws-persist-1")
+                .await
+                .unwrap()
+                .is_none(),
+            "clearing mother session should also clear workspace access"
         );
     }
 }

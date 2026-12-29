@@ -6,30 +6,32 @@ use uuid::Uuid;
 use crate::models::StoredPersonalSession;
 use crate::protocol::{
     AccountHttp, BROWSER_ACCEPT_LANG, BROWSER_AUTH_UA, BROWSER_OAI_LANG, OFFICIAL_CHAT_BASE,
-    ProtocolError, sanitize_network_error,
+    ProtocolError,
     workspace::{WorkspaceAccess, read_workspace_invites, read_workspace_members},
 };
 
-/// 步骤 3：母号发送普通席位邀请（先幂等检查是否已在成员/待接受列表，发送后再回读核对确认）。
+/// 步骤 3：母号发送普通席位邀请（`skip_precheck = true` 时复用刚拉取的空间快照避免冗余双读，发送后再回读核对确认）。
 /// 返回 `(http_status, Option<existing_member_id>)`：若子号已在空间中直接返回其 `member_id`。
 pub async fn send_workspace_invitation(
     http: &AccountHttp,
     access: &WorkspaceAccess,
     child_email: &str,
+    skip_precheck: bool,
 ) -> Result<(u16, Option<String>), ProtocolError> {
     let email = child_email.trim().to_ascii_lowercase();
 
-    // 幂等检查：如果子号已经入群或已有待接受邀请，直接确认通过，不重复 POST
-    let members = read_workspace_members(http, access).await?;
-    if let Some(m) = members
-        .iter()
-        .find(|m| m.status == "listed" && m.email.eq_ignore_ascii_case(&email))
-    {
-        return Ok((200, Some(m.member_id.clone())));
-    }
-    let invites = read_workspace_invites(http, access).await?;
-    if invites.iter().any(|i| i.email.eq_ignore_ascii_case(&email)) {
-        return Ok((200, None));
+    if !skip_precheck {
+        let members = read_workspace_members(http, access).await?;
+        if let Some(m) = members
+            .iter()
+            .find(|m| m.status == "listed" && m.email.eq_ignore_ascii_case(&email))
+        {
+            return Ok((200, Some(m.member_id.clone())));
+        }
+        let invites = read_workspace_invites(http, access).await?;
+        if invites.iter().any(|i| i.email.eq_ignore_ascii_case(&email)) {
+            return Ok((200, None));
+        }
     }
 
     let path = format!("/backend-api/accounts/{}/invites", access.workspace_id);
@@ -42,48 +44,35 @@ pub async fn send_workspace_invitation(
         "submission_id": Uuid::new_v4().to_string(),
         "resend_emails": false
     });
-
-    let resp = http
-        .client
-        .post(&url)
-        .header("Authorization", format!("Bearer {}", access.access_token))
-        .header("chatgpt-account-id", &access.workspace_id)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .header("Accept-Language", BROWSER_ACCEPT_LANG)
-        .header("User-Agent", BROWSER_AUTH_UA)
-        .header("Origin", OFFICIAL_CHAT_BASE)
-        .header("Referer", format!("{OFFICIAL_CHAT_BASE}/admin/members?tab=members"))
-        .header("Oai-Device-Id", &access.device_id)
-        .header("Oai-Session-Id", &access.session_id)
-        .header("Oai-Language", BROWSER_OAI_LANG)
-        .header("Sec-Fetch-Site", "same-origin")
-        .header("Sec-Fetch-Mode", "cors")
-        .header("Sec-Fetch-Dest", "empty")
-        .header("X-OpenAI-Target-Path", &path)
-        .header(
+    let payload_str = payload.to_string();
+    let auth = format!("Bearer {}", access.access_token);
+    let referer = format!("{OFFICIAL_CHAT_BASE}/admin/members?tab=members");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("chatgpt-account-id", access.workspace_id.as_str()),
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json"),
+        ("Accept-Language", BROWSER_ACCEPT_LANG),
+        ("User-Agent", BROWSER_AUTH_UA),
+        ("Origin", OFFICIAL_CHAT_BASE),
+        ("Referer", referer.as_str()),
+        ("Oai-Device-Id", access.device_id.as_str()),
+        ("Oai-Session-Id", access.session_id.as_str()),
+        ("Oai-Language", BROWSER_OAI_LANG),
+        ("Sec-Fetch-Site", "same-origin"),
+        ("Sec-Fetch-Mode", "cors"),
+        ("Sec-Fetch-Dest", "empty"),
+        ("X-OpenAI-Target-Path", path.as_str()),
+        (
             "X-OpenAI-Target-Route",
             "/backend-api/accounts/{account_id}/invites",
-        )
-        .body(payload.to_string())
-        .send()
-        .await
-        .map_err(|e| ProtocolError::Network {
-            detail: sanitize_network_error(&e.to_string()),
-        })?;
+        ),
+    ];
 
-    let status = resp.status().as_u16();
-    let headers = resp.headers().clone();
-    let body = resp.text().await.map_err(|e| ProtocolError::Network {
-        detail: sanitize_network_error(&e.to_string()),
-    })?;
+    let (status, _headers, body) = http
+        .send_resilient(http::Method::POST, &url, &headers, Some(&payload_str), 2)
+        .await?;
 
-    if AccountHttp::is_cf_challenge(status, &headers, &body) {
-        return Err(ProtocolError::CloudflareChallenge {
-            http_status: Some(status),
-            detail: String::new(),
-        });
-    }
     if status == 401 {
         return Err(ProtocolError::SessionExpired);
     }
@@ -175,46 +164,30 @@ async fn child_invite_stage(
 
     let path = format!("/backend-api/accounts/{workspace_id}{suffix}");
     let url = format!("{OFFICIAL_CHAT_BASE}{path}");
+    let auth = format!("Bearer {}", session.access_token.trim());
+    let referer = format!("{OFFICIAL_CHAT_BASE}/");
+    let route = format!("/backend-api/accounts/{{account_id}}{suffix}");
+    let headers = [
+        ("Accept", "*/*"),
+        ("Accept-Language", BROWSER_ACCEPT_LANG),
+        ("Authorization", auth.as_str()),
+        ("Content-Type", "application/json"),
+        ("oai-device-id", session.device_id.trim()),
+        ("oai-language", BROWSER_OAI_LANG),
+        ("Origin", OFFICIAL_CHAT_BASE),
+        ("Referer", referer.as_str()),
+        ("X-Openai-Target-Path", path.as_str()),
+        ("X-Openai-Target-Route", route.as_str()),
+        ("Sec-Fetch-Site", "same-origin"),
+        ("Sec-Fetch-Mode", "cors"),
+        ("Sec-Fetch-Dest", "empty"),
+        ("User-Agent", BROWSER_AUTH_UA),
+    ];
 
-    let resp = http
-        .client
-        .post(&url)
-        .header("Accept", "*/*")
-        .header("Accept-Language", BROWSER_ACCEPT_LANG)
-        .header("Authorization", format!("Bearer {}", session.access_token.trim()))
-        .header("Content-Type", "application/json")
-        .header("oai-device-id", session.device_id.trim())
-        .header("oai-language", BROWSER_OAI_LANG)
-        .header("Origin", OFFICIAL_CHAT_BASE)
-        .header("Referer", format!("{OFFICIAL_CHAT_BASE}/"))
-        .header("X-Openai-Target-Path", &path)
-        .header(
-            "X-Openai-Target-Route",
-            format!("/backend-api/accounts/{{account_id}}{suffix}"),
-        )
-        .header("Sec-Fetch-Site", "same-origin")
-        .header("Sec-Fetch-Mode", "cors")
-        .header("Sec-Fetch-Dest", "empty")
-        .header("User-Agent", BROWSER_AUTH_UA)
-        .body("{}")
-        .send()
-        .await
-        .map_err(|e| ProtocolError::Network {
-            detail: sanitize_network_error(&e.to_string()),
-        })?;
+    let (status, _headers, body) = http
+        .send_resilient(http::Method::POST, &url, &headers, Some("{}"), 2)
+        .await?;
 
-    let status = resp.status().as_u16();
-    let headers = resp.headers().clone();
-    let body = resp.text().await.map_err(|e| ProtocolError::Network {
-        detail: sanitize_network_error(&e.to_string()),
-    })?;
-
-    if AccountHttp::is_cf_challenge(status, &headers, &body) {
-        return Err(ProtocolError::CloudflareChallenge {
-            http_status: Some(status),
-            detail: String::new(),
-        });
-    }
     if status == 401 {
         return Err(ProtocolError::SessionExpired);
     }
@@ -267,24 +240,25 @@ pub async fn set_workspace_member_role(
         }
     };
 
-    // 写前幂等检查与 member_id 兜底解析
-    let before = read_workspace_members(http, access).await?;
-    let matched = before.iter().find(|m| {
-        m.status == "listed"
-            && ((!member_id.trim().is_empty() && m.member_id == member_id.trim())
-                || (!member_email.trim().is_empty()
-                    && m.email.eq_ignore_ascii_case(member_email.trim())))
-    });
-    let resolved_id = match matched {
-        Some(m) if m.role == normalized_role => return Ok(200),
-        Some(m) => m.member_id.clone(),
-        None if !member_id.trim().is_empty() => member_id.trim().to_string(),
-        None => {
-            return Err(ProtocolError::Other {
-                code: "member_not_found",
-                http_status: Some(404),
-                message: format!("空间成员表中未找到 {}，请先同步最新空间信息", member_email),
-            });
+    // 已知 member_id 时直接 PATCH 省去写前多一次全量成员读；仅当 member_id 缺失时才实时回查
+    let resolved_id = if !member_id.trim().is_empty() {
+        member_id.trim().to_string()
+    } else {
+        let before = read_workspace_members(http, access).await?;
+        match before.iter().find(|m| {
+            m.status == "listed"
+                && !member_email.trim().is_empty()
+                && m.email.eq_ignore_ascii_case(member_email.trim())
+        }) {
+            Some(m) if m.role == normalized_role => return Ok(200),
+            Some(m) => m.member_id.clone(),
+            None => {
+                return Err(ProtocolError::Other {
+                    code: "member_not_found",
+                    http_status: Some(404),
+                    message: format!("空间成员表中未找到 {}，请先同步最新空间信息", member_email),
+                });
+            }
         }
     };
 
@@ -293,44 +267,30 @@ pub async fn set_workspace_member_role(
     let encoded_member: String =
         url::form_urlencoded::byte_serialize(resolved_id.as_bytes()).collect();
     let url = format!("{OFFICIAL_CHAT_BASE}/backend-api/accounts/{encoded_ws}/users/{encoded_member}");
-    let payload = serde_json::json!({ "role": api_role });
+    let payload_str = serde_json::json!({ "role": api_role }).to_string();
+    let auth = format!("Bearer {}", access.access_token);
+    let referer = format!("{OFFICIAL_CHAT_BASE}/admin/members");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("ChatGPT-Account-ID", access.workspace_id.as_str()),
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json"),
+        ("Accept-Language", BROWSER_ACCEPT_LANG),
+        ("Origin", OFFICIAL_CHAT_BASE),
+        ("Referer", referer.as_str()),
+        ("User-Agent", BROWSER_AUTH_UA),
+        ("Oai-Device-Id", access.device_id.as_str()),
+        ("Oai-Session-Id", access.session_id.as_str()),
+        ("Oai-Language", BROWSER_OAI_LANG),
+        ("Sec-Fetch-Site", "same-origin"),
+        ("Sec-Fetch-Mode", "cors"),
+        ("Sec-Fetch-Dest", "empty"),
+    ];
 
-    let resp = http
-        .client
-        .patch(&url)
-        .header("Authorization", format!("Bearer {}", access.access_token))
-        .header("ChatGPT-Account-ID", &access.workspace_id)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .header("Accept-Language", BROWSER_ACCEPT_LANG)
-        .header("Origin", OFFICIAL_CHAT_BASE)
-        .header("Referer", format!("{OFFICIAL_CHAT_BASE}/admin/members"))
-        .header("User-Agent", BROWSER_AUTH_UA)
-        .header("Oai-Device-Id", &access.device_id)
-        .header("Oai-Session-Id", &access.session_id)
-        .header("Oai-Language", BROWSER_OAI_LANG)
-        .header("Sec-Fetch-Site", "same-origin")
-        .header("Sec-Fetch-Mode", "cors")
-        .header("Sec-Fetch-Dest", "empty")
-        .body(payload.to_string())
-        .send()
-        .await
-        .map_err(|e| ProtocolError::Network {
-            detail: sanitize_network_error(&e.to_string()),
-        })?;
+    let (status, _headers, body) = http
+        .send_resilient(http::Method::PATCH, &url, &headers, Some(&payload_str), 2)
+        .await?;
 
-    let status = resp.status().as_u16();
-    let headers = resp.headers().clone();
-    let body = resp.text().await.map_err(|e| ProtocolError::Network {
-        detail: sanitize_network_error(&e.to_string()),
-    })?;
-
-    if AccountHttp::is_cf_challenge(status, &headers, &body) {
-        return Err(ProtocolError::CloudflareChallenge {
-            http_status: Some(status),
-            detail: String::new(),
-        });
-    }
     if status == 401 {
         return Err(ProtocolError::SessionExpired);
     }
@@ -385,21 +345,19 @@ pub async fn remove_workspace_member(
     member_id: &str,
     member_email: &str,
 ) -> Result<u16, ProtocolError> {
-    let before = read_workspace_members(http, access).await?;
-    let resolved_id = if !member_id.trim().is_empty()
-        && before
-            .iter()
-            .any(|m| m.status == "listed" && m.member_id == member_id.trim())
-    {
+    // 已知 member_id 时直发 DELETE（404 视为幂等已移除），大幅减少一次前置成员表往返；仅缺 ID 时回查成员表
+    let resolved_id = if !member_id.trim().is_empty() {
         member_id.trim().to_string()
-    } else if let Some(found) = before
-        .iter()
-        .find(|m| m.status == "listed" && m.email.eq_ignore_ascii_case(member_email.trim()))
-    {
-        found.member_id.clone()
     } else {
-        // 成员已不在空间内，按幂等成功返回
-        return Ok(200);
+        let before = read_workspace_members(http, access).await?;
+        if let Some(found) = before
+            .iter()
+            .find(|m| m.status == "listed" && m.email.eq_ignore_ascii_case(member_email.trim()))
+        {
+            found.member_id.clone()
+        } else {
+            return Ok(200);
+        }
     };
 
     let encoded_ws: String =
@@ -407,42 +365,29 @@ pub async fn remove_workspace_member(
     let encoded_member: String =
         url::form_urlencoded::byte_serialize(resolved_id.as_bytes()).collect();
     let url = format!("{OFFICIAL_CHAT_BASE}/backend-api/accounts/{encoded_ws}/users/{encoded_member}");
+    let auth = format!("Bearer {}", access.access_token);
+    let referer = format!("{OFFICIAL_CHAT_BASE}/admin/members");
+    let headers = [
+        ("Accept", "application/json"),
+        ("Accept-Language", BROWSER_ACCEPT_LANG),
+        ("Authorization", auth.as_str()),
+        ("Chatgpt-Account-Id", access.workspace_id.as_str()),
+        ("Content-Type", "application/json"),
+        ("Origin", OFFICIAL_CHAT_BASE),
+        ("Referer", referer.as_str()),
+        ("User-Agent", BROWSER_AUTH_UA),
+        ("Oai-Device-Id", access.device_id.as_str()),
+        ("Oai-Session-Id", access.session_id.as_str()),
+        ("Oai-Language", BROWSER_OAI_LANG),
+        ("Sec-Fetch-Site", "same-origin"),
+        ("Sec-Fetch-Mode", "cors"),
+        ("Sec-Fetch-Dest", "empty"),
+    ];
 
-    let resp = http
-        .client
-        .delete(&url)
-        .header("Accept", "application/json")
-        .header("Accept-Language", BROWSER_ACCEPT_LANG)
-        .header("Authorization", format!("Bearer {}", access.access_token))
-        .header("Chatgpt-Account-Id", &access.workspace_id)
-        .header("Content-Type", "application/json")
-        .header("Origin", OFFICIAL_CHAT_BASE)
-        .header("Referer", format!("{OFFICIAL_CHAT_BASE}/admin/members"))
-        .header("User-Agent", BROWSER_AUTH_UA)
-        .header("Oai-Device-Id", &access.device_id)
-        .header("Oai-Session-Id", &access.session_id)
-        .header("Oai-Language", BROWSER_OAI_LANG)
-        .header("Sec-Fetch-Site", "same-origin")
-        .header("Sec-Fetch-Mode", "cors")
-        .header("Sec-Fetch-Dest", "empty")
-        .send()
-        .await
-        .map_err(|e| ProtocolError::Network {
-            detail: sanitize_network_error(&e.to_string()),
-        })?;
+    let (status, _headers, body) = http
+        .send_resilient(http::Method::DELETE, &url, &headers, None, 2)
+        .await?;
 
-    let status = resp.status().as_u16();
-    let headers = resp.headers().clone();
-    let body = resp.text().await.map_err(|e| ProtocolError::Network {
-        detail: sanitize_network_error(&e.to_string()),
-    })?;
-
-    if AccountHttp::is_cf_challenge(status, &headers, &body) {
-        return Err(ProtocolError::CloudflareChallenge {
-            http_status: Some(status),
-            detail: String::new(),
-        });
-    }
     if status == 401 {
         return Err(ProtocolError::SessionExpired);
     }
@@ -506,49 +451,35 @@ pub async fn revoke_workspace_invite(
 
     let path = format!("/backend-api/accounts/{}/invites", access.workspace_id);
     let url = format!("{OFFICIAL_CHAT_BASE}{path}");
-    let payload = serde_json::json!({ "email_address": target });
-
-    let resp = http
-        .client
-        .delete(&url)
-        .header("Accept", "*/*")
-        .header("Accept-Language", BROWSER_ACCEPT_LANG)
-        .header("Authorization", format!("Bearer {}", access.access_token))
-        .header("chatgpt-account-id", &access.workspace_id)
-        .header("Content-Type", "application/json")
-        .header("Origin", OFFICIAL_CHAT_BASE)
-        .header("Referer", format!("{OFFICIAL_CHAT_BASE}/admin/members"))
-        .header("User-Agent", BROWSER_AUTH_UA)
-        .header("Oai-Device-Id", &access.device_id)
-        .header("Oai-Session-Id", &access.session_id)
-        .header("Oai-Language", BROWSER_OAI_LANG)
-        .header("Sec-Fetch-Site", "same-origin")
-        .header("Sec-Fetch-Mode", "cors")
-        .header("Sec-Fetch-Dest", "empty")
-        .header("X-OpenAI-Target-Path", &path)
-        .header(
+    let payload_str = serde_json::json!({ "email_address": target }).to_string();
+    let auth = format!("Bearer {}", access.access_token);
+    let referer = format!("{OFFICIAL_CHAT_BASE}/admin/members");
+    let headers = [
+        ("Accept", "*/*"),
+        ("Accept-Language", BROWSER_ACCEPT_LANG),
+        ("Authorization", auth.as_str()),
+        ("chatgpt-account-id", access.workspace_id.as_str()),
+        ("Content-Type", "application/json"),
+        ("Origin", OFFICIAL_CHAT_BASE),
+        ("Referer", referer.as_str()),
+        ("User-Agent", BROWSER_AUTH_UA),
+        ("Oai-Device-Id", access.device_id.as_str()),
+        ("Oai-Session-Id", access.session_id.as_str()),
+        ("Oai-Language", BROWSER_OAI_LANG),
+        ("Sec-Fetch-Site", "same-origin"),
+        ("Sec-Fetch-Mode", "cors"),
+        ("Sec-Fetch-Dest", "empty"),
+        ("X-OpenAI-Target-Path", path.as_str()),
+        (
             "X-OpenAI-Target-Route",
             "/backend-api/accounts/{account_id}/invites",
-        )
-        .body(payload.to_string())
-        .send()
-        .await
-        .map_err(|e| ProtocolError::Network {
-            detail: sanitize_network_error(&e.to_string()),
-        })?;
+        ),
+    ];
 
-    let status = resp.status().as_u16();
-    let headers = resp.headers().clone();
-    let body = resp.text().await.map_err(|e| ProtocolError::Network {
-        detail: sanitize_network_error(&e.to_string()),
-    })?;
+    let (status, _headers, body) = http
+        .send_resilient(http::Method::DELETE, &url, &headers, Some(&payload_str), 2)
+        .await?;
 
-    if AccountHttp::is_cf_challenge(status, &headers, &body) {
-        return Err(ProtocolError::CloudflareChallenge {
-            http_status: Some(status),
-            detail: String::new(),
-        });
-    }
     if status == 401 {
         return Err(ProtocolError::SessionExpired);
     }

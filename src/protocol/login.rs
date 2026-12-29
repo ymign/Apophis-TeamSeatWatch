@@ -11,7 +11,7 @@ use crate::crypto::generate_totp;
 use crate::models::{AccountMaterial, StoredCookie, StoredPersonalSession};
 use crate::protocol::{
     AccountHttp, BROWSER_ACCEPT_LANG, BROWSER_AUTH_UA, OFFICIAL_AUTH_BASE, OFFICIAL_CHAT_BASE,
-    ProtocolError, pickup::PickupSession, sanitize_network_error,
+    ProtocolError, pickup::PickupSession,
 };
 
 const MAX_AUTH_HOPS: usize = 12;
@@ -33,6 +33,7 @@ pub struct LoginOutcome {
 }
 
 /// 复用已缓存的 Personal Session：验证其未过期并向 `/api/auth/session` 快速核实仍有效。
+#[allow(dead_code)]
 pub async fn verify_cached_session(
     http: &AccountHttp,
     cached: &StoredPersonalSession,
@@ -802,30 +803,16 @@ async fn raw_get(
     referer: Option<&str>,
     accept: &str,
 ) -> Result<(u16, http::HeaderMap, String), ProtocolError> {
-    let mut req = http
-        .client
-        .get(url)
-        .header("Accept", accept)
-        .header("Accept-Language", BROWSER_ACCEPT_LANG)
-        .header("User-Agent", BROWSER_AUTH_UA);
+    let mut headers = vec![
+        ("Accept", accept),
+        ("Accept-Language", BROWSER_ACCEPT_LANG),
+        ("User-Agent", BROWSER_AUTH_UA),
+    ];
     if let Some(r) = referer {
-        req = req.header("Referer", r);
+        headers.push(("Referer", r));
     }
-    let resp = req.send().await.map_err(|e| ProtocolError::Network {
-        detail: sanitize_network_error(&e.to_string()),
-    })?;
-    let status = resp.status().as_u16();
-    let headers = resp.headers().clone();
-    let body = resp.text().await.map_err(|e| ProtocolError::Network {
-        detail: sanitize_network_error(&e.to_string()),
-    })?;
-    if AccountHttp::is_cf_challenge(status, &headers, &body) {
-        return Err(ProtocolError::CloudflareChallenge {
-            http_status: Some(status),
-            detail: String::new(),
-        });
-    }
-    Ok((status, headers, body))
+    http.send_resilient(http::Method::GET, url, &headers, None, 3)
+        .await
 }
 
 async fn follow_redirects(
@@ -912,42 +899,29 @@ async fn auth_json_request_with_date(
         OFFICIAL_AUTH_BASE
     };
 
-    let mut req = http
-        .client
-        .request(method, target)
-        .header("Accept", "application/json")
-        .header("Accept-Language", BROWSER_ACCEPT_LANG)
-        .header("User-Agent", BROWSER_AUTH_UA)
-        .header("Origin", origin)
-        .header("Referer", referer)
-        .header("Sec-Fetch-Site", "same-origin")
-        .header("Sec-Fetch-Mode", "cors")
-        .header("Sec-Fetch-Dest", "empty");
-
-    if let Some(payload) = body {
-        req = req.header("Content-Type", content_type).body(payload);
+    let mut req_headers = vec![
+        ("Accept", "application/json"),
+        ("Accept-Language", BROWSER_ACCEPT_LANG),
+        ("User-Agent", BROWSER_AUTH_UA),
+        ("Origin", origin),
+        ("Referer", referer),
+        ("Sec-Fetch-Site", "same-origin"),
+        ("Sec-Fetch-Mode", "cors"),
+        ("Sec-Fetch-Dest", "empty"),
+    ];
+    if body.is_some() {
+        req_headers.push(("Content-Type", content_type));
     }
 
-    let resp = req.send().await.map_err(|e| ProtocolError::Network {
-        detail: sanitize_network_error(&e.to_string()),
-    })?;
-    let status = resp.status().as_u16();
-    let headers = resp.headers().clone();
+    let max_retries = if method == http::Method::GET { 3 } else { 2 };
+    let (status, headers, text) = http
+        .send_resilient(method, target, &req_headers, body.as_deref(), max_retries)
+        .await?;
     let server_unix = headers
         .get("date")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| DateTime::parse_from_rfc2822(s).ok())
         .map(|dt| dt.timestamp().max(0) as u64);
-    let text = resp.text().await.map_err(|e| ProtocolError::Network {
-        detail: sanitize_network_error(&e.to_string()),
-    })?;
-
-    if AccountHttp::is_cf_challenge(status, &headers, &text) {
-        return Err(ProtocolError::CloudflareChallenge {
-            http_status: Some(status),
-            detail: String::new(),
-        });
-    }
 
     if (300..400).contains(&status) {
         if let Some(loc) = headers

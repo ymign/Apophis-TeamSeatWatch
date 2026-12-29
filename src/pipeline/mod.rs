@@ -21,7 +21,7 @@ use crate::protocol::{
         accept_workspace_invitation, grant_workspace_owner, remove_workspace_member,
         revoke_workspace_invite, send_workspace_invitation, set_workspace_member_role,
     },
-    login::{LoginPreference, login_personal, verify_cached_session},
+    login::{LoginPreference, login_personal},
     workspace::{
         DiscoveredWorkspace, WorkspaceAccess, discover_workspaces, exchange_workspace_token,
         read_workspace_members, read_workspace_snapshot,
@@ -745,7 +745,7 @@ impl PipelineEngine {
                 .await;
             self.broadcast_run(run_id);
 
-            match send_workspace_invitation(&mother_http, &access, &child.email).await {
+            match send_workspace_invitation(&mother_http, &access, &child.email, true).await {
                 Ok((http_status, existing_member_id)) => {
                     let next_step = if existing_member_id.is_some() { "joined" } else { "invited" };
                     let _ = self
@@ -1169,7 +1169,7 @@ impl PipelineEngine {
                 self.broadcast_run(run_id);
             }
 
-            let mut http = match AccountHttp::new(&lease) {
+            let http = match AccountHttp::new(&lease) {
                 Ok(h) => h,
                 Err(err) => {
                     last_err = (err.code().into(), err.to_string());
@@ -1178,76 +1178,29 @@ impl PipelineEngine {
             };
             let is_fixed_route = matches!(lease.mode.as_str(), "direct" | "local_proxy");
 
-            // 1. 优先尝试复用未过期的缓存 Session
+            // 1. 优先直接复用 SQLite 中尚未过期的母号缓存 Session（0 额外网络往返、免重复登录；仅在真正收到平台 401 时才自动重登）
             if let Ok(Some(cached)) = self.db.get_mother_session(&material.id).await {
-                match verify_cached_session(&http, &cached).await {
-                    Ok(valid) => {
-                        let _ = self.db.save_mother_session(&material.id, &valid).await;
-                        self.emit_log(
-                            Some(run_id),
-                            Some(&material.id),
-                            Some(material.email.clone()),
-                            None,
-                            None,
-                            "mother",
-                            "login",
-                            "info",
-                            Some(&proxy_tag),
-                            Some(200),
-                            Some(started.elapsed().as_millis() as i64),
-                            None,
-                            if is_fixed_route {
-                                "已复用母号有效缓存 Session，沿用当前稳定直连通道继续执行"
-                            } else {
-                                "已复用母号有效缓存 Session，保持单条 Sticky 代理进入发现空间"
-                            },
-                        )
-                        .await;
-                        return Ok((lease, http, valid));
-                    }
-                    Err(err) if err.should_rotate_proxy() && attempt < max_attempts => {
-                        let retry_hint = if is_fixed_route {
-                            "当前为固定直连通道，退避后重试（如持续遇盾建议切换 v2rayN 节点）"
-                        } else {
-                            "自动更换新 Sticky IP 重试"
-                        };
-                        self.emit_log(
-                            Some(run_id),
-                            Some(&material.id),
-                            Some(material.email.clone()),
-                            None,
-                            None,
-                            "proxy",
-                            "login",
-                            "warn",
-                            Some(&proxy_tag),
-                            err.http_status(),
-                            Some(started.elapsed().as_millis() as i64),
-                            Some(err.code()),
-                            format!(
-                                "验证母号缓存会话遇 {}，{} ({}/{})",
-                                err,
-                                retry_hint,
-                                attempt + 1,
-                                max_attempts
-                            ),
-                        )
-                        .await;
-                        last_err = (err.code().into(), err.to_string());
-                        sleep_retry_backoff(attempt, is_fixed_route).await;
-                        continue;
-                    }
-                    Err(_) => {
-                        let _ = self.db.clear_mother_session(&material.id).await;
-                        // 缓存失效后重建干净的 CookieJar，避免残留过期 Cookie 污染新一轮认证
-                        if let Ok(clean_http) = AccountHttp::new(&lease) {
-                            http = clean_http;
-                        }
-                    }
-                }
+                http.seed_session_cookies(&cached);
+                self.emit_log(
+                    Some(run_id),
+                    Some(&material.id),
+                    Some(material.email.clone()),
+                    None,
+                    None,
+                    "mother",
+                    "login",
+                    "info",
+                    Some(&proxy_tag),
+                    None,
+                    Some(started.elapsed().as_millis() as i64),
+                    None,
+                    "已直接复用数据库保存的母号有效登录会话（免重复登录）",
+                )
+                .await;
+                return Ok((lease, http, cached));
             }
 
-            // 2. 纯协议执行母号登录（母号优先密码+2FA，如遇平台二验邮箱则自动通过取件 URL 接码）
+            // 2. 无有效缓存或缓存已失效时，纯协议执行母号登录（母号优先密码+2FA，如遇平台二验邮箱则自动通过取件 URL 接码）
             match login_personal(&http, material, LoginPreference::PasswordFirstWithEmailFallback)
                 .await
             {
@@ -1270,7 +1223,7 @@ impl PipelineEngine {
                         Some(started.elapsed().as_millis() as i64),
                         None,
                         format!(
-                            "母号纯协议登录成功（方式：{}），已锁定此通道执行后续全链路",
+                            "母号纯协议登录成功（方式：{}），登录会话已加密存入数据库供后续免重登复用",
                             outcome.method_label
                         ),
                     )
@@ -1466,33 +1419,85 @@ impl PipelineEngine {
             (manageable[0].platform_id.clone(), manageable[0].name.clone())
         };
 
-        // 换取空间 Token 并读取实时成员、席位与邀请快照
-        let access = match exchange_workspace_token(http, session, &ws_id).await {
-            Ok(a) => a,
-            Err(err) => {
-                let msg = err.to_string();
-                self.emit_log(
-                    Some(run_id),
-                    Some(&material.id),
-                    Some(material.email.clone()),
-                    None,
-                    None,
-                    "mother",
-                    "discover",
-                    "error",
-                    Some(proxy_tag),
-                    err.http_status(),
-                    Some(started.elapsed().as_millis() as i64),
-                    Some(err.code()),
-                    format!("换取空间「{ws_name}」Token 失败: {msg}"),
-                )
-                .await;
-                return Err((err.code().to_string(), msg));
+        // 优先直接复用 SQLite 中尚未过期的空间操作凭据（免去一次换 Token 请求）；若遇 401 再自动刷新
+        let cached_ws_access = self
+            .db
+            .get_run_workspace_access(run_id, &ws_id)
+            .await
+            .ok()
+            .flatten();
+        let used_cached_ws_access = cached_ws_access.is_some();
+        let mut access = match cached_ws_access {
+            Some(cached) => {
+                http.seed_session_cookies(session);
+                cached
             }
+            None => match exchange_workspace_token(http, session, &ws_id).await {
+                Ok(a) => {
+                    let _ = self.db.save_run_workspace_access(run_id, &a).await;
+                    a
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.emit_log(
+                        Some(run_id),
+                        Some(&material.id),
+                        Some(material.email.clone()),
+                        None,
+                        None,
+                        "mother",
+                        "discover",
+                        "error",
+                        Some(proxy_tag),
+                        err.http_status(),
+                        Some(started.elapsed().as_millis() as i64),
+                        Some(err.code()),
+                        format!("换取空间「{ws_name}」Token 失败: {msg}"),
+                    )
+                    .await;
+                    return Err((err.code().to_string(), msg));
+                }
+            },
         };
 
         let snapshot = match read_workspace_snapshot(http, &access).await {
             Ok(s) => s,
+            Err(ProtocolError::SessionExpired) if used_cached_ws_access => {
+                // 缓存空间 Token 提前过期：清空并用缓存的母号个人会话重新换一次空间 Token（仍无需重登母号）
+                let _ = self.db.clear_run_workspace_access(run_id).await;
+                access = match exchange_workspace_token(http, session, &ws_id).await {
+                    Ok(a) => {
+                        let _ = self.db.save_run_workspace_access(run_id, &a).await;
+                        a
+                    }
+                    Err(err) => {
+                        return Err((err.code().to_string(), err.to_string()));
+                    }
+                };
+                match read_workspace_snapshot(http, &access).await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.emit_log(
+                            Some(run_id),
+                            Some(&material.id),
+                            Some(material.email.clone()),
+                            None,
+                            None,
+                            "mother",
+                            "discover",
+                            "error",
+                            Some(proxy_tag),
+                            err.http_status(),
+                            Some(started.elapsed().as_millis() as i64),
+                            Some(err.code()),
+                            format!("读取空间「{ws_name}」成员与席位快照失败: {msg}"),
+                        )
+                        .await;
+                        return Err((err.code().to_string(), msg));
+                    }
+                }
+            }
             Err(err) => {
                 let msg = err.to_string();
                 self.emit_log(
@@ -1753,49 +1758,15 @@ impl PipelineEngine {
             };
             let is_fixed_route = lease.mode == "direct";
 
-            // 1. 尝试复用子号缓存 Session 或纯协议登录
-            let mut session = None;
-            let mut used_cached_session = false;
-            if let Ok(Some(cached)) = self.db.get_child_session(child_id).await {
-                match verify_cached_session(&http, &cached).await {
-                    Ok(valid) => {
-                        let _ = self.db.save_child_session(child_id, &valid).await;
-                        session = Some(valid);
-                        used_cached_session = true;
-                    }
-                    Err(err) if err.should_rotate_proxy() && attempt < max_attempts => {
-                        self.emit_log(
-                            Some(run_id),
-                            Some(mother_id),
-                            Some(mother_email.to_string()),
-                            Some(child_id),
-                            Some(child_email.to_string()),
-                            "proxy",
-                            "accept",
-                            "warn",
-                            Some(&proxy_tag),
-                            err.http_status(),
-                            Some(started.elapsed().as_millis() as i64),
-                            Some(err.code()),
-                            format!("子号 {} 验证会话遇风控/网络异常，换新 Sticky IP 重试 ({}/{max_attempts})", child_email, attempt + 1),
-                        )
-                        .await;
-                        last_err = (err.code().into(), err.to_string());
-                        sleep_retry_backoff(attempt, is_fixed_route).await;
-                        continue;
-                    }
-                    Err(_) => {
-                        let _ = self.db.clear_child_session(child_id).await;
-                        // 缓存失效后重建干净 CookieJar，避免残留过期会话 Cookie 干扰 OAuth
-                        if let Ok(clean_http) = AccountHttp::new(&lease) {
-                            http = clean_http;
-                        }
-                    }
-                }
+            // 1. 优先直接复用 SQLite 中尚未过期的子号登录会话（0 额外验证请求，仅当接受邀请收到 401 时自动清缓存重登）
+            let cached_session = self.db.get_child_session(child_id).await.ok().flatten();
+            let used_cached_session = cached_session.is_some();
+            if let Some(ref s) = cached_session {
+                http.seed_session_cookies(s);
             }
 
-            let mut login_method = String::from("复用缓存会话");
-            let personal_session = match session {
+            let mut login_method = String::from("复用数据库缓存会话");
+            let personal_session = match cached_session {
                 Some(s) => s,
                 None => match login_personal(&http, &material, LoginPreference::EmailOtpFirst).await {
                     Ok(outcome) => {
@@ -2166,12 +2137,25 @@ impl PipelineEngine {
         let material = self.db.get_mother_material(&run.mother_id).await?;
         let started = Instant::now();
 
-        let (lease, http, access) = self
-            .acquire_workspace_access_for_admin_action(run_id, &material, &ws_id, &settings)
+        let (mut lease, mut http, mut access, used_cached_ws) = self
+            .acquire_workspace_access_for_admin_action(run_id, &material, &ws_id, &settings, false)
             .await?;
-        let proxy_tag = lease.display_tag.clone();
+        let mut proxy_tag = lease.display_tag.clone();
 
-        let remove_res = remove_workspace_member(&http, &access, member_id, &target_email).await;
+        let mut remove_res = remove_workspace_member(&http, &access, member_id, &target_email).await;
+        if matches!(remove_res, Err(ProtocolError::SessionExpired)) && used_cached_ws {
+            // 缓存空间 Token / 会话刚过期：自动清理并重换（必要时自动重登母号）后无感重试一次
+            drop(lease);
+            let _ = self.db.clear_run_workspace_access(run_id).await;
+            let (fresh_lease, fresh_http, fresh_access, _) = self
+                .acquire_workspace_access_for_admin_action(run_id, &material, &ws_id, &settings, true)
+                .await?;
+            lease = fresh_lease;
+            http = fresh_http;
+            access = fresh_access;
+            proxy_tag = lease.display_tag.clone();
+            remove_res = remove_workspace_member(&http, &access, member_id, &target_email).await;
+        }
         match remove_res {
             Ok(http_status) => {
                 let _ = self
@@ -2289,14 +2273,29 @@ impl PipelineEngine {
         let material = self.db.get_mother_material(&run.mother_id).await?;
         let started = Instant::now();
 
-        let (lease, http, access) = self
-            .acquire_workspace_access_for_admin_action(run_id, &material, &ws_id, &settings)
+        let (mut lease, mut http, mut access, used_cached_ws) = self
+            .acquire_workspace_access_for_admin_action(run_id, &material, &ws_id, &settings, false)
             .await?;
-        let proxy_tag = lease.display_tag.clone();
+        let mut proxy_tag = lease.display_tag.clone();
 
-        match set_workspace_member_role(&http, &access, member_id, &target_email, normalized_role)
-            .await
-        {
+        let mut role_res =
+            set_workspace_member_role(&http, &access, member_id, &target_email, normalized_role)
+                .await;
+        if matches!(role_res, Err(ProtocolError::SessionExpired)) && used_cached_ws {
+            drop(lease);
+            let _ = self.db.clear_run_workspace_access(run_id).await;
+            let (fresh_lease, fresh_http, fresh_access, _) = self
+                .acquire_workspace_access_for_admin_action(run_id, &material, &ws_id, &settings, true)
+                .await?;
+            lease = fresh_lease;
+            http = fresh_http;
+            access = fresh_access;
+            proxy_tag = lease.display_tag.clone();
+            role_res =
+                set_workspace_member_role(&http, &access, member_id, &target_email, normalized_role)
+                    .await;
+        }
+        match role_res {
             Ok(http_status) => {
                 if !target_email.is_empty() {
                     let _ = self
@@ -2399,12 +2398,25 @@ impl PipelineEngine {
         let material = self.db.get_mother_material(&run.mother_id).await?;
         let started = Instant::now();
 
-        let (lease, http, access) = self
-            .acquire_workspace_access_for_admin_action(run_id, &material, &ws_id, &settings)
+        let (mut lease, mut http, mut access, used_cached_ws) = self
+            .acquire_workspace_access_for_admin_action(run_id, &material, &ws_id, &settings, false)
             .await?;
-        let proxy_tag = lease.display_tag.clone();
+        let mut proxy_tag = lease.display_tag.clone();
 
-        match revoke_workspace_invite(&http, &access, &target_email).await {
+        let mut revoke_res = revoke_workspace_invite(&http, &access, &target_email).await;
+        if matches!(revoke_res, Err(ProtocolError::SessionExpired)) && used_cached_ws {
+            drop(lease);
+            let _ = self.db.clear_run_workspace_access(run_id).await;
+            let (fresh_lease, fresh_http, fresh_access, _) = self
+                .acquire_workspace_access_for_admin_action(run_id, &material, &ws_id, &settings, true)
+                .await?;
+            lease = fresh_lease;
+            http = fresh_http;
+            access = fresh_access;
+            proxy_tag = lease.display_tag.clone();
+            revoke_res = revoke_workspace_invite(&http, &access, &target_email).await;
+        }
+        match revoke_res {
             Ok(http_status) => {
                 let _ = self
                     .db
@@ -2500,21 +2512,34 @@ impl PipelineEngine {
         self.sync_mother_aggregate_status(&run.mother_id).await;
     }
 
-    /// 为单次管理写操作（移除成员 / 撤回暂缓邀请）获取母号单条 Sticky 代理与空间 Token（缓存失效时自动清缓存重登）。
+    /// 为单次管理写操作（移除成员 / 修改角色 / 撤回暂缓邀请）获取母号单条通道与空间 Token：
+    /// - 优先直接复用 SQLite 中尚未过期的空间 Token 与母号会话（0 额外登录/换 Token 请求）；
+    /// - 当 `force_refresh = true` 或换 Token 收到 HTTP 401 时，自动刷新空间 Token（必要时自动重登母号并落库）。
     async fn acquire_workspace_access_for_admin_action(
         &self,
         run_id: &str,
         material: &AccountMaterial,
         ws_id: &str,
         settings: &AppSettings,
-    ) -> AppResult<(StickyLease, AccountHttp, WorkspaceAccess)> {
+        force_refresh: bool,
+    ) -> AppResult<(StickyLease, AccountHttp, WorkspaceAccess, bool)> {
         let (lease, http, session) = self
             .acquire_mother_authenticated_session(run_id, material, settings, false)
             .await
             .map_err(|(_code, msg)| AppError::bad_request("mother_login_failed", msg))?;
 
+        if !force_refresh {
+            if let Ok(Some(cached_ws)) = self.db.get_run_workspace_access(run_id, ws_id).await {
+                http.seed_session_cookies(&session);
+                return Ok((lease, http, cached_ws, true));
+            }
+        }
+
         match exchange_workspace_token(&http, &session, ws_id).await {
-            Ok(access) => Ok((lease, http, access)),
+            Ok(access) => {
+                let _ = self.db.save_run_workspace_access(run_id, &access).await;
+                Ok((lease, http, access, false))
+            }
             Err(ProtocolError::SessionExpired) => {
                 let _ = self.db.clear_mother_session(&material.id).await;
                 drop(lease);
@@ -2525,7 +2550,8 @@ impl PipelineEngine {
                 let access = exchange_workspace_token(&fresh_http, &fresh_session, ws_id)
                     .await
                     .map_err(|e| AppError::bad_request(e.code(), e.to_string()))?;
-                Ok((fresh_lease, fresh_http, access))
+                let _ = self.db.save_run_workspace_access(run_id, &access).await;
+                Ok((fresh_lease, fresh_http, access, false))
             }
             Err(err) => Err(AppError::bad_request(err.code(), err.to_string())),
         }
