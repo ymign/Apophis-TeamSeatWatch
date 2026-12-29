@@ -25,6 +25,7 @@ import {
   copyToClipboard,
   formatDateOnly,
   formatWorkspaceRole,
+  fuzzyMatchAny,
   RUN_STATUS_META,
   workspaceRemainingSeats,
   type MotherComputedMeta,
@@ -144,6 +145,9 @@ export function MothersPage({
   const [notice, setNotice] = useState<{ tone: 'teal' | 'red' | 'blue'; text: string } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [confirmDiscoverIds, setConfirmDiscoverIds] = useState<string[] | null>(null);
+  const [editingRemarkId, setEditingRemarkId] = useState<string | null>(null);
+  const [remarkDraft, setRemarkDraft] = useState('');
+  const [savingRemarkId, setSavingRemarkId] = useState<string | null>(null);
 
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
@@ -236,9 +240,12 @@ export function MothersPage({
       if (filterSession === 'need_login' && item.hasValidSession) return false;
 
       if (q) {
-        const hitEmail = item.email.toLowerCase().includes(q);
-        const hitWs = (item.workspaces ?? []).some((w) => w.name.toLowerCase().includes(q));
-        if (!hitEmail && !hitWs) return false;
+        const hit = fuzzyMatchAny(q, [
+          item.remark,
+          item.email,
+          ...(item.workspaces ?? []).map((w) => w.name),
+        ]);
+        if (!hit) return false;
       }
       return true;
     });
@@ -359,6 +366,29 @@ export function MothersPage({
     const ok = await copyToClipboard(list.join('\n'));
     if (ok) {
       setNotice({ tone: 'teal', text: `已复制 ${list.length} 个母号邮箱到剪贴板` });
+    }
+  }
+
+  async function handleSaveRemark(mother: MotherAccountView) {
+    const nextVal = remarkDraft.trim();
+    if (nextVal === (mother.remark ?? '').trim()) {
+      setEditingRemarkId(null);
+      return;
+    }
+    setSavingRemarkId(mother.id);
+    setNotice(null);
+    try {
+      await api.updateMother(mother.id, { remark: nextVal });
+      setEditingRemarkId(null);
+      setNotice({
+        tone: 'teal',
+        text: nextVal ? `已更新母号备注为「${nextVal}」` : `已清空 ${mother.email} 的备注名称`,
+      });
+      onReload();
+    } catch (err) {
+      setNotice({ tone: 'red', text: err instanceof Error ? err.message : '保存备注失败' });
+    } finally {
+      setSavingRemarkId(null);
     }
   }
 
@@ -507,10 +537,23 @@ export function MothersPage({
         <Group justify="space-between" align="center" wrap="wrap" gap="sm">
           <Group gap={8} wrap="wrap">
             <TextInput
-              placeholder="搜索母号邮箱或空间名称..."
+              placeholder="模糊搜索备注名称 / 母号邮箱 / 空间名称..."
               size="xs"
-              w={240}
+              w={300}
               leftSection={<Icon name="search" size={13} />}
+              rightSection={
+                search ? (
+                  <ActionIcon
+                    size="xs"
+                    variant="subtle"
+                    color="gray"
+                    aria-label="清空搜索"
+                    onClick={() => setSearch('')}
+                  >
+                    <Icon name="x" size={12} />
+                  </ActionIcon>
+                ) : null
+              }
               value={search}
               onChange={(e) => setSearch(e.currentTarget.value)}
             />
@@ -642,24 +685,25 @@ export function MothersPage({
       <div className="tsw-table-card">
         <div className="tsw-table-scroll">
           {pageItems.length > 0 ? (
-            <Table highlightOnHover verticalSpacing={8} horizontalSpacing={10} miw={960}>
+            <Table className="tsw-centered-table" highlightOnHover verticalSpacing={9} horizontalSpacing={12}>
               <Table.Thead>
                 <Table.Tr>
-                  <Table.Th w={36}>
-                    <Checkbox
-                      checked={pageAllSelected}
-                      indeterminate={pageSomeSelected}
-                      onChange={togglePageAll}
-                      aria-label="全选当前页母号"
-                    />
+                  <Table.Th w={44}>
+                    <Group justify="center">
+                      <Checkbox
+                        checked={pageAllSelected}
+                        indeterminate={pageSomeSelected}
+                        onChange={togglePageAll}
+                        aria-label="全选当前页母号"
+                      />
+                    </Group>
                   </Table.Th>
-                  <Table.Th w={236}>母号邮箱 / 凭据</Table.Th>
-                  <Table.Th w={224}>空间状态</Table.Th>
-                  <Table.Th w={204}>成员 / 可用 / 暂缓席位</Table.Th>
-                  <Table.Th w={128}>当前状态</Table.Th>
-                  <Table.Th w={232} ta="right">
-                    操作
-                  </Table.Th>
+                  <Table.Th>备注名称</Table.Th>
+                  <Table.Th>母号邮箱 / 凭据</Table.Th>
+                  <Table.Th>空间状态</Table.Th>
+                  <Table.Th>成员 / 可用 / 暂缓席位</Table.Th>
+                  <Table.Th>当前状态</Table.Th>
+                  <Table.Th>操作</Table.Th>
                 </Table.Tr>
               </Table.Thead>
               <Table.Tbody>
@@ -669,26 +713,103 @@ export function MothersPage({
                     colorVar: 'var(--tsw-muted)',
                     badgeColor: 'gray',
                   };
+                  const isEditingRemark = editingRemarkId === m.id;
+                  const isSavingRemark = savingRemarkId === m.id;
 
                   return (
                     <Table.Tr key={m.id}>
                       <Table.Td>
-                        <Checkbox
-                          checked={selected.has(m.id)}
-                          onChange={() => {
-                            setSelected((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(m.id)) next.delete(m.id);
-                              else next.add(m.id);
-                              return next;
-                            });
-                          }}
-                          aria-label={`选择 ${m.email}`}
-                        />
+                        <Group justify="center">
+                          <Checkbox
+                            checked={selected.has(m.id)}
+                            onChange={() => {
+                              setSelected((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(m.id)) next.delete(m.id);
+                                else next.add(m.id);
+                                return next;
+                              });
+                            }}
+                            aria-label={`选择 ${m.email}`}
+                          />
+                        </Group>
                       </Table.Td>
 
                       <Table.Td>
-                        <Stack gap={3}>
+                        {isEditingRemark ? (
+                          <div className="tsw-remark-editor">
+                            <TextInput
+                              size="xs"
+                              w={148}
+                              maxLength={120}
+                              autoFocus
+                              placeholder="输入备注名称..."
+                              disabled={isSavingRemark}
+                              value={remarkDraft}
+                              onChange={(e) => setRemarkDraft(e.currentTarget.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleSaveRemark(m);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setEditingRemarkId(null);
+                                }
+                              }}
+                            />
+                            <ActionIcon
+                              size="sm"
+                              variant="light"
+                              color="teal"
+                              loading={isSavingRemark}
+                              aria-label="保存备注"
+                              onClick={() => void handleSaveRemark(m)}
+                            >
+                              <Icon name="check" size={12} />
+                            </ActionIcon>
+                            <ActionIcon
+                              size="sm"
+                              variant="subtle"
+                              color="gray"
+                              disabled={isSavingRemark}
+                              aria-label="取消编辑备注"
+                              onClick={() => setEditingRemarkId(null)}
+                            >
+                              <Icon name="x" size={12} />
+                            </ActionIcon>
+                          </div>
+                        ) : m.remark ? (
+                          <Tooltip label="点击修改备注名称" withArrow openDelay={220}>
+                            <button
+                              type="button"
+                              className="tsw-remark-pill"
+                              onClick={() => {
+                                setEditingRemarkId(m.id);
+                                setRemarkDraft(m.remark);
+                              }}
+                            >
+                              <span>{m.remark}</span>
+                              <span className="tsw-remark-edit-icon">
+                                <Icon name="edit" size={11} />
+                              </span>
+                            </button>
+                          </Tooltip>
+                        ) : (
+                          <button
+                            type="button"
+                            className="tsw-remark-empty-btn"
+                            onClick={() => {
+                              setEditingRemarkId(m.id);
+                              setRemarkDraft('');
+                            }}
+                          >
+                            <span>+ 添加备注</span>
+                          </button>
+                        )}
+                      </Table.Td>
+
+                      <Table.Td>
+                        <Stack gap={4} align="center">
                           <button
                             type="button"
                             className="tsw-email-copy-btn"
@@ -702,10 +823,10 @@ export function MothersPage({
                               });
                             }}
                           >
-                            <span className="tsw-mono-ellipsis">{m.email}</span>
+                            <span className="tsw-email-full">{m.email}</span>
                             <Icon name={copiedId === m.id ? 'check' : 'copy'} size={12} />
                           </button>
-                          <Group gap={5} wrap="wrap">
+                          <Group gap={5} justify="center" wrap="nowrap">
                             <Badge size="xs" variant="light" color={m.hasTotp ? 'teal' : 'gray'}>
                               {m.hasTotp ? '2FA' : '无2FA'}
                             </Badge>
@@ -747,27 +868,29 @@ export function MothersPage({
                                     <span className="tsw-ws-name" title={ws.name}>
                                       {ws.name}
                                     </span>
-                                    <Badge
-                                      size="xs"
-                                      variant="light"
-                                      color={roleInfo.badgeColor}
-                                    >
-                                      {roleInfo.label}
-                                    </Badge>
-                                    {ws.subscriptionActive != null ? (
+                                    <Group gap={4} justify="center" wrap="nowrap">
                                       <Badge
                                         size="xs"
                                         variant="light"
-                                        color={ws.subscriptionActive ? 'teal' : 'red'}
+                                        color={roleInfo.badgeColor}
                                       >
-                                        {ws.subscriptionActive ? '正常' : '异常'}
+                                        {roleInfo.label}
                                       </Badge>
-                                    ) : null}
-                                    {ws.activeUntil ? (
-                                      <Text size="xs" c="dimmed" ff="monospace">
-                                        至 {formatDateOnly(ws.activeUntil)}
-                                      </Text>
-                                    ) : null}
+                                      {ws.subscriptionActive != null ? (
+                                        <Badge
+                                          size="xs"
+                                          variant="light"
+                                          color={ws.subscriptionActive ? 'teal' : 'red'}
+                                        >
+                                          {ws.subscriptionActive ? '正常' : '异常'}
+                                        </Badge>
+                                      ) : null}
+                                      {ws.activeUntil ? (
+                                        <Text size="xs" c="dimmed" ff="monospace">
+                                          至 {formatDateOnly(ws.activeUntil)}
+                                        </Text>
+                                      ) : null}
+                                    </Group>
                                   </button>
                                 </Tooltip>
                               );
@@ -786,7 +909,7 @@ export function MothersPage({
 
                       <Table.Td>
                         {m.workspaces && m.workspaces.length > 0 ? (
-                          <Stack gap={4}>
+                          <Stack gap={4} align="center">
                             {m.workspaces.map((ws) => {
                               const rem = workspaceRemainingSeats(ws);
                               const pending = ws.pendingInvitesCount ?? 0;
@@ -828,7 +951,7 @@ export function MothersPage({
                       </Table.Td>
 
                       <Table.Td>
-                        <Stack gap={2}>
+                        <Stack gap={2} align="center">
                           <span className="tsw-status-dot" style={{ color: st.colorVar }}>
                             {st.label}
                           </span>
@@ -838,7 +961,7 @@ export function MothersPage({
                                 size="xs"
                                 c={m.status === 'failed' ? 'red' : 'dimmed'}
                                 lineClamp={1}
-                                style={{ maxWidth: 132 }}
+                                style={{ maxWidth: 160 }}
                               >
                                 {m.lastErrorMsg}
                               </Text>
@@ -852,7 +975,7 @@ export function MothersPage({
                       </Table.Td>
 
                       <Table.Td>
-                        <Group gap={4} justify="flex-end" wrap="nowrap">
+                        <Group gap={4} justify="center" wrap="nowrap">
                           {m.workspaces && m.workspaces.length > 0 ? (
                             <>
                               <Tooltip label="查看空间状态、其他席位账号、移除成员或撤回暂缓邀请">
@@ -917,6 +1040,7 @@ export function MothersPage({
                                 kind: 'mother',
                                 id: m.id,
                                 email: m.email,
+                                remark: m.remark,
                                 hasTotp: m.hasTotp,
                                 hasPickupUrl: m.hasPickupUrl,
                               })

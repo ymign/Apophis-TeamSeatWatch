@@ -342,142 +342,142 @@ function WorkspaceSnapshotCard({
         snap && (snap.members.length > 0 || pendingInvites.length > 0) ? (
           <Stack gap={10}>
             {snap.members.length > 0 ? (
-              <Table verticalSpacing={7} horizontalSpacing={10} highlightOnHover>
-                <Table.Thead>
-                  <Table.Tr>
-                    <Table.Th>成员邮箱</Table.Th>
-                    <Table.Th w={112}>身份归属</Table.Th>
-                    <Table.Th w={112}>当前角色</Table.Th>
-                    <Table.Th w={118}>席位 / 状态</Table.Th>
-                    <Table.Th w={184} ta="right">
-                      权限与操作
-                    </Table.Th>
-                  </Table.Tr>
-                </Table.Thead>
-                <Table.Tbody>
-                  {snap.members.map((mem, idx) => {
-                    const emailLc = mem.email.toLowerCase();
-                    const isMother = emailLc === mother.email.toLowerCase();
-                    const isOurChild = ourChildEmails.has(emailLc);
-                    const isRemoving = actingKey === `rm-${mem.email}`;
-                    const isChangingRole = actingKey === `role-${mem.email}`;
-                    const canManage =
-                      !isMother && mem.status === 'listed' && run.motherRole === 'owner' && !runIsActive;
-                    const roleMeta = formatWorkspaceRole(mem.role);
+              <div style={{ overflowX: 'auto' }}>
+                <Table className="tsw-centered-table" verticalSpacing={8} horizontalSpacing={12} highlightOnHover>
+                  <Table.Thead>
+                    <Table.Tr>
+                      <Table.Th>成员邮箱</Table.Th>
+                      <Table.Th>身份归属</Table.Th>
+                      <Table.Th>当前角色</Table.Th>
+                      <Table.Th>席位 / 状态</Table.Th>
+                      <Table.Th>权限与操作</Table.Th>
+                    </Table.Tr>
+                  </Table.Thead>
+                  <Table.Tbody>
+                    {snap.members.map((mem, idx) => {
+                      const emailLc = mem.email.toLowerCase();
+                      const isMother = emailLc === mother.email.toLowerCase();
+                      const isOurChild = ourChildEmails.has(emailLc);
+                      const isRemoving = actingKey === `rm-${mem.email}`;
+                      const isChangingRole = actingKey === `role-${mem.email}`;
+                      const canManage =
+                        !isMother && mem.status === 'listed' && run.motherRole === 'owner' && !runIsActive;
+                      const roleMeta = formatWorkspaceRole(mem.role);
 
-                    return (
-                      <Table.Tr key={`${mem.memberId || mem.email}-${idx}`}>
-                        <Table.Td>
-                          <button
-                            type="button"
-                            className="tsw-email-copy-btn"
-                            title={`点击复制 ${mem.email}`}
-                            onClick={() => void copyVal(`mem-${idx}`, mem.email)}
-                          >
-                            <span className="tsw-mono-ellipsis">{mem.email}</span>
-                            <Icon name={copiedKey === `mem-${idx}` ? 'check' : 'copy'} size={12} />
-                          </button>
-                        </Table.Td>
-                        <Table.Td>
-                          <Badge
-                            size="xs"
-                            variant="light"
-                            color={isMother ? 'blue' : isOurChild ? 'teal' : 'gray'}
-                          >
-                            {isMother ? '当前母号' : isOurChild ? '我方邀请子号' : '其他席位账号'}
-                          </Badge>
-                        </Table.Td>
-                        <Table.Td>
-                          <Badge
-                            size="xs"
-                            variant={mem.role === 'owner' ? 'filled' : 'light'}
-                            color={roleMeta.badgeColor}
-                          >
-                            {roleMeta.label}
-                          </Badge>
-                        </Table.Td>
-                        <Table.Td>
-                          <Group gap={6} wrap="nowrap">
-                            <Text size="xs" c="dimmed" ff="monospace">
-                              {mem.seatType}
-                            </Text>
-                            <Text size="xs" c={mem.status === 'listed' ? 'teal' : 'dimmed'}>
-                              {mem.status === 'listed' ? '在籍' : mem.status}
-                            </Text>
-                          </Group>
-                        </Table.Td>
-                        <Table.Td ta="right">
-                          {isMother ? (
-                            <Text size="xs" c="dimmed">
-                              母号本人（不可变更）
-                            </Text>
-                          ) : (
-                            <Group gap={6} justify="flex-end" wrap="nowrap">
-                              <Menu shadow="md" width={276} position="bottom-end" zIndex={340}>
-                                <Menu.Target>
-                                  <Button
-                                    size="compact-xs"
-                                    variant={mem.role === 'member' ? 'default' : 'light'}
-                                    color={roleMeta.badgeColor}
-                                    disabled={!canManage || (actingKey !== null && !isChangingRole)}
-                                    loading={isChangingRole}
-                                    rightSection={<Icon name="chevron-down" size={11} />}
-                                    title={`当前为「${roleMeta.fullLabel}」，点击可切换为所有者 / 管理员 / 普通成员`}
-                                  >
-                                    {roleMeta.label}
-                                  </Button>
-                                </Menu.Target>
-                                <Menu.Dropdown>
-                                  <Menu.Label>
-                                    切换空间角色（当前：{roleMeta.fullLabel}）
-                                  </Menu.Label>
-                                  {ROLE_OPTIONS.map((opt) => {
-                                    const isCurrent = mem.role === opt.value;
-                                    return (
-                                      <Menu.Item
-                                        key={opt.value}
-                                        onClick={() => void handleChangeRole(mem, opt.value)}
-                                        rightSection={
-                                          isCurrent ? (
-                                            <Badge size="xs" variant="light" color={opt.color}>
-                                              当前
-                                            </Badge>
-                                          ) : null
-                                        }
-                                      >
-                                        <div>
-                                          <Text size="xs" fw={isCurrent ? 700 : 500} lh={1.35}>
-                                            {opt.label}
-                                          </Text>
-                                          <Text size="11px" c="dimmed" lh={1.3}>
-                                            {opt.desc}
-                                          </Text>
-                                        </div>
-                                      </Menu.Item>
-                                    );
-                                  })}
-                                </Menu.Dropdown>
-                              </Menu>
-                              <Button
-                                size="compact-xs"
-                                variant="subtle"
-                                color="red"
-                                disabled={!canManage || (actingKey !== null && !isRemoving)}
-                                loading={isRemoving}
-                                onClick={() =>
-                                  setConfirmAction({ kind: 'remove_member', member: mem })
-                                }
-                              >
-                                移除
-                              </Button>
+                      return (
+                        <Table.Tr key={`${mem.memberId || mem.email}-${idx}`}>
+                          <Table.Td>
+                            <button
+                              type="button"
+                              className="tsw-email-copy-btn"
+                              title={`点击复制 ${mem.email}`}
+                              onClick={() => void copyVal(`mem-${idx}`, mem.email)}
+                            >
+                              <span className="tsw-email-full">{mem.email}</span>
+                              <Icon name={copiedKey === `mem-${idx}` ? 'check' : 'copy'} size={12} />
+                            </button>
+                          </Table.Td>
+                          <Table.Td>
+                            <Badge
+                              size="xs"
+                              variant="light"
+                              color={isMother ? 'blue' : isOurChild ? 'teal' : 'gray'}
+                            >
+                              {isMother ? '当前母号' : isOurChild ? '我方邀请子号' : '其他席位账号'}
+                            </Badge>
+                          </Table.Td>
+                          <Table.Td>
+                            <Badge
+                              size="xs"
+                              variant={mem.role === 'owner' ? 'filled' : 'light'}
+                              color={roleMeta.badgeColor}
+                            >
+                              {roleMeta.label}
+                            </Badge>
+                          </Table.Td>
+                          <Table.Td>
+                            <Group gap={6} justify="center" wrap="nowrap">
+                              <Text size="xs" c="dimmed" ff="monospace">
+                                {mem.seatType}
+                              </Text>
+                              <Text size="xs" c={mem.status === 'listed' ? 'teal' : 'dimmed'}>
+                                {mem.status === 'listed' ? '在籍' : mem.status}
+                              </Text>
                             </Group>
-                          )}
-                        </Table.Td>
-                      </Table.Tr>
-                    );
-                  })}
-                </Table.Tbody>
-              </Table>
+                          </Table.Td>
+                          <Table.Td>
+                            {isMother ? (
+                              <Text size="xs" c="dimmed">
+                                母号本人（不可变更）
+                              </Text>
+                            ) : (
+                              <Group gap={6} justify="center" wrap="nowrap">
+                                <Menu shadow="md" width={276} position="bottom-end" zIndex={340}>
+                                  <Menu.Target>
+                                    <Button
+                                      size="compact-xs"
+                                      variant={mem.role === 'member' ? 'default' : 'light'}
+                                      color={roleMeta.badgeColor}
+                                      disabled={!canManage || (actingKey !== null && !isChangingRole)}
+                                      loading={isChangingRole}
+                                      rightSection={<Icon name="chevron-down" size={11} />}
+                                      title={`当前为「${roleMeta.fullLabel}」，点击可切换为所有者 / 管理员 / 普通成员`}
+                                    >
+                                      {roleMeta.label}
+                                    </Button>
+                                  </Menu.Target>
+                                  <Menu.Dropdown>
+                                    <Menu.Label>
+                                      切换空间角色（当前：{roleMeta.fullLabel}）
+                                    </Menu.Label>
+                                    {ROLE_OPTIONS.map((opt) => {
+                                      const isCurrent = mem.role === opt.value;
+                                      return (
+                                        <Menu.Item
+                                          key={opt.value}
+                                          onClick={() => void handleChangeRole(mem, opt.value)}
+                                          rightSection={
+                                            isCurrent ? (
+                                              <Badge size="xs" variant="light" color={opt.color}>
+                                                当前
+                                              </Badge>
+                                            ) : null
+                                          }
+                                        >
+                                          <div>
+                                            <Text size="xs" fw={isCurrent ? 700 : 500} lh={1.35}>
+                                              {opt.label}
+                                            </Text>
+                                            <Text size="11px" c="dimmed" lh={1.3}>
+                                              {opt.desc}
+                                            </Text>
+                                          </div>
+                                        </Menu.Item>
+                                      );
+                                    })}
+                                  </Menu.Dropdown>
+                                </Menu>
+                                <Button
+                                  size="compact-xs"
+                                  variant="subtle"
+                                  color="red"
+                                  disabled={!canManage || (actingKey !== null && !isRemoving)}
+                                  loading={isRemoving}
+                                  onClick={() =>
+                                    setConfirmAction({ kind: 'remove_member', member: mem })
+                                  }
+                                >
+                                  移除
+                                </Button>
+                              </Group>
+                            )}
+                          </Table.Td>
+                        </Table.Tr>
+                      );
+                    })}
+                  </Table.Tbody>
+                </Table>
+              </div>
             ) : null}
 
             {pendingInvites.length > 0 ? (
@@ -650,7 +650,12 @@ export function MotherDetailModal({
             <Icon name="mothers" size={16} />
           </span>
           <div>
-            <Group gap={8}>
+            <Group gap={8} wrap="wrap">
+              {mother.remark ? (
+                <Badge size="sm" variant="light" color="indigo">
+                  {mother.remark}
+                </Badge>
+              ) : null}
               <Text fw={700} size="sm" ff="monospace">
                 {mother.email}
               </Text>
@@ -714,6 +719,7 @@ export function MotherDetailModal({
                   kind: 'mother',
                   id: mother.id,
                   email: mother.email,
+                  remark: mother.remark,
                   hasTotp: mother.hasTotp,
                   hasPickupUrl: mother.hasPickupUrl,
                 })

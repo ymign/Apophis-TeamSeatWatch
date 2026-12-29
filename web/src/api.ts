@@ -205,6 +205,7 @@ export const api = {
       clearTotp?: boolean | undefined;
       pickupUrl?: string | undefined;
       clearPickupUrl?: boolean | undefined;
+      remark?: string | undefined;
     },
   ) =>
     request<{ ok: boolean }>(`/mothers/${encodeURIComponent(id)}`, {

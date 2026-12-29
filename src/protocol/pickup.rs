@@ -59,6 +59,7 @@ pub struct PickupSession {
 }
 
 impl PickupSession {
+    #[allow(dead_code)]
     pub fn new(account_email: &str, raw_pickup_url: &str) -> Result<Self, ProtocolError> {
         Self::new_with_proxy(account_email, raw_pickup_url, None)
     }

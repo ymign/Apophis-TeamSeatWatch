@@ -140,9 +140,16 @@ export function InviteChildrenModal({
             <Text fw={700} size="sm">
               导入子号并邀请设 Owner
             </Text>
-            <Text size="xs" c="dimmed" ff="monospace">
-              目标母号：{mother?.email ?? '—'}
-            </Text>
+            <Group gap={6} wrap="wrap">
+              <Text size="xs" c="dimmed" ff="monospace">
+                目标母号：{mother?.email ?? '—'}
+              </Text>
+              {mother?.remark ? (
+                <Badge size="xs" variant="light" color="indigo">
+                  {mother.remark}
+                </Badge>
+              ) : null}
+            </Group>
           </div>
         </Group>
       }

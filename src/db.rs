@@ -304,6 +304,14 @@ impl Database {
                 .await
                 .map_err(|e| format!("迁移 {table}.has_pickup_url 列失败: {e}"))?;
             }
+            if table == "mother_accounts"
+                && !cols.iter().any(|r| r.get::<String, _>("name") == "remark")
+            {
+                sqlx::query("ALTER TABLE mother_accounts ADD COLUMN remark TEXT NOT NULL DEFAULT ''")
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|e| format!("迁移 mother_accounts.remark 列失败: {e}"))?;
+            }
         }
 
         Ok(())
@@ -642,7 +650,7 @@ impl Database {
         let rows = sqlx::query(
             r#"
             SELECT
-                m.id, m.email, m.has_totp, m.has_pickup_url, m.session_expires_at, m.status, m.current_step,
+                m.id, m.email, m.remark, m.has_totp, m.has_pickup_url, m.session_expires_at, m.status, m.current_step,
                 m.last_error_code, m.last_error_msg, m.created_at, m.updated_at,
                 (SELECT COUNT(*) FROM workspace_runs r WHERE r.mother_id = m.id AND r.platform_workspace_id IS NOT NULL) AS workspace_count,
                 (SELECT COUNT(*) FROM workspace_run_children c JOIN workspace_runs r ON r.id = c.run_id WHERE r.mother_id = m.id AND c.step = 'owner' AND c.status = 'succeeded') AS owner_children_count
@@ -723,13 +731,15 @@ impl Database {
         for row in rows {
             let id: String = row.get("id");
             let email: String = row.get("email");
+            let remark: String = row.get("remark");
             let status: String = row.get("status");
             let workspaces = ws_by_mother.remove(&id).unwrap_or_default();
             if let Some(ref q) = search_lc {
                 let hit_ws = workspaces
                     .iter()
                     .any(|w| w.name.to_ascii_lowercase().contains(q));
-                if !email.contains(q) && !hit_ws {
+                let hit_remark = remark.to_lowercase().contains(q);
+                if !email.contains(q) && !hit_ws && !hit_remark {
                     continue;
                 }
             }
@@ -747,6 +757,7 @@ impl Database {
             list.push(MotherAccountView {
                 id,
                 email,
+                remark,
                 has_totp: row.get::<i64, _>("has_totp") != 0,
                 has_pickup_url: row.get::<i64, _>("has_pickup_url") != 0,
                 has_valid_session,
@@ -953,6 +964,16 @@ impl Database {
                 .execute(&self.pool)
                 .await?;
             }
+        }
+
+        if let Some(raw_remark) = req.remark.as_deref() {
+            let trimmed: String = raw_remark.trim().chars().take(120).collect();
+            sqlx::query("UPDATE mother_accounts SET remark = ?, updated_at = ? WHERE id = ?")
+                .bind(&trimmed)
+                .bind(&now)
+                .bind(mother_id)
+                .execute(&self.pool)
+                .await?;
         }
 
         Ok(())
@@ -4074,5 +4095,48 @@ mod tests {
             .await
             .unwrap();
         assert!(exported.contains(pickup));
+    }
+
+    #[tokio::test]
+    async fn mother_remark_updates_without_clearing_session_and_supports_search() {
+        let vault = Vault::from_bytes([31u8; 32]);
+        let db = Database::connect_memory(vault).await;
+
+        let imp = db
+            .import_mothers("alpha-mother@example.com----Secret123!----JBSWY3DPEHPK3PXP")
+            .await
+            .unwrap();
+        let id = &imp.imported_ids[0];
+
+        let sess = StoredPersonalSession {
+            access_token: "tok-live".into(),
+            device_id: "dev-1".into(),
+            cookies: vec![],
+            expires_at: (Utc::now() + chrono::Duration::hours(2)).to_rfc3339(),
+            session_expires_at: None,
+        };
+        db.save_mother_session(id, &sess).await.unwrap();
+
+        db.update_mother_material(
+            id,
+            UpdateAccountMaterialRequest {
+                password: None,
+                totp_secret: None,
+                clear_totp: false,
+                pickup_url: None,
+                clear_pickup_url: false,
+                remark: Some("  美区一号主力车  ".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let matched = db.list_mothers(Some("主力车"), None).await.unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].remark, "美区一号主力车");
+        assert!(
+            matched[0].has_valid_session,
+            "updating remark alone must preserve cached session"
+        );
     }
 }

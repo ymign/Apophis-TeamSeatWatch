@@ -6,6 +6,7 @@ export interface EditMaterialTarget {
   kind: 'mother' | 'child';
   id: string;
   email: string;
+  remark?: string | undefined;
   hasTotp: boolean;
   hasPickupUrl?: boolean | undefined;
 }
@@ -19,6 +20,7 @@ export function EditMaterialModal({
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const [remark, setRemark] = useState('');
   const [password, setPassword] = useState('');
   const [totpSecret, setTotpSecret] = useState('');
   const [clearTotp, setClearTotp] = useState(false);
@@ -28,18 +30,24 @@ export function EditMaterialModal({
   const [error, setError] = useState('');
 
   useEffect(() => {
+    setRemark(target?.remark ?? '');
     setPassword('');
     setTotpSecret('');
     setClearTotp(false);
     setPickupUrl('');
     setClearPickupUrl(false);
     setError('');
-  }, [target?.id]);
+  }, [target?.id, target?.remark]);
 
   async function save() {
     if (!target) return;
-    if (!password && !totpSecret.trim() && !clearTotp && !pickupUrl.trim() && !clearPickupUrl) {
-      setError('请至少填写一项要修改的凭据');
+    const remarkChanged =
+      target.kind === 'mother' && remark.trim() !== (target.remark ?? '').trim();
+    const credChanged = Boolean(
+      password || totpSecret.trim() || clearTotp || pickupUrl.trim() || clearPickupUrl,
+    );
+    if (!remarkChanged && !credChanged) {
+      setError('请至少填写或修改一项资料');
       return;
     }
     setSaving(true);
@@ -51,6 +59,7 @@ export function EditMaterialModal({
         clearTotp,
         pickupUrl: clearPickupUrl ? undefined : pickupUrl.trim() || undefined,
         clearPickupUrl,
+        remark: remarkChanged ? remark.trim() : undefined,
       };
       if (target.kind === 'mother') {
         await api.updateMother(target.id, payload);
@@ -78,11 +87,11 @@ export function EditMaterialModal({
       zIndex={340}
     >
       <Stack gap="md">
-        <Text size="sm" ff="monospace" fw={600}>
+        <Text size="sm" ff="monospace" fw={600} style={{ wordBreak: 'break-all' }}>
           {target?.email}
         </Text>
         <Text size="xs" c="dimmed">
-          保存后将自动清除旧缓存 Session。{target?.kind === 'child'
+          仅修改备注名称会保留当前有效会话；修改密码或 2FA 将自动清除旧缓存 Session。{target?.kind === 'child'
             ? '配置取件 URL 后，子号将优先走邮箱验证码登录（自动规避二验邮箱风控）。'
             : '母号配置取件 URL 后，若密码登录触发二验邮箱将自动通过取件链接收码验证。'}
         </Text>
@@ -90,6 +99,16 @@ export function EditMaterialModal({
           <Alert color="red" variant="light">
             {error}
           </Alert>
+        ) : null}
+
+        {target?.kind === 'mother' ? (
+          <TextInput
+            label="备注名称（可选，支持列表模糊检索）"
+            placeholder="例如：美区1号车 / 1月12到期主力"
+            maxLength={120}
+            value={remark}
+            onChange={(e) => setRemark(e.currentTarget.value)}
+          />
         ) : null}
 
         <PasswordInput

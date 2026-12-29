@@ -228,6 +228,8 @@ pub struct MotherWorkspaceSummary {
 pub struct MotherAccountView {
     pub id: String,
     pub email: String,
+    /// 用户自定义母号备注名称（便于区分多个同名空间，支持模糊检索）
+    pub remark: String,
     pub has_totp: bool,
     pub has_pickup_url: bool,
     pub has_valid_session: bool,
@@ -421,6 +423,8 @@ pub struct UpdateAccountMaterialRequest {
     /// 若传 true 且 pickup_url 为空，则清除原有取件 URL
     #[serde(default)]
     pub clear_pickup_url: bool,
+    /// 母号备注名称（Some("") 表示清空备注；仅改备注不会清除已缓存登录会话）
+    pub remark: Option<String>,
 }
 
 /// 点击母号「邀请」时现场粘贴/导入本次需要邀请的子号并直接发起定向邀请设所有者流水线。

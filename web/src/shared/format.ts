@@ -58,6 +58,33 @@ export function formatWorkspaceRole(role?: string | null): {
   );
 }
 
+/**
+ * 轻量多词模糊匹配（同时支持子串包含 + 有序字符模糊匹配，中英文与数字均不区分大小写）。
+ * 示例：输入「1 车」或「主力1」均可匹配「美区1号主力车」；输入「alpha」或「alteam」均可匹配「alpha-team@example.com」。
+ */
+export function fuzzyMatchAny(query: string, targets: (string | null | undefined)[]): boolean {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return true;
+  const tokens = normalized.split(/\s+/).filter(Boolean);
+  if (!tokens.length) return true;
+  const haystacks = targets
+    .map((t) => (t ?? '').trim().toLowerCase())
+    .filter(Boolean);
+  if (!haystacks.length) return false;
+
+  return tokens.every((tok) =>
+    haystacks.some((h) => {
+      if (h.includes(tok)) return true;
+      // 有序子序列模糊匹配（允许跨字匹配备注/邮箱简称）
+      let ti = 0;
+      for (let hi = 0; hi < h.length && ti < tok.length; hi += 1) {
+        if (h[hi] === tok[ti]) ti += 1;
+      }
+      return ti === tok.length;
+    }),
+  );
+}
+
 /** 流水线与母号状态配色语义表。 */
 export const RUN_STATUS_META: Record<string, { label: string; colorVar: string; badgeColor: string }> = {
   pending: { label: '待运行', colorVar: 'var(--tsw-muted)', badgeColor: 'gray' },

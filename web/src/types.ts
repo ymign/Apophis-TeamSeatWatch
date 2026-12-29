@@ -126,6 +126,7 @@ export interface MotherWorkspaceSummary {
 export interface MotherAccountView {
   id: string;
   email: string;
+  remark: string;
   hasTotp: boolean;
   hasPickupUrl: boolean;
   hasValidSession: boolean;

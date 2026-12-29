@@ -935,12 +935,13 @@ body,
   justify-content: center;
 }
 
-/* 可点击复制的等宽邮箱按钮 */
+/* 可点击复制的等宽邮箱按钮（完整显示邮箱名称，不再强行 230px 截断） */
 .tsw-email-copy-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
-  max-width: 230px;
+  max-width: 100%;
   padding: 0;
   border: none;
   background: transparent;
@@ -949,7 +950,8 @@ body,
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
-  text-align: left;
+  text-align: center;
+  white-space: nowrap;
   transition: color 140ms var(--tsw-ease);
 }
 
@@ -957,11 +959,129 @@ body,
   color: var(--tsw-primary);
 }
 
+.tsw-email-full {
+  font-family: 'JetBrains Mono', monospace;
+  white-space: nowrap;
+}
+
 .tsw-mono-ellipsis {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: 'JetBrains Mono', monospace;
+}
+
+/* 全居中自适应表格（表头与单元格全部居中对齐，列宽随内容与视口自然自适应，绝不裁断列名称、完整邮箱与徽章） */
+.tsw-centered-table {
+  width: 100%;
+  table-layout: auto;
+}
+
+.tsw-centered-table thead th {
+  text-align: center !important;
+  vertical-align: middle;
+  white-space: nowrap;
+  padding-left: 8px;
+  padding-right: 8px;
+}
+
+.tsw-centered-table tbody td {
+  text-align: center !important;
+  vertical-align: middle;
+  white-space: nowrap;
+  padding-left: 8px;
+  padding-right: 8px;
+}
+
+.tsw-centered-table .mantine-Badge-root {
+  flex-shrink: 0;
+  overflow: visible;
+}
+
+.tsw-centered-table .mantine-Badge-label {
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.tsw-centered-table .tsw-ws-stack {
+  align-items: center;
+}
+
+.tsw-centered-table .tsw-ws-row-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  white-space: nowrap;
+  text-align: center;
+}
+
+.tsw-centered-table .tsw-child-summary-btn {
+  justify-content: center;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+/* 母号备注名称胶囊与行内快速编辑 */
+.tsw-remark-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--tsw-primary) 26%, var(--tsw-border));
+  background: var(--tsw-active-bg);
+  color: var(--tsw-primary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms var(--tsw-ease), border-color 140ms var(--tsw-ease);
+}
+
+.tsw-remark-pill:hover {
+  border-color: var(--tsw-primary);
+}
+
+.tsw-remark-pill .tsw-remark-edit-icon {
+  opacity: 0.55;
+  transition: opacity 140ms var(--tsw-ease);
+}
+
+.tsw-remark-pill:hover .tsw-remark-edit-icon {
+  opacity: 1;
+}
+
+.tsw-remark-empty-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px dashed var(--tsw-border-strong);
+  background: transparent;
+  color: var(--tsw-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 140ms var(--tsw-ease), border-color 140ms var(--tsw-ease), background-color 140ms var(--tsw-ease);
+}
+
+.tsw-remark-empty-btn:hover {
+  color: var(--tsw-primary);
+  border-color: var(--tsw-primary);
+  background: var(--tsw-active-bg);
+}
+
+.tsw-remark-editor {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
 }
 
 /* 母号已发现空间卡片行 */
@@ -1059,9 +1179,6 @@ body,
   font-size: 12.5px;
   font-weight: 600;
   color: var(--tsw-text);
-  max-width: 185px;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
