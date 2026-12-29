@@ -5,7 +5,8 @@ use uuid::Uuid;
 
 use crate::models::StoredPersonalSession;
 use crate::protocol::{
-    AccountHttp, BROWSER_AUTH_UA, OFFICIAL_CHAT_BASE, ProtocolError,
+    AccountHttp, BROWSER_ACCEPT_LANG, BROWSER_AUTH_UA, BROWSER_OAI_LANG, OFFICIAL_CHAT_BASE,
+    ProtocolError, sanitize_network_error,
     workspace::{WorkspaceAccess, read_workspace_invites, read_workspace_members},
 };
 
@@ -49,22 +50,16 @@ pub async fn send_workspace_invitation(
         .header("chatgpt-account-id", &access.workspace_id)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
+        .header("Accept-Language", BROWSER_ACCEPT_LANG)
         .header("User-Agent", BROWSER_AUTH_UA)
         .header("Origin", OFFICIAL_CHAT_BASE)
         .header("Referer", format!("{OFFICIAL_CHAT_BASE}/admin/members?tab=members"))
         .header("Oai-Device-Id", &access.device_id)
-        .header("Oai-Session-Id", Uuid::new_v4().to_string())
-        .header("Oai-Client-Build-Number", "9432397")
-        .header(
-            "Oai-Client-Version",
-            "prod-1b777b39db92d7476d69bf3cd407f6b9a41f7410",
-        )
-        .header("Oai-Language", "zh-CN")
+        .header("Oai-Session-Id", &access.session_id)
+        .header("Oai-Language", BROWSER_OAI_LANG)
         .header("Sec-Fetch-Site", "same-origin")
         .header("Sec-Fetch-Mode", "cors")
         .header("Sec-Fetch-Dest", "empty")
-        .header("X-Oai-Is-Client-Observation", "null")
-        .header("X-Oai-Is-Pending-Updates", r#"{"v":3,"updates":[]}"#)
         .header("X-OpenAI-Target-Path", &path)
         .header(
             "X-OpenAI-Target-Route",
@@ -74,13 +69,13 @@ pub async fn send_workspace_invitation(
         .send()
         .await
         .map_err(|e| ProtocolError::Network {
-            detail: e.to_string(),
+            detail: sanitize_network_error(&e.to_string()),
         })?;
 
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
     let body = resp.text().await.map_err(|e| ProtocolError::Network {
-        detail: e.to_string(),
+        detail: sanitize_network_error(&e.to_string()),
     })?;
 
     if AccountHttp::is_cf_challenge(status, &headers, &body) {
@@ -155,6 +150,9 @@ pub async fn accept_workspace_invitation(
     // 4.1 发起加入申请 POST /backend-api/accounts/{workspace}/invites/request
     let req_status = child_invite_stage(http, session, workspace_id, "/invites/request", false).await?;
 
+    // 自然操作间隔，避免毫秒级双连发触发风控
+    tokio::time::sleep(Duration::from_millis(550)).await;
+
     // 4.2 注入 _accept_account_id Cookie 并发起接受 POST /backend-api/accounts/{workspace}/invites/accept
     let acc_status = child_invite_stage(http, session, workspace_id, "/invites/accept", true).await?;
 
@@ -182,11 +180,11 @@ async fn child_invite_stage(
         .client
         .post(&url)
         .header("Accept", "*/*")
-        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Accept-Language", BROWSER_ACCEPT_LANG)
         .header("Authorization", format!("Bearer {}", session.access_token.trim()))
         .header("Content-Type", "application/json")
         .header("oai-device-id", session.device_id.trim())
-        .header("oai-language", "en-US")
+        .header("oai-language", BROWSER_OAI_LANG)
         .header("Origin", OFFICIAL_CHAT_BASE)
         .header("Referer", format!("{OFFICIAL_CHAT_BASE}/"))
         .header("X-Openai-Target-Path", &path)
@@ -202,13 +200,13 @@ async fn child_invite_stage(
         .send()
         .await
         .map_err(|e| ProtocolError::Network {
-            detail: e.to_string(),
+            detail: sanitize_network_error(&e.to_string()),
         })?;
 
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
     let body = resp.text().await.map_err(|e| ProtocolError::Network {
-        detail: e.to_string(),
+        detail: sanitize_network_error(&e.to_string()),
     })?;
 
     if AccountHttp::is_cf_challenge(status, &headers, &body) {
@@ -304,21 +302,27 @@ pub async fn set_workspace_member_role(
         .header("ChatGPT-Account-ID", &access.workspace_id)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
+        .header("Accept-Language", BROWSER_ACCEPT_LANG)
         .header("Origin", OFFICIAL_CHAT_BASE)
         .header("Referer", format!("{OFFICIAL_CHAT_BASE}/admin/members"))
         .header("User-Agent", BROWSER_AUTH_UA)
         .header("Oai-Device-Id", &access.device_id)
+        .header("Oai-Session-Id", &access.session_id)
+        .header("Oai-Language", BROWSER_OAI_LANG)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
         .body(payload.to_string())
         .send()
         .await
         .map_err(|e| ProtocolError::Network {
-            detail: e.to_string(),
+            detail: sanitize_network_error(&e.to_string()),
         })?;
 
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
     let body = resp.text().await.map_err(|e| ProtocolError::Network {
-        detail: e.to_string(),
+        detail: sanitize_network_error(&e.to_string()),
     })?;
 
     if AccountHttp::is_cf_challenge(status, &headers, &body) {
@@ -408,6 +412,7 @@ pub async fn remove_workspace_member(
         .client
         .delete(&url)
         .header("Accept", "application/json")
+        .header("Accept-Language", BROWSER_ACCEPT_LANG)
         .header("Authorization", format!("Bearer {}", access.access_token))
         .header("Chatgpt-Account-Id", &access.workspace_id)
         .header("Content-Type", "application/json")
@@ -415,19 +420,21 @@ pub async fn remove_workspace_member(
         .header("Referer", format!("{OFFICIAL_CHAT_BASE}/admin/members"))
         .header("User-Agent", BROWSER_AUTH_UA)
         .header("Oai-Device-Id", &access.device_id)
+        .header("Oai-Session-Id", &access.session_id)
+        .header("Oai-Language", BROWSER_OAI_LANG)
         .header("Sec-Fetch-Site", "same-origin")
         .header("Sec-Fetch-Mode", "cors")
         .header("Sec-Fetch-Dest", "empty")
         .send()
         .await
         .map_err(|e| ProtocolError::Network {
-            detail: e.to_string(),
+            detail: sanitize_network_error(&e.to_string()),
         })?;
 
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
     let body = resp.text().await.map_err(|e| ProtocolError::Network {
-        detail: e.to_string(),
+        detail: sanitize_network_error(&e.to_string()),
     })?;
 
     if AccountHttp::is_cf_challenge(status, &headers, &body) {
@@ -505,6 +512,7 @@ pub async fn revoke_workspace_invite(
         .client
         .delete(&url)
         .header("Accept", "*/*")
+        .header("Accept-Language", BROWSER_ACCEPT_LANG)
         .header("Authorization", format!("Bearer {}", access.access_token))
         .header("chatgpt-account-id", &access.workspace_id)
         .header("Content-Type", "application/json")
@@ -513,12 +521,7 @@ pub async fn revoke_workspace_invite(
         .header("User-Agent", BROWSER_AUTH_UA)
         .header("Oai-Device-Id", &access.device_id)
         .header("Oai-Session-Id", &access.session_id)
-        .header("Oai-Client-Build-Number", "9432397")
-        .header(
-            "Oai-Client-Version",
-            "prod-1b777b39db92d7476d69bf3cd407f6b9a41f7410",
-        )
-        .header("Oai-Language", "zh-CN")
+        .header("Oai-Language", BROWSER_OAI_LANG)
         .header("Sec-Fetch-Site", "same-origin")
         .header("Sec-Fetch-Mode", "cors")
         .header("Sec-Fetch-Dest", "empty")
@@ -531,13 +534,13 @@ pub async fn revoke_workspace_invite(
         .send()
         .await
         .map_err(|e| ProtocolError::Network {
-            detail: e.to_string(),
+            detail: sanitize_network_error(&e.to_string()),
         })?;
 
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
     let body = resp.text().await.map_err(|e| ProtocolError::Network {
-        detail: e.to_string(),
+        detail: sanitize_network_error(&e.to_string()),
     })?;
 
     if AccountHttp::is_cf_challenge(status, &headers, &body) {

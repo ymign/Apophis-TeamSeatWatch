@@ -45,21 +45,21 @@ const SUPPLIER_PRESETS: Record<string, { host: string; port: number; label: stri
 };
 
 const COUNTRY_OPTIONS = [
-  { value: 'US', label: '美国 · US（自动走 us 入口）' },
-  { value: 'RAND', label: '随机国家 · RAND' },
-  { value: 'RANDOM_HOT', label: '热门多国轮换 · RANDOM_HOT（自动分流 us/sg）' },
-  { value: 'BENEFIT_ROAM', label: '多国智能轮测 · US/JP/IN/VN' },
-  { value: 'GB', label: '英国 · GB' },
-  { value: 'CA', label: '加拿大 · CA' },
-  { value: 'DE', label: '德国 · DE' },
-  { value: 'JP', label: '日本 · JP（自动切 sg 入口）' },
-  { value: 'SG', label: '新加坡 · SG（自动切 sg 入口）' },
-  { value: 'IN', label: '印度 · IN（自动切 sg 入口）' },
-  { value: 'VN', label: '越南 · VN（自动切 sg 入口）' },
-  { value: 'BR', label: '巴西 · BR' },
-  { value: 'NL', label: '荷兰 · NL' },
-  { value: 'AU', label: '澳大利亚 · AU（自动切 sg 入口）' },
-  { value: 'TW', label: '中国台湾 · TW（自动切 sg 入口）' },
+  { value: 'US', label: 'US · 美国 (us入口)' },
+  { value: 'RAND', label: 'RAND · 随机国家' },
+  { value: 'RANDOM_HOT', label: '热门多国轮换 (us/sg)' },
+  { value: 'BENEFIT_ROAM', label: '多国轮测 US/JP/IN/VN' },
+  { value: 'GB', label: 'GB · 英国' },
+  { value: 'CA', label: 'CA · 加拿大' },
+  { value: 'DE', label: 'DE · 德国' },
+  { value: 'JP', label: 'JP · 日本 (sg入口)' },
+  { value: 'SG', label: 'SG · 新加坡 (sg入口)' },
+  { value: 'IN', label: 'IN · 印度 (sg入口)' },
+  { value: 'VN', label: 'VN · 越南 (sg入口)' },
+  { value: 'BR', label: 'BR · 巴西' },
+  { value: 'NL', label: 'NL · 荷兰' },
+  { value: 'AU', label: 'AU · 澳大利亚 (sg入口)' },
+  { value: 'TW', label: 'TW · 台湾 (sg入口)' },
 ];
 
 const MOTHER_MODE_LABEL: Record<MotherProxyMode, string> = {

@@ -24,6 +24,7 @@ import {
   computeMotherMeta,
   copyToClipboard,
   formatDateOnly,
+  formatWorkspaceRole,
   RUN_STATUS_META,
   workspaceRemainingSeats,
   type MotherComputedMeta,
@@ -641,10 +642,10 @@ export function MothersPage({
       <div className="tsw-table-card">
         <div className="tsw-table-scroll">
           {pageItems.length > 0 ? (
-            <Table highlightOnHover verticalSpacing={8} horizontalSpacing={12} miw={1040}>
+            <Table highlightOnHover verticalSpacing={8} horizontalSpacing={10} miw={960}>
               <Table.Thead>
                 <Table.Tr>
-                  <Table.Th w={40}>
+                  <Table.Th w={36}>
                     <Checkbox
                       checked={pageAllSelected}
                       indeterminate={pageSomeSelected}
@@ -652,11 +653,11 @@ export function MothersPage({
                       aria-label="全选当前页母号"
                     />
                   </Table.Th>
-                  <Table.Th w={248}>母号邮箱 / 凭据</Table.Th>
-                  <Table.Th w={230}>空间状态</Table.Th>
-                  <Table.Th w={218}>成员 / 可用席位 / 暂缓席位</Table.Th>
-                  <Table.Th w={140}>当前状态</Table.Th>
-                  <Table.Th w={254} ta="right">
+                  <Table.Th w={236}>母号邮箱 / 凭据</Table.Th>
+                  <Table.Th w={224}>空间状态</Table.Th>
+                  <Table.Th w={204}>成员 / 可用 / 暂缓席位</Table.Th>
+                  <Table.Th w={128}>当前状态</Table.Th>
+                  <Table.Th w={232} ta="right">
                     操作
                   </Table.Th>
                 </Table.Tr>
@@ -730,11 +731,11 @@ export function MothersPage({
                         {m.workspaces && m.workspaces.length > 0 ? (
                           <div className="tsw-ws-stack">
                             {m.workspaces.map((ws) => {
-                              const isOwner = ws.role === 'owner';
+                              const roleInfo = formatWorkspaceRole(ws.role);
                               return (
                                 <Tooltip
                                   key={ws.runId}
-                                  label="点击直接查看空间成员、其他席位账号并支持移除成员（无需重新同步）"
+                                  label="点击直接查看空间成员、切换所有者/管理员或移除成员（无需重新同步）"
                                   withArrow
                                   openDelay={220}
                                 >
@@ -749,9 +750,9 @@ export function MothersPage({
                                     <Badge
                                       size="xs"
                                       variant="light"
-                                      color={isOwner ? 'teal' : 'gray'}
+                                      color={roleInfo.badgeColor}
                                     >
-                                      {isOwner ? 'Owner' : ws.role}
+                                      {roleInfo.label}
                                     </Badge>
                                     {ws.subscriptionActive != null ? (
                                       <Badge

@@ -8,12 +8,55 @@ export const STAGE_LABELS: Record<string, string> = {
   invite: '发送邀请',
   accept: '接受邀请',
   grant_owner: '授予所有者',
+  change_role: '修改角色',
   remove_member: '移除成员',
   revoke_invite: '撤回邀请',
   done: '流程完结',
   retry: '单号重试',
   replace: '补位换号',
 };
+
+/** 空间成员角色语义表（统一前后端中文角色名称与视觉配色）。 */
+export const WORKSPACE_ROLE_META: Record<
+  string,
+  { label: string; fullLabel: string; badgeColor: string; desc: string }
+> = {
+  owner: {
+    label: '所有者',
+    fullLabel: '所有者 (Owner)',
+    badgeColor: 'teal',
+    desc: '空间最高权限 · 账单与全局管理',
+  },
+  admin: {
+    label: '管理员',
+    fullLabel: '管理员 (Admin)',
+    badgeColor: 'blue',
+    desc: '成员邀请与日常空间管理',
+  },
+  member: {
+    label: '普通成员',
+    fullLabel: '普通成员 (Member)',
+    badgeColor: 'gray',
+    desc: '常规席位使用权限',
+  },
+};
+
+export function formatWorkspaceRole(role?: string | null): {
+  label: string;
+  fullLabel: string;
+  badgeColor: string;
+  desc: string;
+} {
+  const key = (role ?? '').trim().toLowerCase();
+  return (
+    WORKSPACE_ROLE_META[key] ?? {
+      label: role?.trim() || '未知角色',
+      fullLabel: role?.trim() || '未知角色',
+      badgeColor: 'gray',
+      desc: '',
+    }
+  );
+}
 
 /** 流水线与母号状态配色语义表。 */
 export const RUN_STATUS_META: Record<string, { label: string; colorVar: string; badgeColor: string }> = {

@@ -16,7 +16,7 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import { parseAccountPreviewLines } from '../shared/accountParser';
-import { workspaceRemainingSeats } from '../shared/format';
+import { formatWorkspaceRole, workspaceRemainingSeats } from '../shared/format';
 import type {
   AppSettings,
   BatchTaskDetailView,
@@ -175,7 +175,7 @@ export function InviteChildrenModal({
                       variant="light"
                       color={activeWs.role === 'owner' ? 'teal' : 'orange'}
                     >
-                      {activeWs.role === 'owner' ? '母号=Owner' : `母号=${activeWs.role}`}
+                      母号：{formatWorkspaceRole(activeWs.role).label}
                     </Badge>
                   ) : null}
                 </Group>
@@ -208,7 +208,7 @@ export function InviteChildrenModal({
 
         <Alert color="blue" variant="light" py={7}>
           <Text size="xs" style={{ lineHeight: 1.55 }}>
-            <b>子号登录策略：</b>导入含<b>取件 URL</b>的 4 段格式（如 <code style={{ fontSize: 11 }}>remail.best/pickup?...</code>）时，子号将<b>优先直接走邮箱验证码登录</b>（免密码二验风控，如开 2FA 自动补交 TOTP）；未配置取件 URL 时回退密码 + 2FA 登录。
+            <b>自动流程说明：</b>含<b>取件 URL</b>的 4 段格式将<b>优先走邮箱验证码登录</b>（避开密码二验风控，开 2FA 自动补交 TOTP），入群后<b>自动授予「所有者 (Owner)」</b>；后续也可在「成员」窗口一键切换为所有者 / 管理员 / 普通成员。
           </Text>
         </Alert>
 

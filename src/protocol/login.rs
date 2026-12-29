@@ -10,8 +10,8 @@ use uuid::Uuid;
 use crate::crypto::generate_totp;
 use crate::models::{AccountMaterial, StoredCookie, StoredPersonalSession};
 use crate::protocol::{
-    AccountHttp, BROWSER_AUTH_UA, OFFICIAL_AUTH_BASE, OFFICIAL_CHAT_BASE, ProtocolError,
-    pickup::PickupSession,
+    AccountHttp, BROWSER_ACCEPT_LANG, BROWSER_AUTH_UA, OFFICIAL_AUTH_BASE, OFFICIAL_CHAT_BASE,
+    ProtocolError, pickup::PickupSession, sanitize_network_error,
 };
 
 const MAX_AUTH_HOPS: usize = 12;
@@ -805,17 +805,18 @@ async fn raw_get(
         .client
         .get(url)
         .header("Accept", accept)
+        .header("Accept-Language", BROWSER_ACCEPT_LANG)
         .header("User-Agent", BROWSER_AUTH_UA);
     if let Some(r) = referer {
         req = req.header("Referer", r);
     }
     let resp = req.send().await.map_err(|e| ProtocolError::Network {
-        detail: e.to_string(),
+        detail: sanitize_network_error(&e.to_string()),
     })?;
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
     let body = resp.text().await.map_err(|e| ProtocolError::Network {
-        detail: e.to_string(),
+        detail: sanitize_network_error(&e.to_string()),
     })?;
     if AccountHttp::is_cf_challenge(status, &headers, &body) {
         return Err(ProtocolError::CloudflareChallenge {
@@ -914,6 +915,7 @@ async fn auth_json_request_with_date(
         .client
         .request(method, target)
         .header("Accept", "application/json")
+        .header("Accept-Language", BROWSER_ACCEPT_LANG)
         .header("User-Agent", BROWSER_AUTH_UA)
         .header("Origin", origin)
         .header("Referer", referer)
@@ -926,7 +928,7 @@ async fn auth_json_request_with_date(
     }
 
     let resp = req.send().await.map_err(|e| ProtocolError::Network {
-        detail: e.to_string(),
+        detail: sanitize_network_error(&e.to_string()),
     })?;
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
@@ -936,7 +938,7 @@ async fn auth_json_request_with_date(
         .and_then(|s| DateTime::parse_from_rfc2822(s).ok())
         .map(|dt| dt.timestamp().max(0) as u64);
     let text = resp.text().await.map_err(|e| ProtocolError::Network {
-        detail: e.to_string(),
+        detail: sanitize_network_error(&e.to_string()),
     })?;
 
     if AccountHttp::is_cf_challenge(status, &headers, &text) {

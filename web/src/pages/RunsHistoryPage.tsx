@@ -54,7 +54,7 @@ export function RunsHistoryPage({
   const [logLevel, setLogLevel] = useState<'all' | 'error' | 'warn' | 'info'>('all');
   const [logSearch, setLogSearch] = useState('');
   const [logPage, setLogPage] = useState(1);
-  const [logPageSize, setLogPageSize] = useState(30);
+  const [logPageSize, setLogPageSize] = useState(20);
 
   async function loadLogs() {
     setLogsLoading(true);
@@ -140,7 +140,7 @@ export function RunsHistoryPage({
             onClick={() => setView('logs')}
           >
             <span>全局执行日志</span>
-            <span className="tsw-status-tab-count">{logs.length}</span>
+            {logs.length > 0 ? <span className="tsw-status-tab-count">{logs.length}</span> : null}
           </button>
         </div>
 

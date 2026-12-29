@@ -18,6 +18,7 @@ import {
   copyToClipboard,
   formatDateOnly,
   formatShortTime,
+  formatWorkspaceRole,
   RUN_STATUS_META,
   workspaceRemainingSeats,
 } from '../shared/format';
@@ -27,11 +28,31 @@ import type { EditMaterialTarget } from './EditMaterialModal';
 import { Icon } from './Icons';
 import type { LogTarget } from './LogDrawer';
 
-const ROLE_ZH: Record<string, string> = {
-  owner: '所有者 (Owner)',
-  admin: '管理员 (Admin)',
-  member: '普通成员',
-};
+const ROLE_OPTIONS: {
+  value: 'owner' | 'admin' | 'member';
+  label: string;
+  desc: string;
+  color: string;
+}[] = [
+  {
+    value: 'owner',
+    label: '设为所有者 (Owner)',
+    desc: '空间最高权限 · 账单与全局管理',
+    color: 'teal',
+  },
+  {
+    value: 'admin',
+    label: '设为管理员 (Admin)',
+    desc: '成员邀请与日常空间管理',
+    color: 'blue',
+  },
+  {
+    value: 'member',
+    label: '设为普通成员 (Member)',
+    desc: '常规席位使用权限',
+    color: 'gray',
+  },
+];
 
 type PendingAdminAction =
   | { kind: 'remove_member'; member: WorkspaceMemberSummary }
@@ -103,9 +124,10 @@ function WorkspaceSnapshotCard({
         email: member.email,
         role: nextRole,
       });
+      const roleInfo = formatWorkspaceRole(nextRole);
       setActionNotice({
         tone: 'teal',
-        text: `已将 ${member.email} 的角色修改为「${ROLE_ZH[nextRole]}」并同步最新成员快照`,
+        text: `已确认 ${member.email} 的空间角色为「${roleInfo.fullLabel}」，最新成员快照已同步`,
       });
       onMutated();
     } catch (err) {
@@ -176,8 +198,12 @@ function WorkspaceSnapshotCard({
               {run.workspaceName || '尚未扫描到 Team 空间'}
             </Text>
             {run.motherRole ? (
-              <Badge size="xs" variant="light" color={run.motherRole === 'owner' ? 'teal' : 'gray'}>
-                {run.motherRole === 'owner' ? '母号=Owner' : `母号=${run.motherRole}`}
+              <Badge
+                size="xs"
+                variant="light"
+                color={formatWorkspaceRole(run.motherRole).badgeColor}
+              >
+                母号：{formatWorkspaceRole(run.motherRole).label}
               </Badge>
             ) : null}
             {snap ? (
@@ -307,7 +333,7 @@ function WorkspaceSnapshotCard({
         />
         <Text size="xs" c="dimmed">
           {subTab === 'members'
-            ? '支持查看当前母号下所有席位账号，并直接设置所有者/管理员或移除成员'
+            ? '右侧下拉直接显示当前角色，点击可随时切换所有者 / 管理员 / 普通成员，或移除成员'
             : '查看本系统定向导入邀请的子号执行进度与导出凭据'}
         </Text>
       </Group>
@@ -316,16 +342,15 @@ function WorkspaceSnapshotCard({
         snap && (snap.members.length > 0 || pendingInvites.length > 0) ? (
           <Stack gap={10}>
             {snap.members.length > 0 ? (
-              <Table verticalSpacing={6} horizontalSpacing={10} highlightOnHover>
+              <Table verticalSpacing={7} horizontalSpacing={10} highlightOnHover>
                 <Table.Thead>
                   <Table.Tr>
                     <Table.Th>成员邮箱</Table.Th>
-                    <Table.Th w={106}>身份归属</Table.Th>
-                    <Table.Th w={116}>空间角色</Table.Th>
-                    <Table.Th w={78}>席位类型</Table.Th>
-                    <Table.Th w={64}>状态</Table.Th>
-                    <Table.Th w={172} ta="right">
-                      操作
+                    <Table.Th w={112}>身份归属</Table.Th>
+                    <Table.Th w={112}>当前角色</Table.Th>
+                    <Table.Th w={118}>席位 / 状态</Table.Th>
+                    <Table.Th w={184} ta="right">
+                      权限与操作
                     </Table.Th>
                   </Table.Tr>
                 </Table.Thead>
@@ -338,6 +363,7 @@ function WorkspaceSnapshotCard({
                     const isChangingRole = actingKey === `role-${mem.email}`;
                     const canManage =
                       !isMother && mem.status === 'listed' && run.motherRole === 'owner' && !runIsActive;
+                    const roleMeta = formatWorkspaceRole(mem.role);
 
                     return (
                       <Table.Tr key={`${mem.memberId || mem.email}-${idx}`}>
@@ -365,61 +391,71 @@ function WorkspaceSnapshotCard({
                           <Badge
                             size="xs"
                             variant={mem.role === 'owner' ? 'filled' : 'light'}
-                            color={mem.role === 'owner' ? 'teal' : mem.role === 'admin' ? 'blue' : 'gray'}
+                            color={roleMeta.badgeColor}
                           >
-                            {ROLE_ZH[mem.role] ?? mem.role}
+                            {roleMeta.label}
                           </Badge>
                         </Table.Td>
                         <Table.Td>
-                          <Text size="xs" c="dimmed" ff="monospace">
-                            {mem.seatType}
-                          </Text>
-                        </Table.Td>
-                        <Table.Td>
-                          <Text size="xs" c={mem.status === 'listed' ? 'teal' : 'dimmed'}>
-                            {mem.status === 'listed' ? '在籍' : mem.status}
-                          </Text>
+                          <Group gap={6} wrap="nowrap">
+                            <Text size="xs" c="dimmed" ff="monospace">
+                              {mem.seatType}
+                            </Text>
+                            <Text size="xs" c={mem.status === 'listed' ? 'teal' : 'dimmed'}>
+                              {mem.status === 'listed' ? '在籍' : mem.status}
+                            </Text>
+                          </Group>
                         </Table.Td>
                         <Table.Td ta="right">
                           {isMother ? (
                             <Text size="xs" c="dimmed">
-                              母号本人
+                              母号本人（不可变更）
                             </Text>
                           ) : (
-                            <Group gap={4} justify="flex-end" wrap="nowrap">
-                              <Menu shadow="md" width={200} position="bottom-end" zIndex={340}>
+                            <Group gap={6} justify="flex-end" wrap="nowrap">
+                              <Menu shadow="md" width={276} position="bottom-end" zIndex={340}>
                                 <Menu.Target>
                                   <Button
                                     size="compact-xs"
-                                    variant="light"
-                                    color="blue"
+                                    variant={mem.role === 'member' ? 'default' : 'light'}
+                                    color={roleMeta.badgeColor}
                                     disabled={!canManage || (actingKey !== null && !isChangingRole)}
                                     loading={isChangingRole}
                                     rightSection={<Icon name="chevron-down" size={11} />}
+                                    title={`当前为「${roleMeta.fullLabel}」，点击可切换为所有者 / 管理员 / 普通成员`}
                                   >
-                                    改角色
+                                    {roleMeta.label}
                                   </Button>
                                 </Menu.Target>
                                 <Menu.Dropdown>
-                                  <Menu.Label>修改空间权限</Menu.Label>
-                                  <Menu.Item
-                                    disabled={mem.role === 'owner'}
-                                    onClick={() => void handleChangeRole(mem, 'owner')}
-                                  >
-                                    设为所有者 (Owner · 最高权限)
-                                  </Menu.Item>
-                                  <Menu.Item
-                                    disabled={mem.role === 'admin'}
-                                    onClick={() => void handleChangeRole(mem, 'admin')}
-                                  >
-                                    设为管理员 (Admin)
-                                  </Menu.Item>
-                                  <Menu.Item
-                                    disabled={mem.role === 'member'}
-                                    onClick={() => void handleChangeRole(mem, 'member')}
-                                  >
-                                    设为普通成员 (Member)
-                                  </Menu.Item>
+                                  <Menu.Label>
+                                    切换空间角色（当前：{roleMeta.fullLabel}）
+                                  </Menu.Label>
+                                  {ROLE_OPTIONS.map((opt) => {
+                                    const isCurrent = mem.role === opt.value;
+                                    return (
+                                      <Menu.Item
+                                        key={opt.value}
+                                        onClick={() => void handleChangeRole(mem, opt.value)}
+                                        rightSection={
+                                          isCurrent ? (
+                                            <Badge size="xs" variant="light" color={opt.color}>
+                                              当前
+                                            </Badge>
+                                          ) : null
+                                        }
+                                      >
+                                        <div>
+                                          <Text size="xs" fw={isCurrent ? 700 : 500} lh={1.35}>
+                                            {opt.label}
+                                          </Text>
+                                          <Text size="11px" c="dimmed" lh={1.3}>
+                                            {opt.desc}
+                                          </Text>
+                                        </div>
+                                      </Menu.Item>
+                                    );
+                                  })}
                                 </Menu.Dropdown>
                               </Menu>
                               <Button
@@ -467,7 +503,7 @@ function WorkspaceSnapshotCard({
                           </Table.Td>
                           <Table.Td w={90}>
                             <Text size="xs" c="dimmed">
-                              {inv.role}
+                              {formatWorkspaceRole(inv.role).label}
                             </Text>
                           </Table.Td>
                           <Table.Td w={110} ta="right">
@@ -535,11 +571,11 @@ function WorkspaceSnapshotCard({
           {confirmAction?.kind === 'remove_member' ? (
             <Text size="sm" style={{ lineHeight: 1.6 }}>
               确定要从空间 <b>「{run.workspaceName || run.platformWorkspaceId}」</b> 移除成员{' '}
-              <code style={{ fontWeight: 600 }}>{confirmAction.member.email}</code>（角色：
-              {confirmAction.member.role}）？
+              <code style={{ fontWeight: 600 }}>{confirmAction.member.email}</code>（当前角色：
+              {formatWorkspaceRole(confirmAction.member.role).fullLabel}）？
               <br />
               <Text span size="xs" c="dimmed">
-                将通过母号专属 Sticky 代理实时执行官方移除接口，并立即回读更新成员清单与可用席位。
+                将通过母号专属通道实时执行官方移除接口，并立即回读更新成员清单与可用席位。
               </Text>
             </Text>
           ) : confirmAction?.kind === 'revoke_invite' ? (

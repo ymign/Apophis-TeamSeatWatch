@@ -1,4 +1,4 @@
-import { Button, Group, Modal, SegmentedControl, Text } from '@mantine/core';
+import { Button, Group, Modal, SegmentedControl, Text, TextInput } from '@mantine/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { copyToClipboard, formatClockMs, STAGE_LABELS } from '../shared/format';
@@ -8,7 +8,7 @@ import type { LogTarget } from './LogDrawer';
 
 /**
  * macOS 终端风格实时日志弹窗（对标 yhm-gpt--register TokenRefreshStudio 终端日志窗口）：
- * 支持按全部/告警错误/代理链路过滤、实时合并 SSE 日志、一键刷新与一键复制全文。
+ * 支持按全部/告警错误/代理链路过滤、关键词检索、实时合并 SSE 日志、一键刷新与一键复制全文。
  */
 export function TerminalLogModal({
   target,
@@ -20,6 +20,7 @@ export function TerminalLogModal({
   onClose: () => void;
 }) {
   const [filter, setFilter] = useState<'all' | 'error' | 'proxy'>('all');
+  const [keyword, setKeyword] = useState('');
   const [history, setHistory] = useState<ExecutionLogView[]>([]);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -44,11 +45,13 @@ export function TerminalLogModal({
   useEffect(() => {
     if (!target) return;
     setFilter('all');
+    setKeyword('');
     setCopied(false);
     void load();
   }, [target?.runId, target?.motherId, target?.childId]);
 
-  const merged = useMemo(() => {
+  // 合并历史与实时 SSE 日志（未过滤全量，供精确展示各标签计数）
+  const allMerged = useMemo(() => {
     if (!target) return [];
     const byId = new Map<number, ExecutionLogView>();
     for (const item of history) byId.set(item.id, item);
@@ -60,15 +63,38 @@ export function TerminalLogModal({
         byId.set(item.id, item);
       }
     }
-    // 终端视角按时间正序从上往下阅读
-    let list = [...byId.values()].sort((a, b) => a.id - b.id);
+    return [...byId.values()].sort((a, b) => a.id - b.id);
+  }, [history, liveLogs, target]);
+
+  const counts = useMemo(() => {
+    let errorWarn = 0;
+    let proxy = 0;
+    for (const i of allMerged) {
+      if (i.level === 'error' || i.level === 'warn') errorWarn += 1;
+      if (i.scope === 'proxy' || Boolean(i.proxyTag)) proxy += 1;
+    }
+    return { all: allMerged.length, errorWarn, proxy };
+  }, [allMerged]);
+
+  const merged = useMemo(() => {
+    let list = allMerged;
     if (filter === 'error') {
       list = list.filter((i) => i.level === 'error' || i.level === 'warn');
     } else if (filter === 'proxy') {
       list = list.filter((i) => i.scope === 'proxy' || Boolean(i.proxyTag));
     }
+    const q = keyword.trim().toLowerCase();
+    if (q) {
+      list = list.filter(
+        (i) =>
+          i.message.toLowerCase().includes(q) ||
+          (i.childEmail ?? '').toLowerCase().includes(q) ||
+          (i.proxyTag ?? '').toLowerCase().includes(q) ||
+          (STAGE_LABELS[i.stage] ?? i.stage).toLowerCase().includes(q),
+      );
+    }
     return list;
-  }, [history, liveLogs, target, filter]);
+  }, [allMerged, filter, keyword]);
 
   useEffect(() => {
     if (!bodyRef.current) return;
@@ -105,7 +131,7 @@ export function TerminalLogModal({
     <Modal
       opened={target !== null}
       onClose={onClose}
-      size={820}
+      size={880}
       centered
       padding={0}
       withCloseButton={false}
@@ -134,15 +160,33 @@ export function TerminalLogModal({
             <span className="tsw-terminal-email">{target?.title ?? '运行日志'}</span>
             <span className="tsw-terminal-badge">执行日志终端</span>
           </div>
-          <Group gap={8}>
+          <Group gap={8} wrap="wrap">
+            <TextInput
+              size="xs"
+              w={165}
+              placeholder="过滤关键词..."
+              leftSection={<Icon name="search" size={12} />}
+              value={keyword}
+              onChange={(e) => setKeyword(e.currentTarget.value)}
+              styles={{
+                input: {
+                  background: '#1c2536',
+                  borderColor: '#314059',
+                  color: '#e2e8f0',
+                  height: 28,
+                  minHeight: 28,
+                  fontSize: 12,
+                },
+              }}
+            />
             <SegmentedControl
               size="xs"
               value={filter}
               onChange={(v) => setFilter(v as 'all' | 'error' | 'proxy')}
               data={[
-                { value: 'all', label: `全部 (${merged.length})` },
-                { value: 'error', label: '告警/错误' },
-                { value: 'proxy', label: '代理链路' },
+                { value: 'all', label: `全部 (${counts.all})` },
+                { value: 'error', label: `告警/错误 (${counts.errorWarn})` },
+                { value: 'proxy', label: `通道 (${counts.proxy})` },
               ]}
               styles={{
                 root: { background: '#1c2536' },
@@ -159,10 +203,10 @@ export function TerminalLogModal({
               {loading ? '正在加载结构化日志...' : '暂无匹配的执行日志'}
             </div>
           ) : (
-            merged.map((entry, idx) => {
+            merged.map((entry) => {
               const isHit =
                 entry.level === 'info' &&
-                /成功|所有者|已接受|发现空间|完成|就绪/.test(entry.message);
+                /成功|所有者|已接受|发现空间|完成|就绪|确认/.test(entry.message);
               const lineClass =
                 entry.level === 'error'
                   ? 'is-err'
@@ -171,21 +215,31 @@ export function TerminalLogModal({
                     : isHit
                       ? 'is-hit'
                       : '';
+              const levelTag =
+                entry.level === 'error' ? 'ERR' : entry.level === 'warn' ? 'WARN' : 'INFO';
               return (
                 <div key={entry.id} className={`tsw-terminal-line ${lineClass}`}>
                   <span className="tsw-terminal-ts">{formatClockMs(entry.createdAt)}</span>
+                  <span className="tsw-terminal-level">{levelTag}</span>
                   <span className="tsw-terminal-stage">
                     [{STAGE_LABELS[entry.stage] ?? entry.stage}]
                   </span>
                   {entry.proxyTag ? (
                     <span className="tsw-terminal-proxy">{entry.proxyTag}</span>
                   ) : null}
-                  <span>{plainLines[idx]?.split('] ').slice(-1)[0] ?? entry.message}</span>
-                  {entry.httpStatus ? (
-                    <span className="tsw-terminal-meta">HTTP {entry.httpStatus}</span>
-                  ) : null}
-                  {entry.durationMs != null ? (
-                    <span className="tsw-terminal-meta">{entry.durationMs}ms</span>
+                  <span className="tsw-terminal-msg">
+                    {entry.childEmail ? `(${entry.childEmail}) ` : ''}
+                    {entry.message}
+                  </span>
+                  {entry.httpStatus || entry.durationMs != null ? (
+                    <span className="tsw-terminal-right">
+                      {entry.httpStatus ? (
+                        <span className="tsw-terminal-meta">HTTP {entry.httpStatus}</span>
+                      ) : null}
+                      {entry.durationMs != null ? (
+                        <span className="tsw-terminal-meta">{entry.durationMs}ms</span>
+                      ) : null}
+                    </span>
                   ) : null}
                 </div>
               );
@@ -195,7 +249,7 @@ export function TerminalLogModal({
 
         <div className="tsw-terminal-footer">
           <Text size="xs" c="#94a3b8" ff="monospace">
-            共 {merged.length} 行日志 · 实时同步中
+            显示 {merged.length} / 共 {counts.all} 行日志 · 实时同步中
           </Text>
           <Group gap={8}>
             <Button

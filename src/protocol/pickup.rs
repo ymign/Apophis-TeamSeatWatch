@@ -11,7 +11,7 @@ use wreq::Client;
 use wreq_util::{Emulation, Platform, Profile};
 
 use crate::models::normalize_pickup_url;
-use crate::protocol::{BROWSER_AUTH_UA, ProtocolError};
+use crate::protocol::{BROWSER_AUTH_UA, ProtocolError, sanitize_network_error};
 
 const DEFAULT_CF_API: &str = "https://mail-api.shaosiming.online";
 
@@ -271,12 +271,19 @@ impl PickupSession {
                             .body(payload.to_string())
                             .send()
                             .await
-                            .map_err(|e| FetchError::retryable(format!("网络请求失败: {e}")))?;
+                            .map_err(|e| {
+                                FetchError::retryable(format!(
+                                    "网络请求失败: {}",
+                                    sanitize_network_error(&e.to_string())
+                                ))
+                            })?;
                         let status = resp.status().as_u16();
-                        let text = resp
-                            .text()
-                            .await
-                            .map_err(|e| FetchError::retryable(format!("读取响应失败: {e}")))?;
+                        let text = resp.text().await.map_err(|e| {
+                            FetchError::retryable(format!(
+                                "读取响应失败: {}",
+                                sanitize_network_error(&e.to_string())
+                            ))
+                        })?;
                         if !(200..300).contains(&status) {
                             return Err(classify_pickup_http_error(status, None));
                         }
@@ -322,10 +329,12 @@ impl PickupSession {
         for (k, v) in extra_headers {
             req = req.header(*k, *v);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| FetchError::retryable(format!("连接取件服务失败: {e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            FetchError::retryable(format!(
+                "连接取件服务失败: {}",
+                sanitize_network_error(&e.to_string())
+            ))
+        })?;
         let status = resp.status().as_u16();
         let retry_after = resp
             .headers()
@@ -333,10 +342,12 @@ impl PickupSession {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| FetchError::retryable(format!("读取取件响应失败: {e}")))?;
+        let text = resp.text().await.map_err(|e| {
+            FetchError::retryable(format!(
+                "读取取件响应失败: {}",
+                sanitize_network_error(&e.to_string())
+            ))
+        })?;
 
         if !(200..300).contains(&status) {
             return Err(classify_pickup_http_error(status, retry_after));

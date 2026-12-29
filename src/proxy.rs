@@ -1176,7 +1176,7 @@ fn format_error_chain(err: &dyn std::error::Error) -> String {
         }
         current = src.source();
     }
-    parts.join(" -> ")
+    crate::protocol::sanitize_network_error(&parts.join(" -> "))
 }
 
 fn mask_ip(ip: &str) -> String {

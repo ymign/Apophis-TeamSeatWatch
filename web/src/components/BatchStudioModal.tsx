@@ -592,7 +592,7 @@ export function BatchStudioModal({
 
               <Group gap={8} ml="auto">
                 <Badge size="sm" variant="light" color={proxyMode === 'direct' ? 'gray' : 'blue'}>
-                  代理模式：{proxyMode === 'direct' ? '本机直连' : `${proxyMode.toUpperCase()} 按需粘性 IP`}
+                  子号代理：{proxyMode === 'direct' ? '本机直连' : `${proxyMode.toUpperCase()} 动态 IPv4`}
                 </Badge>
                 <Button
                   size="xs"
@@ -632,17 +632,17 @@ export function BatchStudioModal({
                     : ''}
                   。
                   {idleChildrenCount === 0
-                    ? ' 空闲子号池为空，请点击母号行的「邀请」按钮直接粘贴导入本次要邀请的子号。'
+                    ? ' 请点击母号行的「邀请」按钮直接粘贴导入本次要邀请的子号。'
                     : !seatPrecheck.enoughForKnown
                       ? ' 空闲子号不足以覆盖全部已发现空位，将按队列顺序先分配可用子号。'
-                      : ' 子号池充足，可直接启动。'}
+                      : ' 子号充足，可直接启动。'}
                 </span>
               </div>
             ) : (
               <Text size="xs" c="dimmed" mt={6}>
                 {isDiscover
-                  ? '优先复用已缓存的有效网页会话；若会话失效或未登录，则按需申请母号专属 Sticky IP 完成纯协议登录（含 2FA）并写入空间、角色与剩余席位。'
-                  : '每个母号全程复用同一条 Sticky IP 完成登录→发现→发邀→设所有者；每个子号独立申请一条 Sticky IP 并发登录并接受邀请，单子号异常自动隔离不阻塞其余子号。'}
+                  ? '优先复用已缓存的有效网页会话；母号默认走本机直连 / v2rayN TUN 通道完成纯协议登录（含 2FA）并同步空间角色、成员与剩余席位。'
+                  : '母号固定走稳定通道完成发邀与设所有者；每个子号按需分配独立动态 IPv4 Sticky 代理，优先通过邮箱验证码登录入群并自动授予所有者。'}
               </Text>
             )}
           </div>
@@ -1146,7 +1146,7 @@ export function BatchStudioModal({
             >
               停止派发
             </Button>
-          ) : (
+          ) : detail && seatMode === 'explicit' ? null : (
             <Button
               size="xs"
               loading={busy}

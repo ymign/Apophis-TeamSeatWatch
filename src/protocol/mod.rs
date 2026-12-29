@@ -14,6 +14,47 @@ use crate::proxy::StickyLease;
 pub const OFFICIAL_CHAT_BASE: &str = "https://chatgpt.com";
 pub const OFFICIAL_AUTH_BASE: &str = "https://auth.openai.com";
 pub const BROWSER_AUTH_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+pub const BROWSER_ACCEPT_LANG: &str = "en-US,en;q=0.9";
+pub const BROWSER_OAI_LANG: &str = "en-US";
+
+/// 清洗并中文化底层网络/代理报错，同时彻底抹除 URL 中可能携带的取件 token / 代理密码，防止敏感凭据落库或暴露在日志终端。
+pub fn sanitize_network_error(raw: &str) -> String {
+    // 1. 屏蔽 URL 中的代理账号密码 scheme://user:pass@host -> scheme://***@host
+    let mut cleaned = if let Ok(re) = regex::Regex::new(r"(?i)(https?|socks5h?)://[^/\s@]+@") {
+        re.replace_all(raw, "$1://***@").into_owned()
+    } else {
+        raw.to_string()
+    };
+    // 2. 屏蔽查询参数中的 token/key/password/secret 值
+    if let Ok(re) =
+        regex::Regex::new(r"(?i)([?&#](?:token|key|api_?key|password|pass|secret|code)=)[^&\s)'\x22]+")
+    {
+        cleaned = re.replace_all(&cleaned, "${1}***").into_owned();
+    }
+
+    let lower = cleaned.to_ascii_lowercase();
+    let zh_hint = if lower.contains("proxyconnect") || lower.contains("proxy connect") {
+        Some("代理网关握手失败")
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        Some("连接或读取超时")
+    } else if lower.contains("dns") || lower.contains("failed to lookup") {
+        Some("域名 DNS 解析失败")
+    } else if lower.contains("connection reset") || lower.contains("broken pipe") {
+        Some("远端主动断开连接")
+    } else if lower.contains("connection refused") {
+        Some("目标端口拒绝连接")
+    } else if lower.contains("tls") || lower.contains("ssl") || lower.contains("handshake") {
+        Some("TLS 握手异常")
+    } else {
+        None
+    };
+
+    let compact: String = cleaned.chars().take(180).collect();
+    match zh_hint {
+        Some(hint) => format!("{hint}（{compact}）"),
+        None => compact,
+    }
+}
 
 /// 纯协议执行期的标准化错误分类，用于驱动自动换线重试 vs 精准中文失败提示。
 #[derive(Debug, Clone, thiserror::Error)]
@@ -153,5 +194,25 @@ impl AccountHttp {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_network_error_redacts_tokens_and_proxy_passwords() {
+        let raw_pickup = "error sending request for url (https://remail.best/v1/pickup?email=a%40b.com&token=st_secret_12345): timed out";
+        let sanitized = sanitize_network_error(raw_pickup);
+        assert!(!sanitized.contains("st_secret_12345"), "sanitized={sanitized}");
+        assert!(sanitized.contains("token=***"));
+        assert!(sanitized.contains("连接或读取超时"));
+
+        let raw_proxy = "client error (ProxyConnect) for socks5h://alice:mySuperPass@us.arxlabs.io:3010";
+        let sanitized_proxy = sanitize_network_error(raw_proxy);
+        assert!(!sanitized_proxy.contains("mySuperPass"), "sanitized_proxy={sanitized_proxy}");
+        assert!(sanitized_proxy.contains("socks5h://***@us.arxlabs.io:3010"));
+        assert!(sanitized_proxy.contains("代理网关握手失败"));
     }
 }

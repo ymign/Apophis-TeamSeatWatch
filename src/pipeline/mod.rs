@@ -6,6 +6,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use futures::stream::{self, StreamExt};
+use rand::Rng;
 use tokio::sync::{Notify, broadcast};
 
 use crate::db::{Database, now_iso};
@@ -89,6 +90,23 @@ impl PipelineEngine {
 
     pub fn wake(&self) {
         self.notify.notify_one();
+    }
+
+    /// 抢占母号级互斥槽位（用于移除成员/改角色/撤回邀请等管理写操作，阻止与同母号流水线并发触发双写或风控）。
+    fn acquire_mother_action_guard(&self, run_id: &str, mother_id: &str) -> AppResult<RunSlotGuard> {
+        let mut active = self.active_runs.lock().unwrap();
+        if active.contains_key(run_id) || active.values().any(|mid| mid == mother_id) {
+            return Err(AppError::conflict(
+                "mother_busy",
+                "该母号当前有正在执行的任务或成员操作，请稍候片刻再试",
+            ));
+        }
+        let action_key = format!("admin:{run_id}:{}", uuid::Uuid::new_v4());
+        active.insert(action_key.clone(), mother_id.to_string());
+        Ok(RunSlotGuard {
+            engine: self.clone(),
+            run_id: action_key,
+        })
     }
 
     /// 启动后台调度协程，按设置的母号并发数持续认领 queued 任务并派发独立异步流水线。
@@ -648,7 +666,8 @@ impl PipelineEngine {
         .await;
         self.broadcast_run(run_id);
 
-        // 逐个校验状态并发出邀请（同空间顺序发送，避免并发写竞争）
+        // 逐个校验状态并发出邀请（同空间顺序发送 + 拟人化随机抖动，避免毫秒级连发触发风控）
+        let mut sent_any_invite = false;
         for child in &allocated {
             // 如果已经在快照里是成员，直接快进到 joined / owner
             if let Some(member) = snapshot.find_member_by_email(&child.email) {
@@ -703,6 +722,11 @@ impl PipelineEngine {
                     .await;
                 continue;
             }
+
+            if sent_any_invite {
+                sleep_human_jitter(900, 1700).await;
+            }
+            sent_any_invite = true;
 
             let started = Instant::now();
             let _ = self
@@ -811,8 +835,8 @@ impl PipelineEngine {
 
         if !to_accept.is_empty() {
             let child_conc = settings.child_concurrency.max(1) as usize;
-            stream::iter(to_accept)
-                .for_each_concurrent(child_conc, |child| {
+            stream::iter(to_accept.into_iter().enumerate())
+                .for_each_concurrent(child_conc, |(idx, child)| {
                     let engine = self.clone();
                     let ws_id = workspace_id.clone();
                     let r_id = run_id.to_string();
@@ -820,6 +844,11 @@ impl PipelineEngine {
                     let m_email = mother_email.clone();
                     let cfg = settings.clone();
                     async move {
+                        // 并发子号自然错峰启动，避免同毫秒并发冲击同一空间的入群接口
+                        if idx > 0 {
+                            let base = (idx.min(4) as u64) * 850;
+                            sleep_human_jitter(base, base + 650).await;
+                        }
                         engine
                             .run_child_accept_flow(&r_id, &m_id, &m_email, &ws_id, &child.child_id, &child.email, &cfg)
                             .await;
@@ -877,10 +906,15 @@ impl PipelineEngine {
             .await;
             children_for_owner = self.db.list_run_children(run_id).await.unwrap_or_default();
         }
+        let mut granted_any_owner = false;
         for child in &children_for_owner {
             if child.step != "joined" || child.status == "failed" {
                 continue;
             }
+            if granted_any_owner {
+                sleep_human_jitter(800, 1500).await;
+            }
+            granted_any_owner = true;
             let Some(member_id) = child.platform_member_id.as_deref().filter(|s| !s.is_empty()) else {
                 let msg = "尚未从成员表核对到该子号的 Member ID，请重试同步".to_string();
                 let _ = self
@@ -1135,13 +1169,14 @@ impl PipelineEngine {
                 self.broadcast_run(run_id);
             }
 
-            let http = match AccountHttp::new(&lease) {
+            let mut http = match AccountHttp::new(&lease) {
                 Ok(h) => h,
                 Err(err) => {
                     last_err = (err.code().into(), err.to_string());
                     continue;
                 }
             };
+            let is_fixed_route = matches!(lease.mode.as_str(), "direct" | "local_proxy");
 
             // 1. 优先尝试复用未过期的缓存 Session
             if let Ok(Some(cached)) = self.db.get_mother_session(&material.id).await {
@@ -1161,12 +1196,21 @@ impl PipelineEngine {
                             Some(200),
                             Some(started.elapsed().as_millis() as i64),
                             None,
-                            "已复用母号有效缓存 Session，保持单条 Sticky 代理进入发现空间",
+                            if is_fixed_route {
+                                "已复用母号有效缓存 Session，沿用当前稳定直连通道继续执行"
+                            } else {
+                                "已复用母号有效缓存 Session，保持单条 Sticky 代理进入发现空间"
+                            },
                         )
                         .await;
                         return Ok((lease, http, valid));
                     }
                     Err(err) if err.should_rotate_proxy() && attempt < max_attempts => {
+                        let retry_hint = if is_fixed_route {
+                            "当前为固定直连通道，退避后重试（如持续遇盾建议切换 v2rayN 节点）"
+                        } else {
+                            "自动更换新 Sticky IP 重试"
+                        };
                         self.emit_log(
                             Some(run_id),
                             Some(&material.id),
@@ -1180,14 +1224,25 @@ impl PipelineEngine {
                             err.http_status(),
                             Some(started.elapsed().as_millis() as i64),
                             Some(err.code()),
-                            format!("验证母号缓存会话遇 {}，自动更换新 Sticky IP 重试 ({}/{})", err, attempt + 1, max_attempts),
+                            format!(
+                                "验证母号缓存会话遇 {}，{} ({}/{})",
+                                err,
+                                retry_hint,
+                                attempt + 1,
+                                max_attempts
+                            ),
                         )
                         .await;
                         last_err = (err.code().into(), err.to_string());
+                        sleep_retry_backoff(attempt, is_fixed_route).await;
                         continue;
                     }
                     Err(_) => {
                         let _ = self.db.clear_mother_session(&material.id).await;
+                        // 缓存失效后重建干净的 CookieJar，避免残留过期 Cookie 污染新一轮认证
+                        if let Ok(clean_http) = AccountHttp::new(&lease) {
+                            http = clean_http;
+                        }
                     }
                 }
             }
@@ -1215,7 +1270,7 @@ impl PipelineEngine {
                         Some(started.elapsed().as_millis() as i64),
                         None,
                         format!(
-                            "母号纯协议登录成功（方式：{}），已锁定此 Sticky 出口执行后续全链路",
+                            "母号纯协议登录成功（方式：{}），已锁定此通道执行后续全链路",
                             outcome.method_label
                         ),
                     )
@@ -1225,6 +1280,11 @@ impl PipelineEngine {
                 Err(err) => {
                     let msg = err.to_string();
                     let will_retry = err.should_rotate_proxy() && attempt < max_attempts;
+                    let retry_hint = if is_fixed_route {
+                        "当前为固定直连通道，退避后重试（如持续遇盾建议切换 v2rayN 节点）"
+                    } else {
+                        "自动更换新 Sticky IP 重试"
+                    };
                     self.emit_log(
                         Some(run_id),
                         Some(&material.id),
@@ -1239,7 +1299,10 @@ impl PipelineEngine {
                         Some(started.elapsed().as_millis() as i64),
                         Some(err.code()),
                         if will_retry {
-                            format!("母号登录遇风控/网络异常（{msg}），自动更换新 Sticky IP 重试 ({}/{max_attempts})", attempt + 1)
+                            format!(
+                                "母号登录遇风控/网络异常（{msg}），{retry_hint} ({}/{max_attempts})",
+                                attempt + 1
+                            )
                         } else {
                             format!("母号登录失败: {msg}")
                         },
@@ -1249,6 +1312,7 @@ impl PipelineEngine {
                     if !will_retry {
                         break;
                     }
+                    sleep_retry_backoff(attempt, is_fixed_route).await;
                 }
             }
         }
@@ -1680,13 +1744,14 @@ impl PipelineEngine {
                 .await;
             self.broadcast_run(run_id);
 
-            let http = match AccountHttp::new(&lease) {
+            let mut http = match AccountHttp::new(&lease) {
                 Ok(h) => h,
                 Err(err) => {
                     last_err = (err.code().into(), err.to_string());
                     continue;
                 }
             };
+            let is_fixed_route = lease.mode == "direct";
 
             // 1. 尝试复用子号缓存 Session 或纯协议登录
             let mut session = None;
@@ -1716,10 +1781,15 @@ impl PipelineEngine {
                         )
                         .await;
                         last_err = (err.code().into(), err.to_string());
+                        sleep_retry_backoff(attempt, is_fixed_route).await;
                         continue;
                     }
                     Err(_) => {
                         let _ = self.db.clear_child_session(child_id).await;
+                        // 缓存失效后重建干净 CookieJar，避免残留过期会话 Cookie 干扰 OAuth
+                        if let Ok(clean_http) = AccountHttp::new(&lease) {
+                            http = clean_http;
+                        }
                     }
                 }
             }
@@ -1766,6 +1836,7 @@ impl PipelineEngine {
                         .await;
                         last_err = (err.code().into(), msg);
                         if will_retry {
+                            sleep_retry_backoff(attempt, is_fixed_route).await;
                             continue;
                         }
                         break;
@@ -1813,8 +1884,11 @@ impl PipelineEngine {
                     return;
                 }
                 Err(ProtocolError::SessionExpired) if used_cached_session => {
-                    // 缓存会话刚失效：当场清空缓存并用同一 Sticky IP 重新走子号优先邮箱验证码登录再试
+                    // 缓存会话刚失效：当场清空缓存并重建干净 CookieJar，使用同一 Sticky IP 重走子号邮箱验证码登录再试
                     let _ = self.db.clear_child_session(child_id).await;
+                    if let Ok(clean_http) = AccountHttp::new(&lease) {
+                        http = clean_http;
+                    }
                     if let Ok(fresh) =
                         login_personal(&http, &material, LoginPreference::EmailOtpFirst).await
                     {
@@ -1888,6 +1962,7 @@ impl PipelineEngine {
                     if !will_retry {
                         break;
                     }
+                    sleep_retry_backoff(attempt, is_fixed_route).await;
                 }
             }
         }
@@ -2058,12 +2133,13 @@ impl PipelineEngine {
         member_email: &str,
     ) -> AppResult<WorkspaceRunView> {
         let run = self.db.get_run_view(run_id).await?;
-        if run.status == "running" {
+        if matches!(run.status.as_str(), "running" | "queued") {
             return Err(AppError::conflict(
                 "run_running",
-                "该空间正在执行流水线任务，请等待当前任务结束后再移除成员",
+                "该空间正在执行或排队执行流水线任务，请等待当前任务结束后再移除成员",
             ));
         }
+        let _action_guard = self.acquire_mother_action_guard(run_id, &run.mother_id)?;
         let ws_id = run
             .platform_workspace_id
             .clone()
@@ -2102,31 +2178,15 @@ impl PipelineEngine {
                     .db
                     .mark_run_child_removed_by_email(run_id, &target_email)
                     .await;
-                if let Ok(latest_snap) = read_workspace_snapshot(&http, &access).await {
-                    let _ = self
-                        .db
-                        .update_run_workspace_info(
-                            run_id,
-                            &ws_id,
-                            &ws_name,
-                            &latest_snap.member_role_for_email(&material.email),
-                            Some(latest_snap.seat_limit),
-                            Some(latest_snap.seat_used),
-                            run.target_count,
-                        )
-                        .await;
-                    let _ = self
-                        .db
-                        .save_run_snapshot(run_id, &to_snapshot_cache(&latest_snap))
-                        .await;
-                    if run.status == "skipped" && latest_snap.remaining_default_seats > 0 {
-                        let _ = self
-                            .db
-                            .update_run_progress(run_id, "discover", "discovered", None, None, None, true)
-                            .await;
-                        self.sync_mother_aggregate_status(&run.mother_id).await;
-                    }
-                }
+                self.refresh_run_snapshot_after_admin(
+                    &run,
+                    &material,
+                    &http,
+                    &access,
+                    &ws_id,
+                    &ws_name,
+                )
+                .await;
                 self.emit_log(
                     Some(run_id),
                     Some(&run.mother_id),
@@ -2184,12 +2244,13 @@ impl PipelineEngine {
         target_role: &str,
     ) -> AppResult<WorkspaceRunView> {
         let run = self.db.get_run_view(run_id).await?;
-        if run.status == "running" {
+        if matches!(run.status.as_str(), "running" | "queued") {
             return Err(AppError::conflict(
                 "run_running",
-                "该空间正在执行流水线任务，请等待当前任务结束后再修改成员角色",
+                "该空间正在执行或排队执行流水线任务，请等待当前任务结束后再修改成员角色",
             ));
         }
+        let _action_guard = self.acquire_mother_action_guard(run_id, &run.mother_id)?;
         let ws_id = run
             .platform_workspace_id
             .clone()
@@ -2212,10 +2273,10 @@ impl PipelineEngine {
             ));
         }
 
-        let role_label = match target_role.trim().to_ascii_lowercase().as_str() {
-            "owner" | "account-owner" => "所有者 (Owner)",
-            "admin" | "account-admin" => "管理员 (Admin)",
-            "member" | "standard-user" => "普通成员 (Member)",
+        let (normalized_role, role_label) = match target_role.trim().to_ascii_lowercase().as_str() {
+            "owner" | "account-owner" => ("owner", "所有者 (Owner)"),
+            "admin" | "account-admin" => ("admin", "管理员 (Admin)"),
+            "member" | "standard-user" => ("member", "普通成员 (Member)"),
             _ => {
                 return Err(AppError::bad_request(
                     "invalid_target_role",
@@ -2233,26 +2294,25 @@ impl PipelineEngine {
             .await?;
         let proxy_tag = lease.display_tag.clone();
 
-        match set_workspace_member_role(&http, &access, member_id, &target_email, target_role).await {
+        match set_workspace_member_role(&http, &access, member_id, &target_email, normalized_role)
+            .await
+        {
             Ok(http_status) => {
-                if let Ok(latest_snap) = read_workspace_snapshot(&http, &access).await {
+                if !target_email.is_empty() {
                     let _ = self
                         .db
-                        .update_run_workspace_info(
-                            run_id,
-                            &ws_id,
-                            &ws_name,
-                            &latest_snap.member_role_for_email(&material.email),
-                            Some(latest_snap.seat_limit),
-                            Some(latest_snap.seat_used),
-                            run.target_count,
-                        )
-                        .await;
-                    let _ = self
-                        .db
-                        .save_run_snapshot(run_id, &to_snapshot_cache(&latest_snap))
+                        .sync_run_child_role_by_email(run_id, &target_email, normalized_role)
                         .await;
                 }
+                self.refresh_run_snapshot_after_admin(
+                    &run,
+                    &material,
+                    &http,
+                    &access,
+                    &ws_id,
+                    &ws_name,
+                )
+                .await;
                 self.emit_log(
                     Some(run_id),
                     Some(&run.mother_id),
@@ -2260,14 +2320,14 @@ impl PipelineEngine {
                     None,
                     None,
                     "mother",
-                    "grant_owner",
+                    "change_role",
                     "info",
                     Some(&proxy_tag),
                     Some(i64::from(http_status)),
                     Some(started.elapsed().as_millis() as i64),
                     None,
                     format!(
-                        "已将空间「{}」成员 {} 的角色修改为{}（已回读确认）",
+                        "已确认空间「{}」成员 {} 的角色为{}（已实时回读确认）",
                         ws_name,
                         if target_email.is_empty() { member_id } else { &target_email },
                         role_label
@@ -2287,7 +2347,7 @@ impl PipelineEngine {
                     None,
                     None,
                     "mother",
-                    "grant_owner",
+                    "change_role",
                     "error",
                     Some(&proxy_tag),
                     err.http_status(),
@@ -2312,12 +2372,13 @@ impl PipelineEngine {
         invite_email: &str,
     ) -> AppResult<WorkspaceRunView> {
         let run = self.db.get_run_view(run_id).await?;
-        if run.status == "running" {
+        if matches!(run.status.as_str(), "running" | "queued") {
             return Err(AppError::conflict(
                 "run_running",
-                "该空间正在执行流水线任务，请等待当前任务结束后再撤回邀请",
+                "该空间正在执行或排队执行流水线任务，请等待当前任务结束后再撤回邀请",
             ));
         }
+        let _action_guard = self.acquire_mother_action_guard(run_id, &run.mother_id)?;
         let ws_id = run
             .platform_workspace_id
             .clone()
@@ -2349,24 +2410,15 @@ impl PipelineEngine {
                     .db
                     .mark_run_child_removed_by_email(run_id, &target_email)
                     .await;
-                if let Ok(latest_snap) = read_workspace_snapshot(&http, &access).await {
-                    let _ = self
-                        .db
-                        .update_run_workspace_info(
-                            run_id,
-                            &ws_id,
-                            &ws_name,
-                            &latest_snap.member_role_for_email(&material.email),
-                            Some(latest_snap.seat_limit),
-                            Some(latest_snap.seat_used),
-                            run.target_count,
-                        )
-                        .await;
-                    let _ = self
-                        .db
-                        .save_run_snapshot(run_id, &to_snapshot_cache(&latest_snap))
-                        .await;
-                }
+                self.refresh_run_snapshot_after_admin(
+                    &run,
+                    &material,
+                    &http,
+                    &access,
+                    &ws_id,
+                    &ws_name,
+                )
+                .await;
                 self.emit_log(
                     Some(run_id),
                     Some(&run.mother_id),
@@ -2409,6 +2461,43 @@ impl PipelineEngine {
                 Err(AppError::bad_request(err.code(), msg))
             }
         }
+    }
+
+    /// 统一在管理写操作（移除成员 / 修改角色 / 撤回暂缓邀请）成功后回读最新快照、同步席位与母号聚合状态。
+    async fn refresh_run_snapshot_after_admin(
+        &self,
+        run: &WorkspaceRunView,
+        material: &AccountMaterial,
+        http: &AccountHttp,
+        access: &WorkspaceAccess,
+        ws_id: &str,
+        ws_name: &str,
+    ) {
+        if let Ok(latest_snap) = read_workspace_snapshot(http, access).await {
+            let _ = self
+                .db
+                .update_run_workspace_info(
+                    &run.id,
+                    ws_id,
+                    ws_name,
+                    &latest_snap.member_role_for_email(&material.email),
+                    Some(latest_snap.seat_limit),
+                    Some(latest_snap.seat_used),
+                    run.target_count,
+                )
+                .await;
+            let _ = self
+                .db
+                .save_run_snapshot(&run.id, &to_snapshot_cache(&latest_snap))
+                .await;
+            if run.status == "skipped" && latest_snap.remaining_default_seats > 0 {
+                let _ = self
+                    .db
+                    .update_run_progress(&run.id, "discover", "discovered", None, None, None, true)
+                    .await;
+            }
+        }
+        self.sync_mother_aggregate_status(&run.mother_id).await;
     }
 
     /// 为单次管理写操作（移除成员 / 撤回暂缓邀请）获取母号单条 Sticky 代理与空间 Token（缓存失效时自动清缓存重登）。
@@ -2488,6 +2577,24 @@ impl PipelineEngine {
             let _ = self.events.send(SseEvent::LogAppended(entry));
         }
     }
+}
+
+fn sleep_human_jitter(min_ms: u64, max_ms: u64) -> impl std::future::Future<Output = ()> {
+    let ms = if max_ms <= min_ms {
+        min_ms
+    } else {
+        rand::thread_rng().gen_range(min_ms..=max_ms)
+    };
+    tokio::time::sleep(Duration::from_millis(ms))
+}
+
+/// 遇风控/限流/网络瞬断重试前的指数退避 + 随机抖动（固定直连通道间隔稍长，避免原地连打 429）。
+fn sleep_retry_backoff(attempt: usize, is_fixed_route: bool) -> impl std::future::Future<Output = ()> {
+    let shift = (attempt.saturating_sub(1)).min(3) as u32;
+    let base = if is_fixed_route { 2200u64 } else { 1100u64 };
+    let min_ms = (base << shift).min(8000);
+    let max_ms = (min_ms + 1200).min(10000);
+    sleep_human_jitter(min_ms, max_ms)
 }
 
 fn to_snapshot_cache(snap: &crate::protocol::workspace::WorkspaceSnapshot) -> WorkspaceSnapshotCache {

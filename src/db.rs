@@ -1843,6 +1843,63 @@ impl Database {
         Ok(())
     }
 
+    /// 当用户在空间成员面板手动修改某位成员的角色（所有者/管理员/普通成员）时，若该邮箱属于我方追踪子号，同步刷新其子号进度与汇总池状态。
+    pub async fn sync_run_child_role_by_email(
+        &self,
+        run_id: &str,
+        email: &str,
+        normalized_role: &str,
+    ) -> AppResult<()> {
+        let now = now_iso();
+        let needle = email.trim().to_ascii_lowercase();
+        let child_id: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT rc.child_id
+            FROM workspace_run_children rc
+            JOIN child_accounts c ON c.id = rc.child_id
+            WHERE rc.run_id = ? AND lower(c.email) = ? AND rc.status != 'replaced'
+            LIMIT 1
+            "#,
+        )
+        .bind(run_id)
+        .bind(&needle)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some(cid) = child_id {
+            let (next_step, next_status, next_pool) = if normalized_role == "owner" {
+                ("owner", "succeeded", "owner")
+            } else {
+                ("joined", "pending", "assigned")
+            };
+            sqlx::query(
+                r#"
+                UPDATE workspace_run_children
+                SET step = ?, status = ?, role = ?, error_code = NULL, error_msg = NULL, updated_at = ?
+                WHERE run_id = ? AND child_id = ? AND status != 'replaced'
+                "#,
+            )
+            .bind(next_step)
+            .bind(next_status)
+            .bind(normalized_role)
+            .bind(&now)
+            .bind(run_id)
+            .bind(&cid)
+            .execute(&self.pool)
+            .await?;
+
+            sqlx::query(
+                "UPDATE child_accounts SET pool_status = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(next_pool)
+            .bind(&now)
+            .bind(&cid)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
     pub async fn update_run_child(
         &self,
         run_id: &str,
