@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod login;
+pub mod oauth;
 pub mod pickup;
 pub mod workspace;
 

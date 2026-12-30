@@ -5,41 +5,38 @@
 }
 
 .brand-mark {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
   display: inline-grid;
   place-items: center;
-  background: linear-gradient(145deg, #2b74ff 0%, #1d57db 100%);
-  color: #ffffff;
-  font-family: 'DM Sans', sans-serif;
-  font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 0.02em;
-  box-shadow: 0 4px 10px rgba(37, 99, 235, 0.24);
+  background: var(--tsw-primary);
+  color: var(--tsw-primary-fg);
   flex-shrink: 0;
 }
 
 .brand-titles {
   display: inline-flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 0;
   min-width: 0;
 }
 
 .brand-wordmark {
-  font-family: 'Noto Serif SC', 'PingFang SC', 'Microsoft YaHei UI', sans-serif;
-  font-size: 15px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
+  font-family: var(--tsw-font-sans);
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
   color: var(--tsw-text);
-  line-height: 1.2;
+  line-height: 1.25;
   white-space: nowrap;
 }
 
 .brand-submark {
-  font-size: 11px;
-  font-weight: 500;
+  font-family: var(--tsw-font-mono);
+  font-size: 10px;
+  font-weight: 400;
+  letter-spacing: 0.01em;
   color: var(--tsw-muted);
   line-height: 1.2;
   white-space: nowrap;

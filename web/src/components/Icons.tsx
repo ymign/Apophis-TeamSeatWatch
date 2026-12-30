@@ -1,6 +1,8 @@
 import type { CSSProperties } from 'react';
 
 export type IconName =
+  | 'activity'
+  | 'chart'
   | 'workflow'
   | 'mothers'
   | 'children'
@@ -37,6 +39,8 @@ export type IconName =
   | 'terminal';
 
 const PATHS: Record<IconName, string> = {
+  activity: 'M3 12h4.2l2.4-6.2 4.3 12.4 2.5-6.2H21',
+  chart: 'M4 19.5h16M6.5 16V10M11.5 16V6M16.5 16v-4',
   workflow: 'M4 5.5h5.5v5.5H4zM14.5 5.5H20v5.5h-5.5zM9.25 14h5.5v5.5h-5.5zM9.5 8.25h5M12 11v3',
   mothers: 'M12 3l7 3.8v5.2c0 4.4-3 7.5-7 9-4-1.5-7-4.6-7-9V6.8L12 3z',
   children: 'M16 20.5v-1.8a3.8 3.8 0 0 0-3.8-3.8H6.8A3.8 3.8 0 0 0 3 18.7v1.8M9.5 11a3.6 3.6 0 1 0 0-7.2 3.6 3.6 0 0 0 0 7.2M21 20.5v-1.8a3.6 3.6 0 0 0-2.8-3.5M15.8 3.9a3.6 3.6 0 0 1 0 7',
@@ -90,7 +94,7 @@ export function Icon({
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth={1.55}
+      strokeWidth={1.5}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"

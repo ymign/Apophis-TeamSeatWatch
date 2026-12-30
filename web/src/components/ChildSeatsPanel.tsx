@@ -1,4 +1,4 @@
-import { ActionIcon, Alert, Badge, Button, Group, Table, Text, Tooltip } from '@mantine/core';
+import { Alert, Group, Table, Text, Tooltip } from '@mantine/core';
 import { useState } from 'react';
 import { api, downloadFile } from '../api';
 import { copyToClipboard } from '../shared/format';
@@ -6,20 +6,21 @@ import type { WorkspaceRunChildView, WorkspaceRunView } from '../types';
 import type { EditMaterialTarget } from './EditMaterialModal';
 import { Icon } from './Icons';
 import type { LogTarget } from './LogDrawer';
+import { MaterialCopyModal, type MaterialCopyTarget } from './MaterialCopyModal';
 import { ChildStepBar } from './StepProgress';
+import { Sub2StatusCell } from './Sub2StatusCell';
 
 const CHILD_STATUS_LABEL: Record<string, { label: string; colorVar: string }> = {
   pending: { label: '排队中', colorVar: 'var(--tsw-muted)' },
-  running: { label: '执行中', colorVar: 'var(--tsw-primary)' },
-  succeeded: { label: '已成Owner', colorVar: 'var(--tsw-bamboo)' },
-  failed: { label: '异常失败', colorVar: 'var(--tsw-cinnabar)' },
+  running: { label: '执行中', colorVar: 'var(--tsw-text)' },
+  succeeded: { label: '已成Owner', colorVar: 'var(--tsw-bamboo-text)' },
+  failed: { label: '异常失败', colorVar: 'var(--tsw-cinnabar-text)' },
   replaced: { label: '已移除', colorVar: 'var(--tsw-muted)' },
 };
 
 /**
- * 单空间下的我方邀请子号明细与单号异常处理子表：
- * 同时复用于「邀请并设 Owner Studio 弹窗展开行」与「母号空间详情弹窗」。
- * 显示每个子号的登录模式（邮箱OTP / 密码+2FA）、4 步进度、独立代理与诊断，并支持单号重试、修正凭据与导出。
+ * 单空间下的我方邀请子号明细、Sub2API OAuth 实时授权与单号操作子表：
+ * 同时复用于「母号空间详情弹窗」与「BatchStudio 展开行」。
  */
 export function ChildSeatsPanel({
   run,
@@ -33,11 +34,16 @@ export function ChildSeatsPanel({
   onEditMaterial: (target: EditMaterialTarget) => void;
 }) {
   const [busyChildId, setBusyChildId] = useState<string | null>(null);
-  const [exporting, setExporting] = useState(false);
+  const [authorizingBatch, setAuthorizingBatch] = useState(false);
+  const [stoppingSub2, setStoppingSub2] = useState(false);
+  const [exporting, setExporting] = useState<'txt' | 'sub2' | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copyModalTarget, setCopyModalTarget] = useState<MaterialCopyTarget | null>(null);
 
   const runIsActive = run.status === 'running';
+  const readySub2Count = run.children.filter((c) => c.hasSub2Json).length;
+  const authorizingSub2Count = run.children.filter((c) => c.sub2Status === 'authorizing').length;
 
   async function handleRetry(child: WorkspaceRunChildView) {
     setBusyChildId(child.childId);
@@ -52,27 +58,115 @@ export function ChildSeatsPanel({
     }
   }
 
-  async function handleExportRunChildren() {
-    setExporting(true);
+  async function handleAuthorizeSub2(childIds: string[]) {
+    if (!childIds.length) return;
+    if (childIds.length > 1) setAuthorizingBatch(true);
+    else setBusyChildId(childIds[0]!);
     setError(null);
     try {
-      const safeName = (run.workspaceName || run.motherEmail || 'workspace').replace(/[^a-zA-Z0-9._-]+/g, '_');
+      await api.authorizeChildrenSub2({
+        childIds,
+        runId: run.id,
+        workspaceId: run.platformWorkspaceId ?? undefined,
+      });
+      onMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '启动 Sub2API 授权失败');
+    } finally {
+      setAuthorizingBatch(false);
+      setBusyChildId(null);
+    }
+  }
+
+  async function handleDownloadSingleSub2(child: WorkspaceRunChildView) {
+    setError(null);
+    try {
+      const safeEmail = child.email.replace(/[^a-zA-Z0-9@._+-]/g, '_');
+      await downloadFile(
+        `/children/${encodeURIComponent(child.childId)}/sub2.json`,
+        `${safeEmail}-sub2api-import-oauth.json`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '下载 Sub2API JSON 失败');
+    }
+  }
+
+  async function handleExportBatchSub2() {
+    setExporting('sub2');
+    setError(null);
+    try {
+      const safeName = (run.workspaceName || run.motherEmail || 'workspace').replace(
+        /[^a-zA-Z0-9._-]+/g,
+        '_',
+      );
+      await downloadFile(
+        '/children/sub2/export',
+        `${safeName}-sub2api-import-oauth.json`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ runId: run.id }),
+        },
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '打包导出 Sub2API JSON 失败');
+    } finally {
+      setExporting(null);
+    }
+  }
+
+  async function handleExportRunChildren() {
+    setExporting('txt');
+    setError(null);
+    try {
+      const safeName = (run.workspaceName || run.motherEmail || 'workspace').replace(
+        /[^a-zA-Z0-9._-]+/g,
+        '_',
+      );
       await downloadFile(
         `/runs/${encodeURIComponent(run.id)}/export-children.txt`,
         `${safeName}-children.txt`,
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : '导出子号失败');
+      setError(err instanceof Error ? err.message : '导出子号账密失败');
     } finally {
-      setExporting(false);
+      setExporting(null);
+    }
+  }
+
+  async function handleStopSub2() {
+    setStoppingSub2(true);
+    setError(null);
+    try {
+      await api.stopChildrenSub2();
+      onMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '停止 Sub2API 授权失败');
+    } finally {
+      setStoppingSub2(false);
+    }
+  }
+
+  async function handleCopyMaterial(child: WorkspaceRunChildView) {
+    setError(null);
+    try {
+      const res = await api.getChildMaterialLine(child.childId);
+      const ok = await copyToClipboard(res.line);
+      if (ok) {
+        setCopiedKey(`mat-${child.childId}`);
+        window.setTimeout(() => setCopiedKey(null), 1500);
+      } else {
+        setCopyModalTarget({ childId: child.childId, email: res.email, line: res.line });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '读取原格式账密失败');
     }
   }
 
   async function handleCopyEmail(child: WorkspaceRunChildView) {
     const ok = await copyToClipboard(child.email);
     if (ok) {
-      setCopiedId(child.id);
-      window.setTimeout(() => setCopiedId(null), 1200);
+      setCopiedKey(`email-${child.id}`);
+      window.setTimeout(() => setCopiedKey(null), 1200);
     }
   }
 
@@ -94,125 +188,197 @@ export function ChildSeatsPanel({
         </Alert>
       ) : null}
 
-      <Group justify="space-between" align="center" mb={6}>
-        <Text size="xs" c="dimmed">
-          本空间追踪子号 {run.children.length} 个（已成 Owner {run.ownerCount} 个）
-        </Text>
-        <Button
-          size="compact-xs"
-          variant="default"
-          loading={exporting}
-          leftSection={<Icon name="download" size={12} />}
-          onClick={() => void handleExportRunChildren()}
-        >
-          导出本空间子号 (TXT)
-        </Button>
+      <Group justify="space-between" align="center" mb={8} wrap="wrap" gap={8}>
+        <span className="tsw-meta-line" style={{ fontSize: 12 }}>
+          <span>本空间追踪子号 {run.children.length} 个</span>
+          <span className="tsw-meta-sep">·</span>
+          <span>已成 Owner {run.ownerCount}</span>
+          <span className="tsw-meta-sep">·</span>
+          <span style={{ color: readySub2Count > 0 ? 'var(--tsw-bamboo-text)' : undefined }}>
+            已存 Sub2 JSON {readySub2Count}/{run.children.length}
+          </span>
+          {authorizingSub2Count > 0 ? (
+            <>
+              <span className="tsw-meta-sep">·</span>
+              <span style={{ color: 'var(--tsw-text)' }}>授权中 {authorizingSub2Count}</span>
+            </>
+          ) : null}
+        </span>
+
+        <Group gap={6} wrap="nowrap">
+          {authorizingSub2Count > 0 ? (
+            <button
+              type="button"
+              className="tsw-ghost-action"
+              style={{ color: 'var(--tsw-cinnabar-text)' }}
+              disabled={stoppingSub2}
+              onClick={() => void handleStopSub2()}
+            >
+              <Icon name="stop" size={12} />
+              <span>{stoppingSub2 ? '停止中...' : `停止授权 (${authorizingSub2Count})`}</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="tsw-soft-action"
+            disabled={authorizingBatch}
+            onClick={() => void handleAuthorizeSub2(run.children.map((c) => c.childId))}
+          >
+            <Icon name="spark" size={12} />
+            <span>{authorizingBatch ? '启动中...' : '批量授权 Sub2 JSON'}</span>
+          </button>
+          <button
+            type="button"
+            className="tsw-ghost-action"
+            disabled={readySub2Count === 0 || exporting !== null}
+            onClick={() => void handleExportBatchSub2()}
+          >
+            <Icon name="download" size={12} />
+            <span>打包导出 JSON ({readySub2Count})</span>
+          </button>
+          <button
+            type="button"
+            className="tsw-ghost-action"
+            disabled={exporting !== null}
+            onClick={() => void handleExportRunChildren()}
+          >
+            <Icon name="download" size={12} />
+            <span>导出账密 (导入格式)</span>
+          </button>
+        </Group>
       </Group>
 
-      <Table verticalSpacing={6} horizontalSpacing={10} highlightOnHover>
-        <Table.Thead>
-          <Table.Tr>
-            <Table.Th w={40}>#</Table.Th>
-            <Table.Th>子号邮箱 / 登录方式</Table.Th>
-            <Table.Th w={92}>状态</Table.Th>
-            <Table.Th>4 步进度（邀→登→入→Owner）</Table.Th>
-            <Table.Th w={156}>独立代理 / 诊断</Table.Th>
-            <Table.Th w={180} ta="right">
-              单号操作
-            </Table.Th>
-          </Table.Tr>
-        </Table.Thead>
-        <Table.Tbody>
-          {run.children.map((child) => {
-            const st = CHILD_STATUS_LABEL[child.status] ?? {
-              label: child.status,
-              colorVar: 'var(--tsw-muted)',
-            };
-            const isOwner = child.step === 'owner' && child.status === 'succeeded';
-            const isBusy = busyChildId === child.childId;
+      <div style={{ overflowX: 'auto' }}>
+        <Table verticalSpacing={7} horizontalSpacing={10} highlightOnHover>
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th w={34}>#</Table.Th>
+              <Table.Th>子号邮箱 / 凭据</Table.Th>
+              <Table.Th w={86}>入群状态</Table.Th>
+              <Table.Th>4 步进度</Table.Th>
+              <Table.Th>Sub2 JSON 授权与实时进度</Table.Th>
+              <Table.Th ta="right">单号操作</Table.Th>
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
+            {run.children.map((child) => {
+              const st = CHILD_STATUS_LABEL[child.status] ?? {
+                label: child.status,
+                colorVar: 'var(--tsw-muted)',
+              };
+              const isOwner = child.step === 'owner' && child.status === 'succeeded';
+              const isBusy = busyChildId === child.childId;
+              const isAuthorizing = child.sub2Status === 'authorizing';
 
-            return (
-              <Table.Tr key={child.id}>
-                <Table.Td>
-                  <Text size="xs" ff="monospace" c="dimmed">
-                    {child.ordinal}
-                  </Text>
-                </Table.Td>
-                <Table.Td>
-                  <Group gap={5} wrap="wrap">
-                    <button
-                      type="button"
-                      className="tsw-email-copy-btn"
-                      title="点击复制子号邮箱"
-                      onClick={() => void handleCopyEmail(child)}
-                    >
-                      <span className="tsw-mono-ellipsis">{child.email}</span>
-                      <Icon name={copiedId === child.id ? 'check' : 'copy'} size={12} />
-                    </button>
-                    {child.hasPickupUrl ? (
-                      <Badge size="xs" variant="light" color="blue">
-                        邮箱OTP
-                      </Badge>
-                    ) : (
-                      <Badge size="xs" variant="light" color="orange">
-                        密码登录
-                      </Badge>
-                    )}
-                    <Badge size="xs" variant="light" color={child.hasTotp ? 'teal' : 'gray'}>
-                      {child.hasTotp ? '2FA' : '无2FA'}
-                    </Badge>
-                  </Group>
-                </Table.Td>
-                <Table.Td>
-                  <span className="tsw-status-dot" style={{ color: st.colorVar, fontSize: 12 }}>
-                    {st.label}
-                  </span>
-                </Table.Td>
-                <Table.Td>
-                  <ChildStepBar step={child.step} status={child.status} />
-                </Table.Td>
-                <Table.Td>
-                  {child.errorMsg ? (
-                    <Tooltip label={child.errorMsg} multiline maw={340} withArrow>
-                      <Text size="xs" c="red" lineClamp={1} style={{ maxWidth: 160 }}>
-                        {child.errorMsg}
-                      </Text>
-                    </Tooltip>
-                  ) : child.activeProxyTag ? (
-                    <Badge
-                      size="xs"
-                      variant="outline"
-                      color="gray"
-                      style={{ fontFamily: 'var(--mantine-font-family-monospace)' }}
-                    >
-                      {child.activeProxyTag}
-                    </Badge>
-                  ) : (
-                    <Text size="xs" c="dimmed">
-                      {child.role === 'owner' ? 'Owner 已确认' : '—'}
+              return (
+                <Table.Tr key={child.id}>
+                  <Table.Td>
+                    <Text size="xs" ff="monospace" c="dimmed">
+                      {child.ordinal}
                     </Text>
-                  )}
-                </Table.Td>
-                <Table.Td>
-                  <Group gap={4} justify="flex-end" wrap="nowrap">
-                    {!isOwner ? (
-                      <>
-                        <Tooltip label={runIsActive ? '等待本轮结束后重试' : '仅重试该子号，已完成子号自动跳过'}>
-                          <Button
-                            size="compact-xs"
-                            variant="light"
-                            color="blue"
-                            disabled={runIsActive}
-                            loading={isBusy}
+                  </Table.Td>
+                  <Table.Td>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <button
+                        type="button"
+                        className="tsw-email-copy-btn"
+                        style={{ justifyContent: 'flex-start' }}
+                        title="点击复制子号邮箱"
+                        onClick={() => void handleCopyEmail(child)}
+                      >
+                        <span>{child.email}</span>
+                        <Icon name={copiedKey === `email-${child.id}` ? 'check' : 'copy'} size={12} />
+                      </button>
+                      <span className="tsw-meta-line" style={{ justifyContent: 'flex-start' }}>
+                        <span>{child.hasPickupUrl ? '邮箱 OTP' : '密码登录'}</span>
+                        <span className="tsw-meta-sep">·</span>
+                        <span>{child.hasTotp ? '2FA' : '无 2FA'}</span>
+                        {child.activeProxyTag ? (
+                          <>
+                            <span className="tsw-meta-sep">·</span>
+                            <span style={{ fontFamily: 'var(--tsw-font-mono)' }}>
+                              {child.activeProxyTag}
+                            </span>
+                          </>
+                        ) : null}
+                      </span>
+                    </div>
+                  </Table.Td>
+                  <Table.Td>
+                    <span className="tsw-status-dot" style={{ color: st.colorVar, fontSize: 12 }}>
+                      {st.label}
+                    </span>
+                    {child.errorMsg ? (
+                      <Tooltip label={child.errorMsg} multiline maw={340} withArrow>
+                        <Text size="xs" c="red" lineClamp={1} style={{ maxWidth: 110 }}>
+                          {child.errorMsg}
+                        </Text>
+                      </Tooltip>
+                    ) : null}
+                  </Table.Td>
+                  <Table.Td>
+                    <ChildStepBar step={child.step} status={child.status} />
+                  </Table.Td>
+                  <Table.Td>
+                    <Sub2StatusCell
+                      status={child.sub2Status}
+                      step={child.sub2Step}
+                      hasJson={child.hasSub2Json}
+                      expiresAt={child.sub2ExpiresAt}
+                      updatedAt={child.sub2UpdatedAt}
+                      workspaceId={child.sub2WorkspaceId}
+                      error={child.sub2Error}
+                    />
+                  </Table.Td>
+                  <Table.Td>
+                    <Group gap={3} justify="flex-end" wrap="nowrap">
+                      <button
+                        type="button"
+                        className={child.hasSub2Json ? 'tsw-ghost-action' : 'tsw-soft-action'}
+                        disabled={isAuthorizing || isBusy}
+                        title={
+                          child.hasSub2Json
+                            ? '重新执行 Codex OAuth 授权并覆盖数据库中的 Sub2API JSON'
+                            : '执行纯协议 Codex OAuth 授权获取 Sub2API JSON 并加密存入数据库'
+                        }
+                        onClick={() => void handleAuthorizeSub2([child.childId])}
+                      >
+                        {isAuthorizing ? '授权中...' : child.hasSub2Json ? '重获 JSON' : '授权 Sub2'}
+                      </button>
+
+                      {child.hasSub2Json ? (
+                        <button
+                          type="button"
+                          className="tsw-soft-action"
+                          title="导出该子号已存数据库的 Sub2API JSON 文件"
+                          onClick={() => void handleDownloadSingleSub2(child)}
+                        >
+                          导出 JSON
+                        </button>
+                      ) : null}
+
+                      <button
+                        type="button"
+                        className="tsw-ghost-action"
+                        title="按导入原格式复制 账号----密码----2FA----取件URL"
+                        onClick={() => void handleCopyMaterial(child)}
+                      >
+                        {copiedKey === `mat-${child.childId}` ? '已复制账密' : '复制账密'}
+                      </button>
+
+                      {!isOwner ? (
+                        <>
+                          <button
+                            type="button"
+                            className="tsw-ghost-action"
+                            disabled={runIsActive || isBusy}
                             onClick={() => void handleRetry(child)}
                           >
                             重试
-                          </Button>
-                        </Tooltip>
-                        <Tooltip label="修正该子号密码、2FA 密钥或取件 URL">
-                          <Button
-                            size="compact-xs"
-                            variant="default"
+                          </button>
+                          <button
+                            type="button"
+                            className="tsw-ghost-action"
                             disabled={runIsActive}
                             onClick={() =>
                               onEditMaterial({
@@ -225,15 +391,14 @@ export function ChildSeatsPanel({
                             }
                           >
                             修正
-                          </Button>
-                        </Tooltip>
-                      </>
-                    ) : null}
-                    <Tooltip label="查看该子号终端日志">
-                      <ActionIcon
-                        size="sm"
-                        variant="subtle"
-                        color="gray"
+                          </button>
+                        </>
+                      ) : null}
+
+                      <button
+                        type="button"
+                        className="tsw-ghost-action"
+                        title="查看该子号实时终端日志（含入群与 Sub2 授权步骤）"
                         onClick={() =>
                           onOpenLogs({
                             title: `子号 ${child.email}`,
@@ -242,16 +407,18 @@ export function ChildSeatsPanel({
                           })
                         }
                       >
-                        <Icon name="terminal" size={13} />
-                      </ActionIcon>
-                    </Tooltip>
-                  </Group>
-                </Table.Td>
-              </Table.Tr>
-            );
-          })}
-        </Table.Tbody>
-      </Table>
+                        日志
+                      </button>
+                    </Group>
+                  </Table.Td>
+                </Table.Tr>
+              );
+            })}
+          </Table.Tbody>
+        </Table>
+      </div>
+
+      <MaterialCopyModal target={copyModalTarget} onClose={() => setCopyModalTarget(null)} />
     </div>
   );
 }

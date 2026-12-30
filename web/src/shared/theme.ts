@@ -1,34 +1,20 @@
 import { createTheme, type ButtonProps, type MantineTheme } from '@mantine/core';
 
-// 参考图同款清朗晴山蓝 / 钴蓝主色阶
-const azure = [
-  '#eff6ff',
-  '#dbeafe',
-  '#bfdbfe',
-  '#93c5fd',
-  '#60a5fa',
-  '#3b82f6',
-  '#2563eb',
-  '#1d4ed8',
-  '#1e40af',
-  '#1e3a8a',
+// Obsidian / Zinc 极简黑白灰主色阶（对标 Linear / Vercel / 量序云工业级极简工作台）
+const ink = [
+  '#fafafa',
+  '#f4f4f5',
+  '#e4e4e7',
+  '#d4d4d8',
+  '#a1a1aa',
+  '#71717a',
+  '#52525b',
+  '#3f3f46',
+  '#27272a',
+  '#18181b',
 ] as const;
 
-// 天青辅助色
-const celadon = [
-  '#ecfeff',
-  '#cffafe',
-  '#a5f3fc',
-  '#67e8f9',
-  '#22d3ee',
-  '#06b6d4',
-  '#0891b2',
-  '#0e7490',
-  '#155e75',
-  '#164e63',
-] as const;
-
-// 清翠竹绿（存活 / 成功 / 所有者）
+// 克制语义色：仅用于微圆点、4px 进度条与极少数语义数值
 const bamboo = [
   '#ecfdf5',
   '#d1fae5',
@@ -42,7 +28,6 @@ const bamboo = [
   '#064e3b',
 ] as const;
 
-// 警示朱红（过期 / 失败 / 异常）
 const cinnabar = [
   '#fef2f2',
   '#fee2e2',
@@ -56,7 +41,6 @@ const cinnabar = [
   '#7f1d1d',
 ] as const;
 
-// 琥珀橙（部分完成 / 提醒）
 const amber = [
   '#fffbeb',
   '#fef3c7',
@@ -70,31 +54,20 @@ const amber = [
   '#78350f',
 ] as const;
 
-// 清爽冷灰中性色
-const slate = [
-  '#f8fafc',
-  '#f1f5f9',
-  '#e2e8f0',
-  '#cbd5e1',
-  '#94a3b8',
-  '#64748b',
-  '#475569',
-  '#334155',
-  '#1e293b',
-  '#0f172a',
-] as const;
-
 export const appTheme = createTheme({
-  primaryColor: 'azure',
-  primaryShade: { light: 6, dark: 5 },
+  primaryColor: 'ink',
+  primaryShade: { light: 9, dark: 0 },
+  autoContrast: true,
+  luminanceThreshold: 0.42,
   colors: {
-    azure,
-    jade: azure,
-    indigo: azure,
-    blue: azure,
-    celadon,
-    cyan: celadon,
-    teal: celadon,
+    ink,
+    azure: ink,
+    jade: ink,
+    indigo: ink,
+    blue: ink,
+    celadon: ink,
+    cyan: ink,
+    teal: bamboo,
     bamboo,
     green: bamboo,
     success: bamboo,
@@ -105,64 +78,128 @@ export const appTheme = createTheme({
     yellow: amber,
     orange: amber,
     warning: amber,
-    gray: slate,
+    gray: ink,
   },
   defaultRadius: '8px',
-  black: '#0f172a',
+  black: '#09090b',
   white: '#ffffff',
   fontFamily:
-    '"DM Sans", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Hiragino Sans GB", sans-serif',
-  fontFamilyMonospace: '"JetBrains Mono", ui-monospace, SFMono-Regular, monospace',
+    '"Geist Variable", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Hiragino Sans GB", sans-serif',
+  fontFamilyMonospace: '"Geist Mono Variable", ui-monospace, SFMono-Regular, monospace',
   headings: {
     fontFamily:
-      '"PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "DM Sans", sans-serif',
-    fontWeight: '600',
+      '"Geist Variable", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", sans-serif',
+    fontWeight: '500',
     sizes: {
-      h1: { fontSize: '24px', lineHeight: '1.3' },
-      h2: { fontSize: '18px', lineHeight: '1.35' },
-      h3: { fontSize: '16px', lineHeight: '1.4' },
-      h4: { fontSize: '14px', lineHeight: '1.45' },
+      h1: { fontSize: '21px', lineHeight: '1.25' },
+      h2: { fontSize: '17px', lineHeight: '1.3' },
+      h3: { fontSize: '14.5px', lineHeight: '1.35' },
+      h4: { fontSize: '13px', lineHeight: '1.4' },
     },
   },
-  fontSizes: { xs: '12px', sm: '13px', md: '14px', lg: '18px', xl: '24px' },
+  fontSizes: { xs: '12px', sm: '13px', md: '14px', lg: '17px', xl: '21px' },
   spacing: { xs: '8px', sm: '12px', md: '16px', lg: '20px', xl: '24px' },
   components: {
     Button: {
-      defaultProps: { size: 'xs', radius: 8 },
-      vars: (_theme: MantineTheme, props: ButtonProps) => ({
+      defaultProps: { size: 'xs', radius: 7 },
+      styles: {
         root: {
-          '--button-height':
-            props.size === 'xs'
-              ? '30px'
-              : props.size === 'sm'
-                ? '34px'
-                : props.size === 'lg'
-                  ? '40px'
-                  : '34px',
-          '--button-fz': props.size === 'xs' ? '12.5px' : '13px',
-          '--button-radius': '8px',
+          fontWeight: 500,
+          letterSpacing: '-0.005em',
         },
-      }),
+      },
+      vars: (_theme: MantineTheme, props: ButtonProps) => {
+        const isPrimaryFilled =
+          (!props.variant || props.variant === 'filled') &&
+          (!props.color ||
+            ['ink', 'azure', 'jade', 'indigo', 'blue', 'celadon', 'cyan'].includes(props.color));
+        const isDefault = props.variant === 'default';
+        return {
+          root: {
+            '--button-height':
+              props.size === 'xs'
+                ? '29px'
+                : props.size === 'sm'
+                  ? '33px'
+                  : props.size === 'lg'
+                    ? '38px'
+                    : '31px',
+            '--button-fz': props.size === 'xs' ? '12px' : '12.5px',
+            '--button-radius': '7px',
+            ...(isPrimaryFilled
+              ? {
+                  '--button-bg': 'var(--tsw-primary)',
+                  '--button-hover': 'var(--tsw-primary-hover)',
+                  '--button-color': 'var(--tsw-primary-fg)',
+                }
+              : isDefault
+                ? {
+                    '--button-bg': 'var(--tsw-surface)',
+                    '--button-hover': 'var(--tsw-hover)',
+                    '--button-bd': '1px solid var(--tsw-border-strong)',
+                    '--button-color': 'var(--tsw-text)',
+                  }
+                : {}),
+          },
+        };
+      },
     },
     ActionIcon: {
-      defaultProps: { radius: 8 },
+      defaultProps: { radius: 7 },
+    },
+    InputWrapper: {
+      styles: {
+        label: {
+          fontSize: '12px',
+          fontWeight: 500,
+          color: 'var(--tsw-text-secondary)',
+          marginBottom: '4px',
+        },
+        description: {
+          fontSize: '11px',
+          color: 'var(--tsw-muted)',
+          marginBottom: '5px',
+        },
+      },
     },
     Input: {
-      defaultProps: { radius: 8 },
-      styles: { input: { fontSize: '13px' } },
+      defaultProps: { radius: 7 },
+      styles: {
+        input: {
+          fontSize: '12.5px',
+          borderColor: 'var(--tsw-border-strong)',
+          backgroundColor: 'var(--tsw-surface)',
+        },
+      },
     },
-    Select: { defaultProps: { radius: 8 } },
-    NumberInput: { defaultProps: { radius: 8 } },
-    TextInput: { defaultProps: { radius: 8 } },
-    Textarea: { defaultProps: { radius: 8 } },
+    Select: { defaultProps: { radius: 7 } },
+    NumberInput: { defaultProps: { radius: 7 } },
+    TextInput: { defaultProps: { radius: 7 } },
+    Textarea: { defaultProps: { radius: 7 } },
     Checkbox: { defaultProps: { radius: 4, size: 'xs' } },
-    Badge: { defaultProps: { radius: 6, variant: 'light' } },
+    Badge: {
+      defaultProps: { radius: 6, variant: 'light' },
+      styles: { root: { fontWeight: 500, textTransform: 'none' } },
+    },
     Table: { defaultProps: { highlightOnHover: true, horizontalSpacing: 14, verticalSpacing: 10 } },
     Paper: { defaultProps: { radius: 10 } },
     Modal: { defaultProps: { radius: 12 } },
     Alert: { defaultProps: { radius: 8 } },
     Menu: { defaultProps: { radius: 10 } },
-    SegmentedControl: { defaultProps: { radius: 8 } },
+    SegmentedControl: {
+      defaultProps: { radius: 7 },
+      styles: {
+        root: {
+          backgroundColor: 'var(--tsw-surface-card)',
+          border: '1px solid var(--tsw-border)',
+          padding: '2px',
+        },
+        label: {
+          fontWeight: 500,
+          fontSize: '12px',
+        },
+      },
+    },
   },
   focusRing: 'auto',
 });

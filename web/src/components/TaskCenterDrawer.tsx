@@ -164,9 +164,12 @@ export function TaskCenterDrawer({
             <Stack gap="md" pr={6}>
               {runningBatches.length > 0 ? (
                 <Stack gap={8}>
-                  <Text size="xs" fw={700} c="blue">
-                    正在后台执行 ({runningBatches.length})
-                  </Text>
+                  <Group gap={6}>
+                    <span className="tsw-micro-dot" data-tone="live" />
+                    <Text size="xs" fw={600}>
+                      正在后台执行 ({runningBatches.length})
+                    </Text>
+                  </Group>
                   {runningBatches.map(renderCard)}
                 </Stack>
               ) : null}

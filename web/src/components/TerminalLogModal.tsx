@@ -141,8 +141,8 @@ export function TerminalLogModal({
       styles={{
         content: {
           overflow: 'hidden',
-          border: '1px solid #2b3548',
-          background: '#0f1623',
+          border: '1px solid #26262c',
+          background: '#0c0c0e',
         },
         body: {
           padding: 0,
@@ -170,9 +170,9 @@ export function TerminalLogModal({
               onChange={(e) => setKeyword(e.currentTarget.value)}
               styles={{
                 input: {
-                  background: '#1c2536',
-                  borderColor: '#314059',
-                  color: '#e2e8f0',
+                  background: '#18181b',
+                  borderColor: '#27272a',
+                  color: '#f4f4f5',
                   height: 28,
                   minHeight: 28,
                   fontSize: 12,
@@ -189,9 +189,9 @@ export function TerminalLogModal({
                 { value: 'proxy', label: `通道 (${counts.proxy})` },
               ]}
               styles={{
-                root: { background: '#1c2536' },
-                label: { color: '#cbd5e1' },
-                indicator: { background: '#2563eb' },
+                root: { background: '#18181b', border: '1px solid #27272a' },
+                label: { color: '#d4d4d8' },
+                indicator: { background: '#2e2e34' },
               }}
             />
           </Group>
@@ -248,7 +248,7 @@ export function TerminalLogModal({
         </div>
 
         <div className="tsw-terminal-footer">
-          <Text size="xs" c="#94a3b8" ff="monospace">
+          <Text size="xs" c="#a1a1aa" ff="monospace">
             显示 {merged.length} / 共 {counts.all} 行日志 · 实时同步中
           </Text>
           <Group gap={8}>
@@ -256,7 +256,7 @@ export function TerminalLogModal({
               size="xs"
               variant="subtle"
               color="gray"
-              c="#e2e8f0"
+              c="#e4e4e7"
               leftSection={<Icon name="refresh" size={13} />}
               loading={loading}
               onClick={() => void load()}
@@ -265,15 +265,31 @@ export function TerminalLogModal({
             </Button>
             <Button
               size="xs"
-              variant="light"
-              color={copied ? 'teal' : 'blue'}
+              variant="filled"
+              styles={{
+                root: {
+                  background: copied ? '#059669' : '#27272a',
+                  color: '#fafafa',
+                  border: '1px solid #3f3f46',
+                },
+              }}
               leftSection={<Icon name={copied ? 'check' : 'copy'} size={13} />}
               disabled={!merged.length}
               onClick={() => void handleCopy()}
             >
               {copied ? '已复制全文' : '复制全部日志'}
             </Button>
-            <Button size="xs" onClick={onClose}>
+            <Button
+              size="xs"
+              variant="filled"
+              styles={{
+                root: {
+                  background: '#fafafa',
+                  color: '#09090b',
+                },
+              }}
+              onClick={onClose}
+            >
               关闭
             </Button>
           </Group>

@@ -242,8 +242,6 @@ function WorkspaceSnapshotCard({
         <Group gap={6}>
           <Button
             size="compact-xs"
-            variant="light"
-            color="blue"
             disabled={runIsActive}
             leftSection={<Icon name="play" size={11} />}
             onClick={() => onOpenInvite(run.id)}
@@ -378,22 +376,25 @@ function WorkspaceSnapshotCard({
                             </button>
                           </Table.Td>
                           <Table.Td>
-                            <Badge
-                              size="xs"
-                              variant="light"
-                              color={isMother ? 'blue' : isOurChild ? 'teal' : 'gray'}
+                            <span
+                              className="tsw-subtle-tag"
+                              data-tone={isOurChild ? 'ok' : undefined}
                             >
                               {isMother ? '当前母号' : isOurChild ? '我方邀请子号' : '其他席位账号'}
-                            </Badge>
+                            </span>
                           </Table.Td>
                           <Table.Td>
-                            <Badge
-                              size="xs"
-                              variant={mem.role === 'owner' ? 'filled' : 'light'}
-                              color={roleMeta.badgeColor}
+                            <span
+                              className="tsw-dot-chip"
+                              data-tone={mem.role === 'owner' ? 'ok' : 'muted'}
+                              style={{ padding: '1px 8px', fontSize: 11.5 }}
                             >
+                              <span
+                                className="tsw-micro-dot"
+                                data-tone={mem.role === 'owner' ? 'ok' : 'muted'}
+                              />
                               {roleMeta.label}
-                            </Badge>
+                            </span>
                           </Table.Td>
                           <Table.Td>
                             <Group gap={6} justify="center" wrap="nowrap">
@@ -416,8 +417,7 @@ function WorkspaceSnapshotCard({
                                   <Menu.Target>
                                     <Button
                                       size="compact-xs"
-                                      variant={mem.role === 'member' ? 'default' : 'light'}
-                                      color={roleMeta.badgeColor}
+                                      variant="default"
                                       disabled={!canManage || (actingKey !== null && !isChangingRole)}
                                       loading={isChangingRole}
                                       rightSection={<Icon name="chevron-down" size={11} />}
@@ -652,24 +652,22 @@ export function MotherDetailModal({
           <div>
             <Group gap={8} wrap="wrap">
               {mother.remark ? (
-                <Badge size="sm" variant="light" color="indigo">
+                <span className="tsw-remark-pill" style={{ cursor: 'default' }}>
                   {mother.remark}
-                </Badge>
+                </span>
               ) : null}
               <Text fw={700} size="sm" ff="monospace">
                 {mother.email}
               </Text>
-              <Badge size="xs" variant="light" color={mother.hasTotp ? 'teal' : 'gray'}>
+              <span className="tsw-subtle-tag" data-tone={mother.hasTotp ? 'ok' : undefined}>
                 {mother.hasTotp ? '已配 2FA' : '无 2FA'}
-              </Badge>
+              </span>
               {mother.hasPickupUrl ? (
-                <Badge size="xs" variant="light" color="blue">
-                  已配取件URL
-                </Badge>
+                <span className="tsw-subtle-tag">已配取件 URL</span>
               ) : null}
-              <Badge size="xs" variant="light" color={mother.hasValidSession ? 'teal' : 'gray'}>
+              <span className="tsw-subtle-tag" data-tone={mother.hasValidSession ? 'ok' : undefined}>
                 {mother.hasValidSession ? '会话有效' : '需重新登录'}
-              </Badge>
+              </span>
               <span className="tsw-status-dot" style={{ color: st.colorVar, fontSize: 12 }}>
                 {st.label}
               </span>
@@ -688,8 +686,7 @@ export function MotherDetailModal({
           <Group gap={8}>
             <Button
               size="xs"
-              variant="light"
-              color="cyan"
+              variant="default"
               leftSection={<Icon name="refresh" size={13} />}
               onClick={() => {
                 onClose();

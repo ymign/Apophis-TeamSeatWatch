@@ -35,6 +35,7 @@ pub struct AppState {
 pub fn api_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/dashboard", get(get_dashboard))
+        .route("/telemetry/activity", get(get_activity_telemetry))
         .route("/events", get(sse_events))
         .route("/logs", get(list_logs))
         // 批量 Studio 任务与任务中心
@@ -62,11 +63,17 @@ pub fn api_router(state: AppState) -> Router {
         .route("/mothers/export", post(export_mothers))
         .route("/mothers/{id}", patch(update_mother))
         .route("/mothers/{id}/invite-children", post(invite_mother_children))
-        // 子号池
+        // 子号池与 Sub2API 授权导出
         .route("/children", get(list_children).delete(delete_children))
         .route("/children/import", post(import_children))
         .route("/children/export", post(export_children))
+        .route("/children/sub2/authorize", post(authorize_children_sub2))
+        .route("/children/sub2/stop", post(stop_children_sub2))
+        .route("/children/sub2/export", post(export_children_sub2_bundle))
         .route("/children/{id}", patch(update_child))
+        .route("/children/{id}/sub2.json", get(download_child_sub2_json))
+        .route("/children/{id}/material", get(get_child_material_line))
+        .route("/children/{id}/material.txt", get(download_child_material_txt))
         // 结果导出
         .route("/exports/owner-children.txt", get(export_owner_children_txt))
         .route("/exports/all-children.txt", get(export_all_children_txt))
@@ -224,6 +231,27 @@ async fn list_logs(
         )
         .await?;
     Ok(Json(items))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TelemetryQuery {
+    range: Option<String>,
+    mother_id: Option<String>,
+}
+
+async fn get_activity_telemetry(
+    State(state): State<AppState>,
+    Query(q): Query<TelemetryQuery>,
+) -> AppResult<Json<ActivityTelemetryView>> {
+    let view = state
+        .db
+        .activity_telemetry(
+            q.range.as_deref().unwrap_or("24h"),
+            q.mother_id.as_deref().filter(|s| !s.is_empty()),
+        )
+        .await?;
+    Ok(Json(view))
 }
 
 #[derive(Deserialize)]
@@ -586,6 +614,99 @@ async fn delete_children(
     Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
+async fn authorize_children_sub2(
+    State(state): State<AppState>,
+    Json(req): Json<AuthorizeChildrenSub2Request>,
+) -> AppResult<Json<AuthorizeChildrenSub2Response>> {
+    let resp = state
+        .pipeline
+        .trigger_children_sub2_auth(req.child_ids, req.run_id, req.workspace_id)
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn stop_children_sub2(
+    State(state): State<AppState>,
+) -> AppResult<Json<serde_json::Value>> {
+    let stopped = state.pipeline.stop_children_sub2_auth().await?;
+    Ok(Json(serde_json::json!({ "stopped": stopped })))
+}
+
+async fn download_child_sub2_json(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Response> {
+    let (email, json_body) = state.db.get_child_sub2_json(&id).await?;
+    let safe_email: String = email
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '+' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let filename = format!("{safe_email}-sub2api-import-oauth.json");
+    Ok(download_response(
+        &filename,
+        "application/json; charset=utf-8",
+        json_body,
+    ))
+}
+
+async fn export_children_sub2_bundle(
+    State(state): State<AppState>,
+    Json(req): Json<ExportSub2BundleRequest>,
+) -> AppResult<Response> {
+    let ids = if req.child_ids.is_empty() {
+        None
+    } else {
+        Some(req.child_ids.as_slice())
+    };
+    let (count, json_body) = state
+        .db
+        .export_children_sub2_bundle(ids, req.run_id.as_deref())
+        .await?;
+    let filename = format!("sub2api-import-oauth-{count}-accounts.json");
+    Ok(download_response(
+        &filename,
+        "application/json; charset=utf-8",
+        json_body,
+    ))
+}
+
+async fn get_child_material_line(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<ChildMaterialLineResponse>> {
+    let (email, line) = state.db.export_single_child_material_line(&id).await?;
+    Ok(Json(ChildMaterialLineResponse { email, line }))
+}
+
+async fn download_child_material_txt(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Response> {
+    let (email, line) = state.db.export_single_child_material_line(&id).await?;
+    let safe_email: String = email
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '+' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let filename = format!("{safe_email}-account.txt");
+    Ok(download_response(
+        &filename,
+        "text/plain; charset=utf-8",
+        format!("{line}\n"),
+    ))
+}
+
 async fn export_owner_children_txt(State(state): State<AppState>) -> AppResult<Response> {
     let text = state.db.export_children_txt(Some("owner")).await?;
     Ok(download_response(
@@ -915,5 +1036,17 @@ mod tests {
             direct_invite["batch"]["items"][0]["run"]["children"][0]["hasPickupUrl"],
             true
         );
+
+        // 停止 Sub2 授权接口可用性检查
+        let stop_sub2: serde_json::Value = client
+            .post(format!("{base}/children/sub2/stop"))
+            .header("X-TSW-Password", "secret-pass-123")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stop_sub2["stopped"], 0);
     }
 }

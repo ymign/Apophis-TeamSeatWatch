@@ -137,19 +137,20 @@ export function InviteChildrenModal({
             <Icon name="play" size={15} />
           </span>
           <div>
-            <Text fw={700} size="sm">
+            <Text fw={500} size="sm">
               导入子号并邀请设 Owner
             </Text>
-            <Group gap={6} wrap="wrap">
-              <Text size="xs" c="dimmed" ff="monospace">
+            <span className="tsw-meta-line">
+              <span style={{ fontFamily: 'var(--tsw-font-mono)' }}>
                 目标母号：{mother?.email ?? '—'}
-              </Text>
+              </span>
               {mother?.remark ? (
-                <Badge size="xs" variant="light" color="indigo">
-                  {mother.remark}
-                </Badge>
+                <>
+                  <span className="tsw-meta-sep">·</span>
+                  <span>{mother.remark}</span>
+                </>
               ) : null}
-            </Group>
+            </span>
           </div>
         </Group>
       }

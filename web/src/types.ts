@@ -81,6 +81,16 @@ export type MotherStep = 'pending' | 'login' | 'discover' | 'invite' | 'accept' 
 export type RunStatus = 'queued' | 'running' | 'completed' | 'partial' | 'failed' | 'skipped' | 'paused' | 'discovered';
 export type ChildStep = 'assigned' | 'invited' | 'accepting' | 'joined' | 'owner';
 export type ChildRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'replaced';
+export type Sub2Status = 'none' | 'authorizing' | 'ready' | 'failed';
+export type Sub2Step =
+  | 'idle'
+  | 'proxy'
+  | 'login'
+  | 'authorize'
+  | 'workspace'
+  | 'exchange'
+  | 'done'
+  | 'failed';
 
 export interface WorkspaceMemberSummary {
   memberId: string;
@@ -152,10 +162,18 @@ export interface ChildAccountView {
   runId?: string | null;
   motherEmail?: string | null;
   workspaceName?: string | null;
+  platformWorkspaceId?: string | null;
   childStep?: ChildStep | null;
   childRunStatus?: ChildRunStatus | null;
   errorCode?: string | null;
   errorMsg?: string | null;
+  sub2Status: Sub2Status;
+  sub2Step: Sub2Step;
+  hasSub2Json: boolean;
+  sub2WorkspaceId?: string | null;
+  sub2ExpiresAt?: string | null;
+  sub2UpdatedAt?: string | null;
+  sub2Error?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -175,6 +193,13 @@ export interface WorkspaceRunChildView {
   activeProxyTag?: string | null;
   errorCode?: string | null;
   errorMsg?: string | null;
+  sub2Status: Sub2Status;
+  sub2Step: Sub2Step;
+  hasSub2Json: boolean;
+  sub2WorkspaceId?: string | null;
+  sub2ExpiresAt?: string | null;
+  sub2UpdatedAt?: string | null;
+  sub2Error?: string | null;
   updatedAt: string;
 }
 
@@ -332,3 +357,42 @@ export type SseEvent =
   | { type: 'log_appended'; payload: ExecutionLogView }
   | { type: 'stats_changed' }
   | { type: 'proxy_changed' };
+
+export type ActivityRange = '1h' | '24h' | '7d';
+
+export interface ActivityBucketView {
+  startAt: string;
+  events: number;
+  errors: number;
+  ownerEvents: number;
+  avgLatencyMs: number;
+}
+
+export interface MotherTelemetryBrief {
+  events: number;
+  errors: number;
+  avgLatencyMs: number;
+  lastLatencyMs?: number | null;
+  sparkline: number[];
+}
+
+export interface ActivityTelemetryView {
+  range: ActivityRange;
+  motherId?: string | null;
+  totalEvents: number;
+  errorEvents: number;
+  ownerEvents: number;
+  avgLatencyMs: number;
+  buckets: ActivityBucketView[];
+  motherSparklines: Record<string, MotherTelemetryBrief>;
+}
+
+export interface AuthorizeChildrenSub2Response {
+  startedIds: string[];
+  skippedIds: string[];
+}
+
+export interface ChildMaterialLineResponse {
+  email: string;
+  line: string;
+}

@@ -247,7 +247,7 @@ pub struct MotherAccountView {
     pub updated_at: String,
 }
 
-/// 子号池视图。
+/// 子号池视图（含最新空间归属与 Sub2API OAuth 授权实时状态）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChildAccountView {
@@ -261,17 +261,27 @@ pub struct ChildAccountView {
     pub run_id: Option<String>,
     pub mother_email: Option<String>,
     pub workspace_name: Option<String>,
+    pub platform_workspace_id: Option<String>,
     /// assigned | invited | accepting | joined | owner
     pub child_step: Option<String>,
     /// pending | running | succeeded | failed | replaced
     pub child_run_status: Option<String>,
     pub error_code: Option<String>,
     pub error_msg: Option<String>,
+    /// none | authorizing | ready | failed
+    pub sub2_status: String,
+    /// idle | proxy | login | authorize | workspace | exchange | done | failed
+    pub sub2_step: String,
+    pub has_sub2_json: bool,
+    pub sub2_workspace_id: Option<String>,
+    pub sub2_expires_at: Option<String>,
+    pub sub2_updated_at: Option<String>,
+    pub sub2_error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
 
-/// 空间流水线下的单个子号状态（驱动子号 4 步微步骤条）。
+/// 空间流水线下的单个子号状态（驱动子号 4 步微步骤条与 Sub2 授权实时进度）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceRunChildView {
@@ -291,6 +301,15 @@ pub struct WorkspaceRunChildView {
     pub active_proxy_tag: Option<String>,
     pub error_code: Option<String>,
     pub error_msg: Option<String>,
+    /// none | authorizing | ready | failed
+    pub sub2_status: String,
+    /// idle | proxy | login | authorize | workspace | exchange | done | failed
+    pub sub2_step: String,
+    pub has_sub2_json: bool,
+    pub sub2_workspace_id: Option<String>,
+    pub sub2_expires_at: Option<String>,
+    pub sub2_updated_at: Option<String>,
+    pub sub2_error: Option<String>,
     pub updated_at: String,
 }
 
@@ -487,6 +506,75 @@ pub struct ExportAccountsRequest {
 
 fn default_export_format() -> String {
     "txt".to_string()
+}
+
+/// 实时总览时间分桶遥测节点（驱动 1h / 24h / 7d 走势图）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityBucketView {
+    pub start_at: String,
+    pub events: i64,
+    pub errors: i64,
+    pub owner_events: i64,
+    pub avg_latency_ms: i64,
+}
+
+/// 单个母号在当前时间窗内的简要活跃指标与 12 点微折线序列。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MotherTelemetryBrief {
+    pub events: i64,
+    pub errors: i64,
+    pub avg_latency_ms: i64,
+    pub last_latency_ms: Option<i64>,
+    pub sparkline: Vec<i64>,
+}
+
+/// 「实时总览」只读遥测汇总响应。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityTelemetryView {
+    pub range: String,
+    pub mother_id: Option<String>,
+    pub total_events: i64,
+    pub error_events: i64,
+    pub owner_events: i64,
+    pub avg_latency_ms: i64,
+    pub buckets: Vec<ActivityBucketView>,
+    pub mother_sparklines: std::collections::HashMap<String, MotherTelemetryBrief>,
+}
+
+/// 发起单号或批量子号 Codex OAuth 授权以生成/重新获取 Sub2API JSON。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizeChildrenSub2Request {
+    pub child_ids: Vec<String>,
+    pub run_id: Option<String>,
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizeChildrenSub2Response {
+    pub started_ids: Vec<String>,
+    pub skipped_ids: Vec<String>,
+}
+
+/// 批量打包导出 Sub2API JSON 请求。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSub2BundleRequest {
+    #[serde(default)]
+    pub child_ids: Vec<String>,
+    pub run_id: Option<String>,
+}
+
+/// 单子号原格式账密文本响应（用于一键复制或展示）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildMaterialLineResponse {
+    pub email: String,
+    pub line: String,
 }
 
 fn default_seat_mode() -> String {

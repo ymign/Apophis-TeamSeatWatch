@@ -1,9 +1,13 @@
 import type {
   ActiveProxyLeaseView,
+  ActivityRange,
+  ActivityTelemetryView,
   AppSettings,
+  AuthorizeChildrenSub2Response,
   BatchTaskDetailView,
   BatchTaskSummaryView,
   ChildAccountView,
+  ChildMaterialLineResponse,
   CreateBatchPayload,
   DashboardResponse,
   DirectInviteChildrenResponse,
@@ -100,6 +104,14 @@ export const api = {
     if (params?.search) qs.set('search', params.search);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<DashboardResponse>(`/dashboard${suffix}`);
+  },
+
+  telemetryActivity: (params?: { range?: ActivityRange | undefined; motherId?: string | undefined }) => {
+    const qs = new URLSearchParams();
+    if (params?.range) qs.set('range', params.range);
+    if (params?.motherId) qs.set('motherId', params.motherId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<ActivityTelemetryView>(`/telemetry/activity${suffix}`);
   },
 
   listBatches: (limit = 80) => request<BatchTaskSummaryView[]>(`/batches?limit=${limit}`),
@@ -262,6 +274,24 @@ export const api = {
       method: 'DELETE',
       body: JSON.stringify({ ids }),
     }),
+
+  authorizeChildrenSub2: (payload: {
+    childIds: string[];
+    runId?: string | undefined;
+    workspaceId?: string | undefined;
+  }) =>
+    request<AuthorizeChildrenSub2Response>('/children/sub2/authorize', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  stopChildrenSub2: () =>
+    request<{ stopped: number }>('/children/sub2/stop', {
+      method: 'POST',
+    }),
+
+  getChildMaterialLine: (id: string) =>
+    request<ChildMaterialLineResponse>(`/children/${encodeURIComponent(id)}/material`),
 
   getSettings: () => request<AppSettings>('/settings'),
   updateSettings: (payload: {

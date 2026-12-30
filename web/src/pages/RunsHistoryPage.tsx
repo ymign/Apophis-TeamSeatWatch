@@ -1,14 +1,10 @@
 import {
-  ActionIcon,
-  Badge,
-  Button,
   Group,
   Progress,
   SegmentedControl,
   Table,
   Text,
   TextInput,
-  Tooltip,
 } from '@mantine/core';
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
@@ -119,7 +115,27 @@ export function RunsHistoryPage({
 
   return (
     <div className="tsw-page-fill">
-      {/* 顶部双视图切换 */}
+      {/* 统一建筑页眉 */}
+      <div className="tsw-page-header">
+        <div>
+          <h1 className="tsw-page-title">运行记录</h1>
+          <p className="tsw-page-subtitle">
+            批量空间发现 / 定向邀请历史回溯与全局协议执行审计日志
+          </p>
+        </div>
+        <button
+          type="button"
+          className="tsw-ghost-action"
+          style={{ height: 29, padding: '0 10px' }}
+          disabled={view === 'batches' ? loadingBatches : logsLoading}
+          onClick={() => (view === 'batches' ? onReloadBatches() : void loadLogs())}
+        >
+          <Icon name="refresh" size={13} />
+          <span>{(view === 'batches' ? loadingBatches : logsLoading) ? '刷新中...' : '刷新数据'}</span>
+        </button>
+      </div>
+
+      {/* 极简下划线视图切换 */}
       <div className="tsw-tab-strip">
         <div className="tsw-status-tabs" role="tablist" aria-label="运行记录视图切换">
           <button
@@ -143,19 +159,6 @@ export function RunsHistoryPage({
             {logs.length > 0 ? <span className="tsw-status-tab-count">{logs.length}</span> : null}
           </button>
         </div>
-
-        <Group gap={8}>
-          <Tooltip label={view === 'batches' ? '刷新批次列表' : '刷新执行日志'}>
-            <ActionIcon
-              variant="default"
-              size={30}
-              loading={view === 'batches' ? loadingBatches : logsLoading}
-              onClick={() => (view === 'batches' ? onReloadBatches() : void loadLogs())}
-            >
-              <Icon name="refresh" size={14} />
-            </ActionIcon>
-          </Tooltip>
-        </Group>
       </div>
 
       {/* 视图 1：批量 Studio 历史批次 */}
@@ -214,33 +217,36 @@ export function RunsHistoryPage({
                       return (
                         <Table.Tr key={b.id}>
                           <Table.Td>
-                            <Text size="sm" fw={600}>
+                            <Text size="xs" fw={500} style={{ color: 'var(--tsw-text)' }}>
                               {b.title}
                             </Text>
-                            <Text size="xs" c="dimmed" ff="monospace">
-                              并发：{b.motherConcurrency}
-                              {!isDiscover ? ` / 子号 ${b.childConcurrency}` : ''}
+                            <Text size="xs" c="dimmed" ff="monospace" mt={2}>
+                              并发 {b.motherConcurrency}
+                              {!isDiscover ? ` · 子号 ${b.childConcurrency}` : ''}
                             </Text>
                           </Table.Td>
                           <Table.Td>
-                            <Group gap={5}>
-                              <Badge size="xs" variant="light" color={isDiscover ? 'cyan' : 'blue'}>
-                                {isDiscover ? '发现空间' : '邀请设Owner'}
-                              </Badge>
+                            <span className="tsw-meta-line">
+                              <span style={{ color: 'var(--tsw-text-secondary)' }}>
+                                {isDiscover ? '发现空间' : '邀请设 Owner'}
+                              </span>
                               {!isDiscover ? (
-                                <Badge size="xs" variant="outline" color="gray">
-                                  {b.seatMode === 'explicit'
-                                    ? `定向 ${b.targetSeats} 子号`
-                                    : b.seatMode === 'fill_all'
-                                      ? '填满空位'
-                                      : `上限 ${b.targetSeats}`}
-                                </Badge>
+                                <>
+                                  <span className="tsw-meta-sep">·</span>
+                                  <span>
+                                    {b.seatMode === 'explicit'
+                                      ? `定向 ${b.targetSeats} 子号`
+                                      : b.seatMode === 'fill_all'
+                                        ? '填满空位'
+                                        : `上限 ${b.targetSeats}`}
+                                  </span>
+                                </>
                               ) : null}
-                            </Group>
+                            </span>
                           </Table.Td>
                           <Table.Td>
                             <Group justify="space-between" mb={4}>
-                              <Text size="xs" ff="monospace" fw={600}>
+                              <Text size="xs" ff="monospace" fw={500}>
                                 {b.doneCount} / {b.totalCount}
                               </Text>
                               <Text size="xs" ff="monospace" c="dimmed">
@@ -249,40 +255,82 @@ export function RunsHistoryPage({
                             </Group>
                             <Progress
                               value={pct}
-                              size={5}
+                              size={3}
                               radius="xl"
                               animated={isRunning}
-                              color={b.failedCount > 0 && !isRunning ? 'orange' : isDiscover ? 'cyan' : 'blue'}
+                              color={
+                                b.failedCount > 0 && !isRunning
+                                  ? 'orange'
+                                  : pct === 100 && !isRunning
+                                    ? 'teal'
+                                    : 'ink'
+                              }
                             />
                           </Table.Td>
                           <Table.Td>
                             {isDiscover ? (
-                              <Group gap={6} wrap="wrap">
-                                <Badge size="xs" variant="light" color="teal">
+                              <span className="tsw-meta-line" style={{ fontFamily: 'var(--tsw-font-mono)' }}>
+                                <span
+                                  style={{
+                                    color:
+                                      b.availableSeatMothers > 0
+                                        ? 'var(--tsw-bamboo-text)'
+                                        : 'var(--tsw-muted)',
+                                  }}
+                                >
                                   有空位 {b.availableSeatMothers}
-                                </Badge>
-                                <Badge size="xs" variant="light" color="gray">
-                                  满席 {b.fullSeatMothers}
-                                </Badge>
-                                <Badge size="xs" variant="light" color={b.failedCount ? 'red' : 'gray'}>
+                                </span>
+                                <span className="tsw-meta-sep">·</span>
+                                <span>满席 {b.fullSeatMothers}</span>
+                                <span className="tsw-meta-sep">·</span>
+                                <span
+                                  style={{
+                                    color:
+                                      b.failedCount > 0
+                                        ? 'var(--tsw-cinnabar-text)'
+                                        : 'var(--tsw-muted)',
+                                  }}
+                                >
                                   失败 {b.failedCount}
-                                </Badge>
-                              </Group>
+                                </span>
+                              </span>
                             ) : (
-                              <Group gap={6} wrap="wrap">
-                                <Badge size="xs" variant="light" color="teal">
+                              <span className="tsw-meta-line" style={{ fontFamily: 'var(--tsw-font-mono)' }}>
+                                <span
+                                  style={{
+                                    color:
+                                      b.succeededCount > 0
+                                        ? 'var(--tsw-bamboo-text)'
+                                        : 'var(--tsw-muted)',
+                                  }}
+                                >
                                   完成 {b.succeededCount}
-                                </Badge>
-                                <Badge size="xs" variant="light" color="yellow">
+                                </span>
+                                <span className="tsw-meta-sep">·</span>
+                                <span
+                                  style={{
+                                    color:
+                                      b.partialCount > 0
+                                        ? 'var(--tsw-amber-text)'
+                                        : 'var(--tsw-muted)',
+                                  }}
+                                >
                                   部分 {b.partialCount}
-                                </Badge>
-                                <Badge size="xs" variant="light" color="gray">
-                                  跳过 {b.skippedCount}
-                                </Badge>
-                                <Badge size="xs" variant="light" color={b.failedCount ? 'red' : 'gray'}>
+                                </span>
+                                <span className="tsw-meta-sep">·</span>
+                                <span>跳过 {b.skippedCount}</span>
+                                <span className="tsw-meta-sep">·</span>
+                                <span
+                                  style={{
+                                    color:
+                                      b.failedCount > 0
+                                        ? 'var(--tsw-cinnabar-text)'
+                                        : 'var(--tsw-muted)',
+                                  }}
+                                >
                                   失败 {b.failedCount}
-                                </Badge>
-                              </Group>
+                                </span>
+                              </span>
                             )}
                           </Table.Td>
                           <Table.Td>
@@ -290,12 +338,12 @@ export function RunsHistoryPage({
                               className="tsw-status-dot"
                               style={{
                                 color: isRunning
-                                  ? 'var(--tsw-primary)'
+                                  ? 'var(--tsw-text)'
                                   : b.status === 'stopped'
-                                    ? 'var(--tsw-amber)'
+                                    ? 'var(--tsw-amber-text)'
                                     : b.failedCount > 0
-                                      ? 'var(--tsw-cinnabar)'
-                                      : 'var(--tsw-bamboo)',
+                                      ? 'var(--tsw-cinnabar-text)'
+                                      : 'var(--tsw-bamboo-text)',
                               }}
                             >
                               {isRunning ? '执行中' : b.status === 'stopped' ? '已停止' : '已结束'}
@@ -310,13 +358,13 @@ export function RunsHistoryPage({
                             </Text>
                           </Table.Td>
                           <Table.Td ta="right">
-                            <Button
-                              size="compact-xs"
-                              variant={isRunning ? 'filled' : 'light'}
+                            <button
+                              type="button"
+                              className={isRunning ? 'tsw-soft-action' : 'tsw-ghost-action'}
                               onClick={() => onOpenBatch(b)}
                             >
                               打开工作台
-                            </Button>
+                            </button>
                           </Table.Td>
                         </Table.Tr>
                       );
@@ -405,13 +453,16 @@ export function RunsHistoryPage({
                           </Text>
                         </Table.Td>
                         <Table.Td>
-                          <Badge
-                            size="xs"
-                            variant="light"
-                            color={l.level === 'error' ? 'red' : l.level === 'warn' ? 'orange' : 'teal'}
+                          <span
+                            className="tsw-dot-chip"
+                            data-tone={l.level === 'error' ? 'err' : l.level === 'warn' ? 'warn' : 'ok'}
                           >
+                            <span
+                              className="tsw-micro-dot"
+                              data-tone={l.level === 'error' ? 'err' : l.level === 'warn' ? 'warn' : 'ok'}
+                            />
                             {STAGE_LABELS[l.stage] ?? l.stage}
-                          </Badge>
+                          </span>
                         </Table.Td>
                         <Table.Td>
                           <Text size="xs" ff="monospace" lineClamp={1}>

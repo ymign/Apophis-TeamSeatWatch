@@ -11,9 +11,22 @@ export const STAGE_LABELS: Record<string, string> = {
   change_role: '修改角色',
   remove_member: '移除成员',
   revoke_invite: '撤回邀请',
+  sub2_auth: 'Sub2授权',
   done: '流程完结',
   retry: '单号重试',
   replace: '补位换号',
+};
+
+/** 子号 Sub2API OAuth 授权实时阶段中文标签。 */
+export const SUB2_STEP_LABELS: Record<string, string> = {
+  idle: '未开始',
+  proxy: '分配代理',
+  login: '登录/复用会话',
+  authorize: 'PKCE 授权',
+  workspace: '绑定空间',
+  exchange: '换取 Token',
+  done: '已入库',
+  failed: '授权失败',
 };
 
 /** 空间成员角色语义表（统一前后端中文角色名称与视觉配色）。 */
@@ -30,7 +43,7 @@ export const WORKSPACE_ROLE_META: Record<
   admin: {
     label: '管理员',
     fullLabel: '管理员 (Admin)',
-    badgeColor: 'blue',
+    badgeColor: 'gray',
     desc: '成员邀请与日常空间管理',
   },
   member: {
@@ -85,16 +98,16 @@ export function fuzzyMatchAny(query: string, targets: (string | null | undefined
   );
 }
 
-/** 流水线与母号状态配色语义表。 */
+/** 流水线与母号状态配色语义表（Obsidian / Zinc 极简高对比）。 */
 export const RUN_STATUS_META: Record<string, { label: string; colorVar: string; badgeColor: string }> = {
   pending: { label: '待运行', colorVar: 'var(--tsw-muted)', badgeColor: 'gray' },
   queued: { label: '排队中', colorVar: 'var(--tsw-muted)', badgeColor: 'gray' },
-  running: { label: '执行中', colorVar: 'var(--tsw-primary)', badgeColor: 'blue' },
-  discovered: { label: '已发现空间', colorVar: 'var(--tsw-celadon)', badgeColor: 'cyan' },
-  completed: { label: '全部成Owner', colorVar: 'var(--tsw-bamboo)', badgeColor: 'teal' },
-  partial: { label: '部分完成', colorVar: 'var(--tsw-amber)', badgeColor: 'yellow' },
-  failed: { label: '异常失败', colorVar: 'var(--tsw-cinnabar)', badgeColor: 'red' },
-  skipped: { label: '已跳过', colorVar: 'var(--tsw-amber)', badgeColor: 'orange' },
+  running: { label: '执行中', colorVar: 'var(--tsw-text)', badgeColor: 'ink' },
+  discovered: { label: '已发现空间', colorVar: 'var(--tsw-text-secondary)', badgeColor: 'gray' },
+  completed: { label: '全部成Owner', colorVar: 'var(--tsw-bamboo-text)', badgeColor: 'teal' },
+  partial: { label: '部分完成', colorVar: 'var(--tsw-amber-text)', badgeColor: 'yellow' },
+  failed: { label: '异常失败', colorVar: 'var(--tsw-cinnabar-text)', badgeColor: 'red' },
+  skipped: { label: '已跳过', colorVar: 'var(--tsw-amber-text)', badgeColor: 'orange' },
   paused: { label: '已停止', colorVar: 'var(--tsw-muted)', badgeColor: 'gray' },
 };
 
@@ -180,6 +193,20 @@ export function formatDateOnly(iso?: string | null): string {
   return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
 }
 
+export function formatRelativeTime(iso?: string | null): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
+  if (diffSec < 60) return '刚刚';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour}h前`;
+  const diffDay = Math.floor(diffHour / 24);
+  return `${diffDay}d前`;
+}
+
 export function workspaceRemainingSeats(ws: {
   seatLimit?: number | null;
   seatUsed?: number | null;
@@ -205,6 +232,10 @@ export type MotherOwnerCategory = 'none' | 'partial' | 'completed';
 export interface MotherComputedMeta {
   discoveredCount: number;
   ownerWorkspaces: MotherWorkspaceSummary[];
+  /** 所有已发现空间在籍/已占席位总和 */
+  totalSeatUsed: number;
+  /** 所有已发现空间总席位上限之和 */
+  totalSeatLimit: number;
   /** 所有 Owner 空间剩余可用空位总和（已扣除暂缓席位） */
   totalRemainingSeats: number;
   /** 所有空间暂缓席位（待接受邀请）总和 */
@@ -217,11 +248,13 @@ export interface MotherComputedMeta {
 
 /**
  * 统一计算母号的空间发现分类、剩余空位汇总、暂缓席位汇总与 Owner 进度分类，
- * 供「母号管理」顶部标签、折叠多维筛选器与顶部概览栏复用。
+ * 供「实时总览」「母号管理」顶部标签、折叠多维筛选器与侧栏速览复用。
  */
 export function computeMotherMeta(m: MotherAccountView): MotherComputedMeta {
   const workspaces = m.workspaces ?? [];
   const ownerWorkspaces = workspaces.filter((w) => w.role === 'owner');
+  let totalSeatUsed = 0;
+  let totalSeatLimit = 0;
   let totalRemainingSeats = 0;
   let totalPendingSeats = 0;
   let knownSeatOwnerWs = 0;
@@ -229,6 +262,8 @@ export function computeMotherMeta(m: MotherAccountView): MotherComputedMeta {
   let allOwnerFull = ownerWorkspaces.length > 0;
 
   for (const ws of workspaces) {
+    totalSeatUsed += ws.memberCount ?? ws.seatUsed ?? 0;
+    totalSeatLimit += ws.seatLimit ?? 0;
     totalPendingSeats += ws.pendingInvitesCount ?? 0;
   }
 
@@ -290,6 +325,8 @@ export function computeMotherMeta(m: MotherAccountView): MotherComputedMeta {
   return {
     discoveredCount: workspaces.length,
     ownerWorkspaces,
+    totalSeatUsed,
+    totalSeatLimit,
     totalRemainingSeats,
     totalPendingSeats,
     hasAvailableSeat,

@@ -1,7 +1,6 @@
 import {
   ActionIcon,
   Alert,
-  Badge,
   Button,
   Checkbox,
   Group,
@@ -20,6 +19,7 @@ import type { EditMaterialTarget } from '../components/EditMaterialModal';
 import { Icon } from '../components/Icons';
 import type { LogTarget } from '../components/LogDrawer';
 import { PaginationFooter } from '../components/PaginationFooter';
+import { SeatProgressBar } from '../components/SeatProgressBar';
 import {
   computeMotherMeta,
   copyToClipboard,
@@ -410,36 +410,28 @@ export function MothersPage({
 
   return (
     <div className="tsw-page-fill">
-      {/* 顶部快捷状态预设标签 + 导入导出 */}
-      <div className="tsw-tab-strip">
-        <div className="tsw-status-tabs" role="tablist" aria-label="母号状态快捷筛选">
-          {PRESET_TABS.map((tab) => (
-            <button
-              key={tab.value}
-              type="button"
-              role="tab"
-              className="tsw-status-tab"
-              data-active={preset === tab.value || undefined}
-              onClick={() => setPreset(tab.value)}
-            >
-              <span>{tab.label}</span>
-              <span className="tsw-status-tab-count">{tabCounts[tab.value] ?? 0}</span>
-            </button>
-          ))}
+      {/* 统一建筑页眉：左侧标题与说明，右侧导出与唯一实心主按钮 */}
+      <div className="tsw-page-header">
+        <div>
+          <h1 className="tsw-page-title">母号管理</h1>
+          <p className="tsw-page-subtitle">
+            共 {mothers.length} 个母号 · 支持备注模糊搜索、完整空间席位监控与现场导入子号设 Owner
+          </p>
         </div>
 
-        <Group gap={8}>
+        <Group gap={6}>
           <Menu shadow="md" width={220} position="bottom-end">
             <Menu.Target>
-              <Button
-                variant="default"
-                size="xs"
-                loading={busy}
-                leftSection={<Icon name="download" size={13} />}
-                rightSection={<Icon name="chevron-down" size={12} />}
+              <button
+                type="button"
+                className="tsw-ghost-action"
+                style={{ height: 29, padding: '0 10px' }}
+                disabled={busy}
               >
-                导出
-              </Button>
+                <Icon name="download" size={13} />
+                <span>导出</span>
+                <Icon name="chevron-down" size={12} />
+              </button>
             </Menu.Target>
             <Menu.Dropdown>
               <Menu.Label>母号导出 ({filtered.length})</Menu.Label>
@@ -476,6 +468,25 @@ export function MothersPage({
             导入母号
           </Button>
         </Group>
+      </div>
+
+      {/* 极简下划线状态标签条 */}
+      <div className="tsw-tab-strip">
+        <div className="tsw-status-tabs" role="tablist" aria-label="母号状态快捷筛选">
+          {PRESET_TABS.map((tab) => (
+            <button
+              key={tab.value}
+              type="button"
+              role="tab"
+              className="tsw-status-tab"
+              data-active={preset === tab.value || undefined}
+              onClick={() => setPreset(tab.value)}
+            >
+              <span>{tab.label}</span>
+              <span className="tsw-status-tab-count">{tabCounts[tab.value] ?? 0}</span>
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* 可折叠多维结构化筛选卡片 */}
@@ -559,8 +570,7 @@ export function MothersPage({
             />
             <Button
               size="xs"
-              variant={filterOpen || activeFilterChips.length > 0 ? 'light' : 'default'}
-              color={activeFilterChips.length > 0 ? 'blue' : 'gray'}
+              variant={filterOpen || activeFilterChips.length > 0 ? 'filled' : 'default'}
               leftSection={<Icon name="filter" size={13} />}
               onClick={() => setFilterOpen((v) => !v)}
             >
@@ -568,8 +578,7 @@ export function MothersPage({
             </Button>
             <Button
               size="xs"
-              variant={runningBatchCount > 0 ? 'light' : 'default'}
-              color={runningBatchCount > 0 ? 'blue' : 'gray'}
+              variant={runningBatchCount > 0 ? 'filled' : 'default'}
               leftSection={<Icon name="layers" size={13} />}
               onClick={onOpenTaskCenter}
             >
@@ -588,8 +597,7 @@ export function MothersPage({
           <Group gap={8} wrap="wrap">
             <Button
               size="xs"
-              variant="light"
-              color="cyan"
+              variant="default"
               leftSection={<Icon name="compass" size={13} />}
               onClick={triggerBatchDiscover}
             >
@@ -826,25 +834,31 @@ export function MothersPage({
                             <span className="tsw-email-full">{m.email}</span>
                             <Icon name={copiedId === m.id ? 'check' : 'copy'} size={12} />
                           </button>
-                          <Group gap={5} justify="center" wrap="nowrap">
-                            <Badge size="xs" variant="light" color={m.hasTotp ? 'teal' : 'gray'}>
-                              {m.hasTotp ? '2FA' : '无2FA'}
-                            </Badge>
+                          <span className="tsw-meta-line">
+                            <span>{m.hasTotp ? '2FA' : '无 2FA'}</span>
                             {m.hasPickupUrl ? (
-                              <Badge size="xs" variant="light" color="blue">
-                                取件URL
-                              </Badge>
+                              <>
+                                <span className="tsw-meta-sep">·</span>
+                                <span>取件 URL</span>
+                              </>
                             ) : null}
+                            <span className="tsw-meta-sep">·</span>
                             {m.hasValidSession ? (
-                              <Badge size="xs" variant="light" color="cyan">
+                              <span
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  color: 'var(--tsw-bamboo-text)',
+                                }}
+                              >
+                                <span className="tsw-micro-dot" data-tone="ok" />
                                 会话有效
-                              </Badge>
+                              </span>
                             ) : (
-                              <Text size="xs" c="dimmed">
-                                需登录
-                              </Text>
+                              <span>需登录</span>
                             )}
-                          </Group>
+                          </span>
                         </Stack>
                       </Table.Td>
 
@@ -868,29 +882,38 @@ export function MothersPage({
                                     <span className="tsw-ws-name" title={ws.name}>
                                       {ws.name}
                                     </span>
-                                    <Group gap={4} justify="center" wrap="nowrap">
-                                      <Badge
-                                        size="xs"
-                                        variant="light"
-                                        color={roleInfo.badgeColor}
-                                      >
-                                        {roleInfo.label}
-                                      </Badge>
+                                    <span className="tsw-meta-line">
+                                      <span>{roleInfo.label}</span>
                                       {ws.subscriptionActive != null ? (
-                                        <Badge
-                                          size="xs"
-                                          variant="light"
-                                          color={ws.subscriptionActive ? 'teal' : 'red'}
-                                        >
-                                          {ws.subscriptionActive ? '正常' : '异常'}
-                                        </Badge>
+                                        <>
+                                          <span className="tsw-meta-sep">·</span>
+                                          <span
+                                            style={{
+                                              display: 'inline-flex',
+                                              alignItems: 'center',
+                                              gap: 4,
+                                              color: ws.subscriptionActive
+                                                ? 'var(--tsw-bamboo-text)'
+                                                : 'var(--tsw-cinnabar-text)',
+                                            }}
+                                          >
+                                            <span
+                                              className="tsw-micro-dot"
+                                              data-tone={ws.subscriptionActive ? 'ok' : 'err'}
+                                            />
+                                            {ws.subscriptionActive ? '正常' : '异常'}
+                                          </span>
+                                        </>
                                       ) : null}
                                       {ws.activeUntil ? (
-                                        <Text size="xs" c="dimmed" ff="monospace">
-                                          至 {formatDateOnly(ws.activeUntil)}
-                                        </Text>
+                                        <>
+                                          <span className="tsw-meta-sep">·</span>
+                                          <span style={{ fontFamily: 'var(--tsw-font-mono)' }}>
+                                            至 {formatDateOnly(ws.activeUntil)}
+                                          </span>
+                                        </>
                                       ) : null}
-                                    </Group>
+                                    </span>
                                   </button>
                                 </Tooltip>
                               );
@@ -913,7 +936,8 @@ export function MothersPage({
                             {m.workspaces.map((ws) => {
                               const rem = workspaceRemainingSeats(ws);
                               const pending = ws.pendingInvitesCount ?? 0;
-                              const members = ws.memberCount ?? ws.seatUsed;
+                              const members = ws.memberCount ?? ws.seatUsed ?? 0;
+                              const limit = ws.seatLimit ?? 0;
                               return (
                                 <button
                                   key={`seat-${ws.runId}`}
@@ -922,23 +946,36 @@ export function MothersPage({
                                   onClick={() => onOpenDetail(m)}
                                   title="点击查看空间全部成员、暂缓席位与移除成员"
                                 >
-                                  <Badge size="xs" variant="light" color="gray">
-                                    成员 {members ?? '—'}/{ws.seatLimit ?? '—'}
-                                  </Badge>
-                                  <Badge
-                                    size="xs"
-                                    variant="light"
-                                    color={rem != null && rem > 0 ? 'blue' : 'gray'}
+                                  <SeatProgressBar
+                                    occupied={members}
+                                    pending={pending}
+                                    limit={limit}
+                                    width={52}
+                                  />
+                                  <span
+                                    style={{
+                                      fontFamily: 'var(--tsw-font-mono)',
+                                      fontSize: 11.5,
+                                      fontWeight: rem != null && rem > 0 ? 500 : 400,
+                                      color:
+                                        rem != null && rem > 0
+                                          ? 'var(--tsw-bamboo-text)'
+                                          : 'var(--tsw-muted)',
+                                    }}
                                   >
-                                    可用 {rem ?? '—'}
-                                  </Badge>
-                                  <Badge
-                                    size="xs"
-                                    variant="light"
-                                    color={pending > 0 ? 'orange' : 'gray'}
-                                  >
-                                    暂缓 {pending}
-                                  </Badge>
+                                    空 {rem ?? '—'}
+                                  </span>
+                                  {pending > 0 ? (
+                                    <span
+                                      style={{
+                                        fontFamily: 'var(--tsw-font-mono)',
+                                        fontSize: 11.5,
+                                        color: 'var(--tsw-amber-text)',
+                                      }}
+                                    >
+                                      暂缓 {pending}
+                                    </span>
+                                  ) : null}
                                 </button>
                               );
                             })}
@@ -967,74 +1004,68 @@ export function MothersPage({
                               </Text>
                             </Tooltip>
                           ) : m.ownerChildrenCount > 0 ? (
-                            <Text size="xs" c="teal">
+                            <span className="tsw-meta-line" style={{ fontFamily: 'var(--tsw-font-mono)' }}>
                               已设 {m.ownerChildrenCount} 位 Owner
-                            </Text>
+                            </span>
                           ) : null}
                         </Stack>
                       </Table.Td>
 
                       <Table.Td>
-                        <Group gap={4} justify="center" wrap="nowrap">
+                        <Group gap={2} justify="center" wrap="nowrap">
                           {m.workspaces && m.workspaces.length > 0 ? (
                             <>
                               <Tooltip label="查看空间状态、其他席位账号、移除成员或撤回暂缓邀请">
-                                <Button
-                                  variant="light"
-                                  color="cyan"
-                                  size="compact-xs"
+                                <button
+                                  type="button"
+                                  className="tsw-ghost-action"
                                   onClick={() => onOpenDetail(m)}
                                 >
                                   成员
-                                </Button>
+                                </button>
                               </Tooltip>
                               <Tooltip label="联网刷新该母号最新空间成员、可用席位与暂缓席位">
-                                <Button
-                                  variant="subtle"
-                                  color="cyan"
-                                  size="compact-xs"
+                                <button
+                                  type="button"
+                                  className="tsw-ghost-action"
                                   onClick={() => onOpenStudio('discover', [m.id])}
                                 >
                                   同步
-                                </Button>
+                                </button>
                               </Tooltip>
                             </>
                           ) : (
                             <Tooltip label="登录母号并扫描其 Team 空间状态与席位">
-                              <Button
-                                variant="light"
-                                color="cyan"
-                                size="compact-xs"
+                              <button
+                                type="button"
+                                className="tsw-soft-action"
                                 onClick={() => onOpenStudio('discover', [m.id])}
                               >
                                 发现空间
-                              </Button>
+                              </button>
                             </Tooltip>
                           )}
                           <Tooltip label="弹出窗口现场导入需要邀请的子号（4 段含取件 URL 优先邮箱验证码登录）">
-                            <Button
-                              variant="light"
-                              color="blue"
-                              size="compact-xs"
+                            <button
+                              type="button"
+                              className={meta.totalRemainingSeats > 0 ? 'tsw-soft-action' : 'tsw-ghost-action'}
                               onClick={() => onOpenInviteModal(m)}
                             >
                               邀请
-                            </Button>
+                            </button>
                           </Tooltip>
-                          <Button
-                            variant="subtle"
-                            color="gray"
-                            size="compact-xs"
+                          <button
+                            type="button"
+                            className="tsw-ghost-action"
                             onClick={() =>
                               onOpenLogs({ title: `母号 ${m.email}`, motherId: m.id })
                             }
                           >
                             日志
-                          </Button>
-                          <Button
-                            variant="subtle"
-                            color="gray"
-                            size="compact-xs"
+                          </button>
+                          <button
+                            type="button"
+                            className="tsw-ghost-action"
                             onClick={() =>
                               onEditMaterial({
                                 kind: 'mother',
@@ -1047,7 +1078,7 @@ export function MothersPage({
                             }
                           >
                             修正
-                          </Button>
+                          </button>
                         </Group>
                       </Table.Td>
                     </Table.Tr>

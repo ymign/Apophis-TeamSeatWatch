@@ -321,14 +321,48 @@ impl Database {
                     .await
                     .map_err(|e| format!("迁移 mother_accounts.remark 列失败: {e}"))?;
             }
+            if table == "child_accounts" {
+                let sub2_migrations = [
+                    ("sub2_json_enc", "TEXT"),
+                    ("sub2_status", "TEXT NOT NULL DEFAULT 'none'"),
+                    ("sub2_step", "TEXT NOT NULL DEFAULT 'idle'"),
+                    ("sub2_workspace_id", "TEXT"),
+                    ("sub2_expires_at", "TEXT"),
+                    ("sub2_updated_at", "TEXT"),
+                    ("sub2_error", "TEXT"),
+                ];
+                for (col_name, col_def) in sub2_migrations {
+                    if !cols.iter().any(|r| r.get::<String, _>("name") == col_name) {
+                        sqlx::query(&format!(
+                            "ALTER TABLE child_accounts ADD COLUMN {col_name} {col_def}"
+                        ))
+                        .execute(&self.pool)
+                        .await
+                        .map_err(|e| format!("迁移 child_accounts.{col_name} 列失败: {e}"))?;
+                    }
+                }
+            }
         }
 
         Ok(())
     }
 
-    /// 启动时自动清理上次异常退出的 running 状态，将运行中任务安全回退为 paused，便于用户一键续跑。
+    /// 启动时自动清理上次异常退出的 running / authorizing 状态，便于用户一键续跑或重新授权。
     async fn recover_interrupted_runs(&self) -> Result<(), String> {
         let now = now_iso();
+        sqlx::query(
+            r#"
+            UPDATE child_accounts
+            SET sub2_status = CASE WHEN sub2_json_enc IS NOT NULL AND sub2_json_enc != '' THEN 'ready' ELSE 'none' END,
+                sub2_step = CASE WHEN sub2_json_enc IS NOT NULL AND sub2_json_enc != '' THEN 'done' ELSE 'idle' END,
+                updated_at = ?
+            WHERE sub2_status = 'authorizing'
+            "#,
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("恢复中断子号 Sub2 授权状态失败: {e}"))?;
         sqlx::query(
             "UPDATE workspace_runs SET status = 'paused', active_proxy_tag = NULL, updated_at = ? WHERE status = 'running'",
         )
@@ -1152,9 +1186,11 @@ impl Database {
         let rows = sqlx::query(
             r#"
             SELECT
-                c.id, c.email, c.has_totp, c.has_pickup_url, c.session_expires_at, c.pool_status, c.created_at, c.updated_at,
+                c.id, c.email, c.has_totp, c.has_pickup_url, c.session_expires_at, c.pool_status,
+                c.sub2_status, c.sub2_step, c.sub2_json_enc, c.sub2_workspace_id, c.sub2_expires_at, c.sub2_updated_at, c.sub2_error,
+                c.created_at, c.updated_at,
                 rc.run_id, rc.step AS child_step, rc.status AS child_run_status, rc.error_code, rc.error_msg,
-                r.workspace_name, m.email AS mother_email
+                r.workspace_name, r.platform_workspace_id, m.email AS mother_email
             FROM child_accounts c
             LEFT JOIN workspace_run_children rc ON rc.id = (
                 SELECT rc2.id FROM workspace_run_children rc2
@@ -1177,8 +1213,17 @@ impl Database {
         for row in rows {
             let email: String = row.get("email");
             let pool_status: String = row.get("pool_status");
+            let mother_email: Option<String> = row.get("mother_email");
+            let workspace_name: Option<String> = row.get("workspace_name");
             if let Some(ref q) = search_lc {
-                if !email.contains(q) {
+                let matched = email.to_ascii_lowercase().contains(q)
+                    || mother_email
+                        .as_deref()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains(q))
+                    || workspace_name
+                        .as_deref()
+                        .is_some_and(|w| w.to_ascii_lowercase().contains(q));
+                if !matched {
                     continue;
                 }
             }
@@ -1192,6 +1237,8 @@ impl Database {
                 .as_deref()
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .is_some_and(|dt| dt.with_timezone(&Utc) > now);
+            let sub2_json_enc: Option<String> = row.get("sub2_json_enc");
+            let has_sub2_json = sub2_json_enc.as_deref().is_some_and(|s| !s.is_empty());
 
             list.push(ChildAccountView {
                 id: row.get("id"),
@@ -1201,17 +1248,248 @@ impl Database {
                 has_valid_session,
                 pool_status,
                 run_id: row.get("run_id"),
-                mother_email: row.get("mother_email"),
-                workspace_name: row.get("workspace_name"),
+                mother_email,
+                workspace_name,
+                platform_workspace_id: row.get("platform_workspace_id"),
                 child_step: row.get("child_step"),
                 child_run_status: row.get("child_run_status"),
                 error_code: row.get("error_code"),
                 error_msg: row.get("error_msg"),
+                sub2_status: row.get("sub2_status"),
+                sub2_step: row.get("sub2_step"),
+                has_sub2_json,
+                sub2_workspace_id: row.get("sub2_workspace_id"),
+                sub2_expires_at: row.get("sub2_expires_at"),
+                sub2_updated_at: row.get("sub2_updated_at"),
+                sub2_error: row.get("sub2_error"),
                 created_at: row.get("created_at"),
                 updated_at: row.get("updated_at"),
             });
         }
         Ok(list)
+    }
+
+    /// 查询子号最近一条有效空间流水线上下文（用于在子号池页单独触发 Sub2 授权时自动绑定其 Team 空间并关联日志）。
+    pub async fn get_child_workspace_context(
+        &self,
+        child_id: &str,
+    ) -> AppResult<(Option<String>, Option<String>, Option<String>, Option<String>)> {
+        let row = sqlx::query(
+            r#"
+            SELECT rc.run_id, r.mother_id, m.email AS mother_email, r.platform_workspace_id
+            FROM workspace_run_children rc
+            JOIN workspace_runs r ON r.id = rc.run_id
+            JOIN mother_accounts m ON m.id = r.mother_id
+            WHERE rc.child_id = ? AND rc.status != 'replaced'
+            ORDER BY rc.updated_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(child_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(match row {
+            Some(r) => (
+                r.get("run_id"),
+                r.get("mother_id"),
+                r.get("mother_email"),
+                r.get("platform_workspace_id"),
+            ),
+            None => (None, None, None, None),
+        })
+    }
+
+    /// 实时更新子号 Sub2API OAuth 授权状态与当前执行阶段（驱动前端实时进度条）。
+    pub async fn update_child_sub2_progress(
+        &self,
+        child_id: &str,
+        status: &str,
+        step: &str,
+        error: Option<&str>,
+    ) -> AppResult<()> {
+        let now = now_iso();
+        sqlx::query(
+            "UPDATE child_accounts SET sub2_status = ?, sub2_step = ?, sub2_error = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(status)
+        .bind(step)
+        .bind(error)
+        .bind(&now)
+        .bind(child_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 批量停止当前所有处于 `authorizing` 中的子号授权（保留已入库 JSON 的子号为 `ready`，其余恢复为 `none`）。
+    pub async fn reset_authorizing_children_sub2(&self) -> AppResult<usize> {
+        let now = now_iso();
+        let res = sqlx::query(
+            r#"
+            UPDATE child_accounts
+            SET sub2_status = CASE WHEN sub2_json_enc IS NOT NULL AND sub2_json_enc != '' THEN 'ready' ELSE 'none' END,
+                sub2_step = CASE WHEN sub2_json_enc IS NOT NULL AND sub2_json_enc != '' THEN 'done' ELSE 'idle' END,
+                sub2_error = NULL,
+                updated_at = ?
+            WHERE sub2_status = 'authorizing'
+            "#,
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() as usize)
+    }
+
+    /// 若单个子号仍处于 `authorizing` 状态，按其是否已有已入库 JSON 恢复为 `ready` 或 `none`（用于取消后安全退出）。
+    pub async fn reset_single_child_sub2_if_authorizing(&self, child_id: &str) -> AppResult<()> {
+        let now = now_iso();
+        sqlx::query(
+            r#"
+            UPDATE child_accounts
+            SET sub2_status = CASE WHEN sub2_json_enc IS NOT NULL AND sub2_json_enc != '' THEN 'ready' ELSE 'none' END,
+                sub2_step = CASE WHEN sub2_json_enc IS NOT NULL AND sub2_json_enc != '' THEN 'done' ELSE 'idle' END,
+                sub2_error = NULL,
+                updated_at = ?
+            WHERE id = ? AND sub2_status = 'authorizing'
+            "#,
+        )
+        .bind(&now)
+        .bind(child_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 将子号授权拿到的完整 `sub2api-data` v1 JSON 经 AES-256-GCM 加密持久化写入 SQLite。
+    pub async fn save_child_sub2_json(
+        &self,
+        child_id: &str,
+        sub2_json: &str,
+        workspace_id: Option<&str>,
+        expires_at: Option<&str>,
+    ) -> AppResult<()> {
+        let enc = self.vault.seal(sub2_json).map_err(AppError::internal)?;
+        let now = now_iso();
+        sqlx::query(
+            r#"
+            UPDATE child_accounts
+            SET sub2_json_enc = ?,
+                sub2_status = 'ready',
+                sub2_step = 'done',
+                sub2_workspace_id = ?,
+                sub2_expires_at = ?,
+                sub2_updated_at = ?,
+                sub2_error = NULL,
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(&enc)
+        .bind(workspace_id)
+        .bind(expires_at)
+        .bind(&now)
+        .bind(&now)
+        .bind(child_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 读取单个子号已持久化保存的 Sub2API JSON（自动解密）。
+    pub async fn get_child_sub2_json(&self, child_id: &str) -> AppResult<(String, String)> {
+        let row = sqlx::query("SELECT email, sub2_json_enc FROM child_accounts WHERE id = ?")
+            .bind(child_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| AppError::not_found("child_not_found", "子号不存在"))?;
+
+        let email: String = row.get("email");
+        let enc: Option<String> = row.get("sub2_json_enc");
+        let Some(cipher) = enc.filter(|s| !s.is_empty()) else {
+            return Err(AppError::bad_request(
+                "sub2_not_ready",
+                "该子号尚未完成 Sub2API 授权，请先点击「授权 Sub2」获取 JSON",
+            ));
+        };
+        let plain = self.vault.open(&cipher).map_err(AppError::internal)?;
+        Ok((email, plain))
+    }
+
+    /// 批量合并导出多个子号（或指定空间流水线下全部已授权子号）的 Sub2API JSON 文件。
+    pub async fn export_children_sub2_bundle(
+        &self,
+        child_ids: Option<&[String]>,
+        run_id: Option<&str>,
+    ) -> AppResult<(usize, String)> {
+        let rows = if let Some(rid) = run_id.filter(|s| !s.trim().is_empty()) {
+            sqlx::query(
+                r#"
+                SELECT c.id, c.sub2_json_enc
+                FROM workspace_run_children rc
+                JOIN child_accounts c ON c.id = rc.child_id
+                WHERE rc.run_id = ? AND rc.status != 'replaced'
+                  AND c.sub2_json_enc IS NOT NULL AND c.sub2_json_enc != ''
+                ORDER BY rc.ordinal ASC
+                "#,
+            )
+            .bind(rid)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT id, sub2_json_enc
+                FROM child_accounts
+                WHERE sub2_json_enc IS NOT NULL AND sub2_json_enc != ''
+                ORDER BY created_at ASC
+                "#,
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+
+        let filter: Option<HashSet<&str>> =
+            child_ids.map(|list| list.iter().map(String::as_str).collect());
+
+        let mut jsons = Vec::new();
+        for row in rows {
+            let id: String = row.get("id");
+            if let Some(ref set) = filter {
+                if !set.contains(id.as_str()) {
+                    continue;
+                }
+            }
+            let enc: String = row.get("sub2_json_enc");
+            let plain = self.vault.open(&enc).map_err(AppError::internal)?;
+            jsons.push(plain);
+        }
+
+        if jsons.is_empty() {
+            return Err(AppError::bad_request(
+                "sub2_export_empty",
+                "没有找到已授权就绪的子号 Sub2API JSON，请先执行授权获取",
+            ));
+        }
+
+        let count = jsons.len();
+        let merged = crate::protocol::oauth::merge_sub2_bundles(&jsons).map_err(AppError::internal)?;
+        Ok((count, merged))
+    }
+
+    /// 导出单个子号的原始导入格式凭据行（`账号----密码----2FA----取件URL`）。
+    pub async fn export_single_child_material_line(
+        &self,
+        child_id: &str,
+    ) -> AppResult<(String, String)> {
+        let mat = self.get_child_material(child_id).await?;
+        let line = format_account_export_line(
+            &mat.email,
+            &mat.password,
+            mat.totp_secret.as_deref(),
+            mat.pickup_url.as_deref(),
+        );
+        Ok((mat.email, line.trim_end_matches(&['\r', '\n'][..]).to_string()))
     }
 
     pub async fn get_child_material(&self, child_id: &str) -> AppResult<AccountMaterial> {
@@ -1793,6 +2071,13 @@ impl Database {
             active_proxy_tag: None,
             error_code: None,
             error_msg: None,
+            sub2_status: "none".into(),
+            sub2_step: "idle".into(),
+            has_sub2_json: false,
+            sub2_workspace_id: None,
+            sub2_expires_at: None,
+            sub2_updated_at: None,
+            sub2_error: None,
             updated_at: now,
         })
     }
@@ -1803,7 +2088,9 @@ impl Database {
             SELECT
                 rc.id, rc.run_id, rc.child_id, c.email, c.has_totp, c.has_pickup_url, rc.ordinal,
                 rc.step, rc.status, rc.platform_member_id, rc.role, rc.active_proxy_tag,
-                rc.error_code, rc.error_msg, rc.updated_at
+                rc.error_code, rc.error_msg, rc.updated_at,
+                c.sub2_status, c.sub2_step, c.sub2_json_enc, c.sub2_workspace_id,
+                c.sub2_expires_at, c.sub2_updated_at, c.sub2_error
             FROM workspace_run_children rc
             JOIN child_accounts c ON c.id = rc.child_id
             WHERE rc.run_id = ? AND rc.status != 'replaced'
@@ -1816,22 +2103,32 @@ impl Database {
 
         Ok(rows
             .into_iter()
-            .map(|r| WorkspaceRunChildView {
-                id: r.get("id"),
-                run_id: r.get("run_id"),
-                child_id: r.get("child_id"),
-                email: r.get("email"),
-                has_totp: r.get::<i64, _>("has_totp") != 0,
-                has_pickup_url: r.get::<i64, _>("has_pickup_url") != 0,
-                ordinal: r.get("ordinal"),
-                step: r.get("step"),
-                status: r.get("status"),
-                platform_member_id: r.get("platform_member_id"),
-                role: r.get("role"),
-                active_proxy_tag: r.get("active_proxy_tag"),
-                error_code: r.get("error_code"),
-                error_msg: r.get("error_msg"),
-                updated_at: r.get("updated_at"),
+            .map(|r| {
+                let sub2_enc: Option<String> = r.get("sub2_json_enc");
+                WorkspaceRunChildView {
+                    id: r.get("id"),
+                    run_id: r.get("run_id"),
+                    child_id: r.get("child_id"),
+                    email: r.get("email"),
+                    has_totp: r.get::<i64, _>("has_totp") != 0,
+                    has_pickup_url: r.get::<i64, _>("has_pickup_url") != 0,
+                    ordinal: r.get("ordinal"),
+                    step: r.get("step"),
+                    status: r.get("status"),
+                    platform_member_id: r.get("platform_member_id"),
+                    role: r.get("role"),
+                    active_proxy_tag: r.get("active_proxy_tag"),
+                    error_code: r.get("error_code"),
+                    error_msg: r.get("error_msg"),
+                    sub2_status: r.get("sub2_status"),
+                    sub2_step: r.get("sub2_step"),
+                    has_sub2_json: sub2_enc.as_deref().is_some_and(|s| !s.is_empty()),
+                    sub2_workspace_id: r.get("sub2_workspace_id"),
+                    sub2_expires_at: r.get("sub2_expires_at"),
+                    sub2_updated_at: r.get("sub2_updated_at"),
+                    sub2_error: r.get("sub2_error"),
+                    updated_at: r.get("updated_at"),
+                }
             })
             .collect())
     }
@@ -2336,7 +2633,9 @@ impl Database {
             SELECT
                 rc.id, rc.run_id, rc.child_id, c.email, c.has_totp, c.has_pickup_url, rc.ordinal,
                 rc.step, rc.status, rc.platform_member_id, rc.role, rc.active_proxy_tag,
-                rc.error_code, rc.error_msg, rc.updated_at
+                rc.error_code, rc.error_msg, rc.updated_at,
+                c.sub2_status, c.sub2_step, c.sub2_json_enc, c.sub2_workspace_id,
+                c.sub2_expires_at, c.sub2_updated_at, c.sub2_error
             FROM workspace_run_children rc
             JOIN child_accounts c ON c.id = rc.child_id
             WHERE rc.status != 'replaced'
@@ -2349,6 +2648,7 @@ impl Database {
         let mut children_by_run: HashMap<String, Vec<WorkspaceRunChildView>> = HashMap::new();
         for cr in child_rows {
             let run_id: String = cr.get("run_id");
+            let sub2_enc: Option<String> = cr.get("sub2_json_enc");
             children_by_run.entry(run_id.clone()).or_default().push(
                 WorkspaceRunChildView {
                     id: cr.get("id"),
@@ -2365,6 +2665,13 @@ impl Database {
                     active_proxy_tag: cr.get("active_proxy_tag"),
                     error_code: cr.get("error_code"),
                     error_msg: cr.get("error_msg"),
+                    sub2_status: cr.get("sub2_status"),
+                    sub2_step: cr.get("sub2_step"),
+                    has_sub2_json: sub2_enc.as_deref().is_some_and(|s| !s.is_empty()),
+                    sub2_workspace_id: cr.get("sub2_workspace_id"),
+                    sub2_expires_at: cr.get("sub2_expires_at"),
+                    sub2_updated_at: cr.get("sub2_updated_at"),
+                    sub2_error: cr.get("sub2_error"),
                     updated_at: cr.get("updated_at"),
                 },
             );
@@ -2625,6 +2932,185 @@ impl Database {
                 created_at: r.get("created_at"),
             })
             .collect())
+    }
+
+    /// 聚合「实时总览」执行走势图与各母号微型 Sparkline 指标（纯只读查询，基于真实 execution_logs）。
+    pub async fn activity_telemetry(
+        &self,
+        range: &str,
+        mother_id: Option<&str>,
+    ) -> AppResult<ActivityTelemetryView> {
+        let (norm_range, bucket_count, bucket_secs): (&str, usize, i64) = match range {
+            "1h" => ("1h", 20, 180),      // 20 × 3 分钟 = 1 小时
+            "7d" => ("7d", 28, 21_600),   // 28 × 6 小时 = 7 天
+            _ => ("24h", 24, 3_600),      // 24 × 1 小时 = 24 小时
+        };
+        let total_secs = bucket_secs * (bucket_count as i64);
+        let now = Utc::now();
+        // 向下对齐到当前分桶边界，确保图表 X 轴整点清爽稳定
+        let aligned_end_ts = (now.timestamp() / bucket_secs + 1) * bucket_secs;
+        let window_start_ts = aligned_end_ts - total_secs;
+        let window_start_iso = DateTime::from_timestamp(window_start_ts, 0)
+            .unwrap_or(now)
+            .to_rfc3339();
+
+        let rows = sqlx::query(
+            r#"
+            SELECT mother_id, stage, level, duration_ms, created_at
+            FROM execution_logs
+            WHERE created_at >= ?
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(&window_start_iso)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut bucket_events = vec![0i64; bucket_count];
+        let mut bucket_errors = vec![0i64; bucket_count];
+        let mut bucket_owners = vec![0i64; bucket_count];
+        let mut bucket_lat_sum = vec![0i64; bucket_count];
+        let mut bucket_lat_cnt = vec![0i64; bucket_count];
+
+        let mut total_events = 0i64;
+        let mut error_events = 0i64;
+        let mut owner_events = 0i64;
+        let mut total_lat_sum = 0i64;
+        let mut total_lat_cnt = 0i64;
+
+        // 每个母号使用 12 个等宽微桶生成行内 Sparkline，且始终返回全局母号数据
+        const SPARK_BINS: usize = 12;
+        let spark_bin_secs = (total_secs / (SPARK_BINS as i64)).max(1);
+        struct MotherAcc {
+            events: i64,
+            errors: i64,
+            lat_sum: i64,
+            lat_cnt: i64,
+            last_lat: Option<i64>,
+            sparkline: [i64; SPARK_BINS],
+        }
+        let mut mother_acc: HashMap<String, MotherAcc> = HashMap::new();
+
+        for row in rows {
+            let row_mother_id: Option<String> = row.get("mother_id");
+            let stage: String = row.get("stage");
+            let level: String = row.get("level");
+            let duration_ms: Option<i64> = row.get("duration_ms");
+            let created_at: String = row.get("created_at");
+
+            let Ok(dt) = DateTime::parse_from_rfc3339(&created_at) else {
+                continue;
+            };
+            let ts = dt.timestamp();
+            if ts < window_start_ts {
+                continue;
+            }
+            let elapsed = (ts - window_start_ts).max(0);
+            let is_err = level == "error";
+            let is_owner_stage = stage == "grant_owner" && level == "info";
+            let valid_lat = duration_ms.filter(|ms| *ms > 0);
+
+            if let Some(mid) = row_mother_id.as_deref() {
+                let s_idx = ((elapsed / spark_bin_secs) as usize).min(SPARK_BINS - 1);
+                let acc = mother_acc.entry(mid.to_string()).or_insert_with(|| MotherAcc {
+                    events: 0,
+                    errors: 0,
+                    lat_sum: 0,
+                    lat_cnt: 0,
+                    last_lat: None,
+                    sparkline: [0; SPARK_BINS],
+                });
+                acc.events += 1;
+                if is_err {
+                    acc.errors += 1;
+                }
+                if let Some(ms) = valid_lat {
+                    acc.lat_sum += ms;
+                    acc.lat_cnt += 1;
+                    acc.last_lat = Some(ms);
+                }
+                acc.sparkline[s_idx] += 1;
+            }
+
+            if let Some(filter_mid) = mother_id {
+                if row_mother_id.as_deref() != Some(filter_mid) {
+                    continue;
+                }
+            }
+
+            let b_idx = ((elapsed / bucket_secs) as usize).min(bucket_count - 1);
+            bucket_events[b_idx] += 1;
+            total_events += 1;
+            if is_err {
+                bucket_errors[b_idx] += 1;
+                error_events += 1;
+            }
+            if is_owner_stage {
+                bucket_owners[b_idx] += 1;
+                owner_events += 1;
+            }
+            if let Some(ms) = valid_lat {
+                bucket_lat_sum[b_idx] += ms;
+                bucket_lat_cnt[b_idx] += 1;
+                total_lat_sum += ms;
+                total_lat_cnt += 1;
+            }
+        }
+
+        let buckets = (0..bucket_count)
+            .map(|idx| {
+                let ts = window_start_ts + (idx as i64) * bucket_secs;
+                let start_at = DateTime::from_timestamp(ts, 0)
+                    .unwrap_or(now)
+                    .to_rfc3339();
+                ActivityBucketView {
+                    start_at,
+                    events: bucket_events[idx],
+                    errors: bucket_errors[idx],
+                    owner_events: bucket_owners[idx],
+                    avg_latency_ms: if bucket_lat_cnt[idx] > 0 {
+                        bucket_lat_sum[idx] / bucket_lat_cnt[idx]
+                    } else {
+                        0
+                    },
+                }
+            })
+            .collect();
+
+        let mother_sparklines = mother_acc
+            .into_iter()
+            .map(|(mid, acc)| {
+                (
+                    mid,
+                    MotherTelemetryBrief {
+                        events: acc.events,
+                        errors: acc.errors,
+                        avg_latency_ms: if acc.lat_cnt > 0 {
+                            acc.lat_sum / acc.lat_cnt
+                        } else {
+                            0
+                        },
+                        last_latency_ms: acc.last_lat,
+                        sparkline: acc.sparkline.to_vec(),
+                    },
+                )
+            })
+            .collect();
+
+        Ok(ActivityTelemetryView {
+            range: norm_range.to_string(),
+            mother_id: mother_id.map(str::to_string),
+            total_events,
+            error_events,
+            owner_events,
+            avg_latency_ms: if total_lat_cnt > 0 {
+                total_lat_sum / total_lat_cnt
+            } else {
+                0
+            },
+            buckets,
+            mother_sparklines,
+        })
     }
 
     // ==================== Export Helpers ====================
@@ -4253,6 +4739,132 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "clearing mother session should also clear workspace access"
+        );
+    }
+
+    #[tokio::test]
+    async fn activity_telemetry_aggregates_buckets_and_mother_sparklines() {
+        let vault = Vault::from_bytes([23u8; 32]);
+        let db = Database::connect_memory(vault).await;
+        let imported = db
+            .import_mothers("m1@example.com----Pass1----JBSWY3DPEHPK3PXP\nm2@example.com----Pass2")
+            .await
+            .unwrap();
+        let m1 = &imported.imported_ids[0];
+        let m2 = &imported.imported_ids[1];
+
+        db.append_log(
+            None,
+            Some(m1),
+            Some("m1@example.com".into()),
+            None,
+            None,
+            "mother",
+            "discover",
+            "info",
+            None,
+            Some(200),
+            Some(1200),
+            None,
+            "discover ok",
+        )
+        .await
+        .unwrap();
+        db.append_log(
+            None,
+            Some(m1),
+            Some("m1@example.com".into()),
+            None,
+            None,
+            "mother",
+            "grant_owner",
+            "info",
+            None,
+            Some(200),
+            Some(800),
+            None,
+            "grant owner ok",
+        )
+        .await
+        .unwrap();
+        db.append_log(
+            None,
+            Some(m2),
+            Some("m2@example.com".into()),
+            None,
+            None,
+            "mother",
+            "login",
+            "error",
+            None,
+            Some(502),
+            Some(3000),
+            Some("network"),
+            "login failed",
+        )
+        .await
+        .unwrap();
+
+        let global = db.activity_telemetry("24h", None).await.unwrap();
+        assert_eq!(global.range, "24h");
+        assert_eq!(global.buckets.len(), 24);
+        assert_eq!(global.total_events, 3);
+        assert_eq!(global.error_events, 1);
+        assert_eq!(global.owner_events, 1);
+        assert_eq!(global.mother_sparklines.len(), 2);
+        assert_eq!(global.mother_sparklines[m1].avg_latency_ms, 1000);
+        assert_eq!(global.mother_sparklines[m1].last_latency_ms, Some(800));
+        assert_eq!(global.mother_sparklines[m1].sparkline.len(), 12);
+
+        let only_m1 = db.activity_telemetry("1h", Some(m1)).await.unwrap();
+        assert_eq!(only_m1.range, "1h");
+        assert_eq!(only_m1.buckets.len(), 20);
+        assert_eq!(only_m1.total_events, 2);
+        assert_eq!(only_m1.error_events, 0);
+        assert_eq!(only_m1.mother_sparklines.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sub2_json_persists_encrypted_merges_and_exports_original_material_line() {
+        let vault = Vault::from_bytes([29u8; 32]);
+        let db = Database::connect_memory(vault).await;
+        let imported = db
+            .import_children(
+                "c1@example.com----Pass1!----JBSWY3DPEHPK3PXP----https://remail.best/pickup?email=c1%40example.com&token=st_demo1\nc2@example.com----Pass2!----JBSWY3DPEHPK3PXP",
+            )
+            .await
+            .unwrap();
+        let c1 = &imported.imported_ids[0];
+        let c2 = &imported.imported_ids[1];
+
+        let json1 = r#"{"type":"sub2api-data","version":1,"exported_at":"2026-12-30T00:00:00Z","proxies":[],"accounts":[{"name":"oauth---c1@example.com","platform":"openai","type":"oauth"}]}"#;
+        let json2 = r#"{"type":"sub2api-data","version":1,"exported_at":"2026-12-30T00:00:00Z","proxies":[],"accounts":[{"name":"oauth---c2@example.com","platform":"openai","type":"oauth"}]}"#;
+
+        db.save_child_sub2_json(c1, json1, Some("ws-1"), Some("2027-01-10T00:00:00Z"))
+            .await
+            .unwrap();
+        db.save_child_sub2_json(c2, json2, Some("ws-2"), Some("2027-01-10T00:00:00Z"))
+            .await
+            .unwrap();
+
+        let (email1, loaded1) = db.get_child_sub2_json(c1).await.unwrap();
+        assert_eq!(email1, "c1@example.com");
+        assert!(loaded1.contains("oauth---c1@example.com"));
+
+        let (count, merged) = db
+            .export_children_sub2_bundle(Some(&[c1.clone(), c2.clone()]), None)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        let merged_val: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(merged_val["type"], "sub2api-data");
+        assert_eq!(merged_val["accounts"].as_array().unwrap().len(), 2);
+
+        let (mat_email, mat_line) = db.export_single_child_material_line(c1).await.unwrap();
+        assert_eq!(mat_email, "c1@example.com");
+        assert_eq!(
+            mat_line,
+            "c1@example.com----Pass1!----JBSWY3DPEHPK3PXP----https://remail.best/pickup?email=c1%40example.com&token=st_demo1"
         );
     }
 }

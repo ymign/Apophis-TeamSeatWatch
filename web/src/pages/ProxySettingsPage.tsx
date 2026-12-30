@@ -280,6 +280,22 @@ export function ProxySettingsPage({
 
   return (
     <div className="tsw-page-fill">
+      {/* 统一建筑页眉 */}
+      <div className="tsw-page-header">
+        <div>
+          <h1 className="tsw-page-title">代理与设置</h1>
+          <p className="tsw-page-subtitle">
+            母号本机直连与子号动态 Sticky IPv4 分流策略、并发控制及实时活跃链路监控
+          </p>
+        </div>
+        <span className="tsw-meta-line" style={{ fontSize: 12 }}>
+          <span className="tsw-micro-dot" data-tone="ok" />
+          <span>母号：{MOTHER_MODE_LABEL[savedProxy?.motherMode ?? motherMode]}</span>
+          <span className="tsw-meta-sep">·</span>
+          <span>子号：{savedProxy?.mode === 'direct' ? '直连' : savedProxy?.label ?? mode}</span>
+        </span>
+      </div>
+
       {notice ? (
         <Alert
           color={notice.tone}
@@ -300,25 +316,22 @@ export function ProxySettingsPage({
           <div className="tsw-proxy-card">
             <Stack gap="xs">
               <Group justify="space-between" wrap="wrap" gap={6}>
-                <Group gap={8}>
-                  <Icon name="proxy" size={16} style={{ color: 'var(--tsw-primary)' }} />
-                  <Text fw={600} size="sm">
+                <Group gap={7}>
+                  <Icon name="proxy" size={15} style={{ color: 'var(--tsw-text-secondary)' }} />
+                  <Text fw={500} size="sm">
                     母子分流代理策略
                   </Text>
                 </Group>
-                <Group gap={5}>
-                  <Badge size="xs" color="teal" variant="light">
-                    母号：{MOTHER_MODE_LABEL[savedProxy?.motherMode ?? motherMode]}
-                  </Badge>
-                  <Badge size="xs" color={mode === 'direct' ? 'gray' : 'blue'} variant="light">
-                    子号：{savedProxy?.mode === 'direct' ? '直连' : savedProxy?.label ?? mode}
-                  </Badge>
-                </Group>
+                <span className="tsw-meta-line">
+                  <span>{MOTHER_MODE_LABEL[savedProxy?.motherMode ?? motherMode]}</span>
+                  <span className="tsw-meta-sep">/</span>
+                  <span>{savedProxy?.mode === 'direct' ? '直连' : savedProxy?.label ?? mode}</span>
+                </span>
               </Group>
 
               {/* 母号独立通道（默认本机直连 / v2rayN TUN） */}
               <div>
-                <Text size="xs" fw={600} c="dimmed" mb={4}>
+                <Text size="xs" fw={500} c="dimmed" mb={4}>
                   母号通道（发现空间 / 成员管理 / 发邀请 / 设 Owner）
                 </Text>
                 <SegmentedControl
@@ -532,9 +545,9 @@ export function ProxySettingsPage({
           {/* 卡片 B：流水线并发与安全参数 */}
           <div className="tsw-proxy-card">
             <Stack gap="sm" h="100%">
-              <Group gap={8}>
-                <Icon name="shield" size={16} style={{ color: 'var(--tsw-primary)' }} />
-                <Text fw={600} size="sm">
+              <Group gap={7}>
+                <Icon name="shield" size={15} style={{ color: 'var(--tsw-text-secondary)' }} />
+                <Text fw={500} size="sm">
                   流水线并发与安全参数
                 </Text>
               </Group>
