@@ -292,9 +292,11 @@ export function workspaceRemainingSeats(ws: {
   seatLimit?: number | null;
   seatUsed?: number | null;
   pendingInvitesCount?: number | null;
+  remainingSeats?: number | null;
   snapshot?: { remainingDefaultSeats: number } | null;
 }): number | null {
   if (ws.snapshot) return Math.max(0, ws.snapshot.remainingDefaultSeats);
+  if (ws.remainingSeats != null) return Math.max(0, ws.remainingSeats);
   if (ws.seatLimit == null || ws.seatUsed == null) return null;
   return Math.max(0, ws.seatLimit - ws.seatUsed - (ws.pendingInvitesCount ?? 0));
 }

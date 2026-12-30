@@ -398,6 +398,9 @@ pub struct WorkspaceSnapshotCache {
     pub active_until: Option<String>,
     pub seat_limit: i64,
     pub seat_used: i64,
+    /// OpenAI 平台冻结/暂缓席位（`seat_capacity[default].held`，历史快照缺省为 0）
+    #[serde(default)]
+    pub held_seats_default: i64,
     pub pending_invites_default: i64,
     pub remaining_default_seats: i64,
     pub members: Vec<WorkspaceMemberSummary>,
@@ -415,7 +418,12 @@ pub struct MotherWorkspaceSummary {
     pub seat_used: Option<i64>,
     pub seat_limit: Option<i64>,
     pub member_count: Option<i64>,
+    /// 总暂缓席位（平台暂缓 held + 待接受邀请）
     pub pending_invites_count: Option<i64>,
+    /// 其中 OpenAI 平台暂缓锁定席位（held）
+    pub held_seats_count: Option<i64>,
+    /// 官方真实可分配空位（已扣除在籍、平台暂缓与待接受邀请）
+    pub remaining_seats: Option<i64>,
     pub subscription_active: Option<bool>,
     pub active_until: Option<String>,
     pub synced_at: Option<String>,

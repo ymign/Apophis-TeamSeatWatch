@@ -130,6 +130,7 @@ export interface WorkspaceSnapshotCache {
   activeUntil?: string | null;
   seatLimit: number;
   seatUsed: number;
+  heldSeatsDefault?: number;
   pendingInvitesDefault: number;
   remainingDefaultSeats: number;
   members: WorkspaceMemberSummary[];
@@ -145,6 +146,8 @@ export interface MotherWorkspaceSummary {
   seatLimit?: number | null;
   memberCount?: number | null;
   pendingInvitesCount?: number | null;
+  heldSeatsCount?: number | null;
+  remainingSeats?: number | null;
   subscriptionActive?: boolean | null;
   activeUntil?: string | null;
   syncedAt?: string | null;

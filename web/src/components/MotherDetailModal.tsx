@@ -94,6 +94,8 @@ function WorkspaceSnapshotCard({
 
   const snap = run.snapshot ?? null;
   const rem = snap ? snap.remainingDefaultSeats : workspaceRemainingSeats(run);
+  const heldSeats = snap?.heldSeatsDefault ?? 0;
+  const totalDeferredSeats = snap ? heldSeats + snap.pendingInvitesDefault : null;
   const listedMembers = snap ? snap.members.filter((m) => m.status === 'listed') : [];
   const pendingInvites = snap?.invites ?? [];
   const runIsActive = run.status === 'running';
@@ -272,10 +274,15 @@ function WorkspaceSnapshotCard({
         </div>
         <div
           className="tsw-ws-metric"
-          data-highlight={snap && snap.pendingInvitesDefault > 0 ? 'amber' : undefined}
+          data-highlight={totalDeferredSeats != null && totalDeferredSeats > 0 ? 'amber' : undefined}
+          title={
+            heldSeats > 0
+              ? `总暂缓席位 ${totalDeferredSeats}（其中平台暂缓锁定 ${heldSeats} 个 + 待接受邀请 ${snap?.pendingInvitesDefault ?? 0} 个）`
+              : undefined
+          }
         >
           <span className="m-label">暂缓席位</span>
-          <span className="m-val">{snap?.pendingInvitesDefault ?? '—'}</span>
+          <span className="m-val">{totalDeferredSeats ?? '—'}</span>
         </div>
         <div className="tsw-ws-metric" data-highlight={run.ownerCount > 0 ? 'teal' : undefined}>
           <span className="m-label">我方已设 Owner</span>
@@ -469,6 +476,14 @@ function WorkspaceSnapshotCard({
                     })}
                   </Table.Tbody>
                 </Table>
+              </div>
+            ) : null}
+
+            {heldSeats > 0 ? (
+              <div className="tsw-modal-hint-bar">
+                <Text size="xs">
+                  当前空间存在 <strong>{heldSeats} 个平台暂缓席位</strong>（OpenAI held seat，常见于曾移除/封禁成员或计划变更后的临时锁定），不可直接分配给新子号；需等待平台释放，或先移除现有在籍成员以腾出新的可用席位。
+                </Text>
               </div>
             ) : null}
 

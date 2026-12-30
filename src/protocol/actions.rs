@@ -196,6 +196,15 @@ async fn child_invite_stage(
     }
     if !(200..300).contains(&status) {
         let up_code = upstream_error_code(&body);
+        if up_code == "workspace_join_request_pending" {
+            return Err(ProtocolError::Other {
+                code: "workspace_join_request_pending",
+                http_status: Some(status),
+                message: format!(
+                    "空间实际可用席位为 0（存在平台暂缓席位 held），子号入群被转入等待所有者审批 (HTTP {status} {up_code})"
+                ),
+            });
+        }
         return Err(ProtocolError::Other {
             code: "invitation_accept_rejected",
             http_status: Some(status),

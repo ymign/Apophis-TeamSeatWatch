@@ -634,12 +634,20 @@ impl PipelineEngine {
                 None,
                 None,
                 format!(
-                    "空间同步完成：「{}」，成员 {} 人，席位 {}/{}，待接受 {}，剩余可用空位 {}",
+                    "空间同步完成：「{}」，成员 {} 人，席位 {}/{}，暂缓席位 {}{}，剩余可用空位 {}",
                     workspace_name,
                     snapshot.members.len(),
                     snapshot.seat_used,
                     snapshot.seat_limit,
-                    snapshot.pending_invites_default,
+                    snapshot.total_deferred_seats(),
+                    if snapshot.held_seats_default > 0 {
+                        format!(
+                            "（平台暂缓 {} + 待接受 {}）",
+                            snapshot.held_seats_default, snapshot.pending_invites_default
+                        )
+                    } else {
+                        String::new()
+                    },
                     snapshot.remaining_default_seats
                 ),
             )
@@ -1869,8 +1877,19 @@ impl PipelineEngine {
             && claimable_own == 0
         {
             let msg = format!(
-                "空间「{}」已满席（已占 {}/{}），无剩余空位可邀请，已跳过",
-                ws_name, snapshot.seat_used, snapshot.seat_limit
+                "空间「{}」无可用空位（在籍 {}/{}，暂缓席位 {}{}，可用 0），已跳过",
+                ws_name,
+                snapshot.seat_used,
+                snapshot.seat_limit,
+                snapshot.total_deferred_seats(),
+                if snapshot.held_seats_default > 0 {
+                    format!(
+                        "：平台暂缓 {} + 待接受 {}",
+                        snapshot.held_seats_default, snapshot.pending_invites_default
+                    )
+                } else {
+                    String::new()
+                }
             );
             self.emit_log(
                 Some(run_id),
@@ -1909,11 +1928,19 @@ impl PipelineEngine {
             Some(started.elapsed().as_millis() as i64),
             None,
             format!(
-                "发现空间「{}」（母号=Owner），席位 {}/{}，待接受 {}，剩余可分配空位 {}",
+                "发现空间「{}」（母号=Owner），席位 {}/{}，暂缓席位 {}{}，剩余可分配空位 {}",
                 ws_name,
                 snapshot.seat_used,
                 snapshot.seat_limit,
-                snapshot.pending_invites_default,
+                snapshot.total_deferred_seats(),
+                if snapshot.held_seats_default > 0 {
+                    format!(
+                        "（平台暂缓 {} + 待接受 {}）",
+                        snapshot.held_seats_default, snapshot.pending_invites_default
+                    )
+                } else {
+                    String::new()
+                },
                 snapshot.remaining_default_seats
             ),
         )
@@ -4456,6 +4483,7 @@ fn to_snapshot_cache(snap: &crate::protocol::workspace::WorkspaceSnapshot) -> Wo
         active_until: snap.active_until.clone(),
         seat_limit: snap.seat_limit,
         seat_used: snap.seat_used,
+        held_seats_default: snap.held_seats_default,
         pending_invites_default: snap.pending_invites_default,
         remaining_default_seats: snap.remaining_default_seats,
         members: snap

@@ -155,12 +155,14 @@ async fn optional_remote_auth_middleware(
 
 #[derive(Serialize)]
 struct HealthResp {
+    service: &'static str,
     status: &'static str,
     version: &'static str,
 }
 
 async fn health() -> Json<HealthResp> {
     Json(HealthResp {
+        service: "teamseatwatch",
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
     })

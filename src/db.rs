@@ -1010,7 +1010,13 @@ impl Database {
                     member_count: parsed_snap
                         .as_ref()
                         .map(|s| s.members.iter().filter(|m| m.status == "listed").count() as i64),
-                    pending_invites_count: parsed_snap.as_ref().map(|s| s.pending_invites_default),
+                    pending_invites_count: parsed_snap
+                        .as_ref()
+                        .map(|s| s.held_seats_default.max(0) + s.pending_invites_default.max(0)),
+                    held_seats_count: parsed_snap.as_ref().map(|s| s.held_seats_default.max(0)),
+                    remaining_seats: parsed_snap
+                        .as_ref()
+                        .map(|s| s.remaining_default_seats.max(0)),
                     subscription_active: parsed_snap.as_ref().map(|s| s.subscription_active),
                     active_until: parsed_snap.as_ref().and_then(|s| s.active_until.clone()),
                     synced_at: parsed_snap

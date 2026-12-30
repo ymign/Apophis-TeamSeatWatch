@@ -57,6 +57,9 @@ pub struct WorkspaceEntry {
 pub struct WorkspaceSnapshot {
     pub seat_limit: i64,
     pub seat_used: i64,
+    /// OpenAI 平台冻结/暂缓席位（`seat_capacity[default].held`，例如曾移除/封禁成员或计划变更留下的不可分配席位）。
+    pub held_seats_default: i64,
+    /// 待接受邀请占用的默认席位（`/invites` 列表中的 pending 邀请数）。
     pub pending_invites_default: i64,
     pub remaining_default_seats: i64,
     pub subscription_active: bool,
@@ -66,6 +69,11 @@ pub struct WorkspaceSnapshot {
 }
 
 impl WorkspaceSnapshot {
+    /// 总暂缓席位 = 平台冻结暂缓席位 (`held`) + 待接受邀请数 (`pending_invites_default`)。
+    pub fn total_deferred_seats(&self) -> i64 {
+        self.held_seats_default.max(0) + self.pending_invites_default.max(0)
+    }
+
     pub fn find_member_by_email(&self, email: &str) -> Option<&WorkspaceEntry> {
         let needle = email.trim().to_ascii_lowercase();
         self.members
@@ -403,11 +411,19 @@ pub async fn read_workspace_snapshot(
         .get("seats_entitled")
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    let mut default_held = 0i64;
+    let mut default_available_api: Option<i64> = None;
     if let Some(arr) = sub_json.get("seat_capacity").and_then(Value::as_array) {
         for item in arr {
             if item.get("type").and_then(Value::as_str) == Some("default") {
                 if let Some(p) = item.get("paid").and_then(Value::as_i64) {
                     default_paid = p;
+                }
+                if let Some(h) = item.get("held").and_then(Value::as_i64) {
+                    default_held = h.max(0);
+                }
+                if let Some(a) = item.get("available").and_then(Value::as_i64) {
+                    default_available_api = Some(a.max(0));
                 }
             }
         }
@@ -424,11 +440,18 @@ pub async fn read_workspace_snapshot(
         .iter()
         .filter(|i| i.seat_type == "default" || i.seat_type.is_empty())
         .count() as i64;
-    let remaining_default_seats = (default_paid - default_occupied - pending_invites_default).max(0);
+    let (held_seats_default, remaining_default_seats) = compute_default_seat_availability(
+        default_paid,
+        default_occupied,
+        default_held,
+        default_available_api,
+        pending_invites_default,
+    );
 
     Ok(WorkspaceSnapshot {
         seat_limit: default_paid,
         seat_used: default_occupied,
+        held_seats_default,
         pending_invites_default,
         remaining_default_seats,
         subscription_active,
@@ -436,6 +459,30 @@ pub async fn read_workspace_snapshot(
         members,
         invites,
     })
+}
+
+/// 根据 OpenAI 订阅容量字段精确计算「平台暂缓席位 (`held`)」与「真实可用空位」：
+/// 必须扣除 `held` 冻结席位并尊重官方 `available`，防止将平台暂缓席位误判为可邀请空位。
+fn compute_default_seat_availability(
+    paid: i64,
+    occupied: i64,
+    held: i64,
+    api_available: Option<i64>,
+    pending_invites: i64,
+) -> (i64, i64) {
+    let held_clean = held.max(0);
+    let invites_clean = pending_invites.max(0);
+    let computed_remaining = (paid - occupied - held_clean - invites_clean).max(0);
+    let remaining = match api_available {
+        Some(avail) => (avail.max(0) - invites_clean).max(0).min(computed_remaining),
+        None => computed_remaining,
+    };
+    // 若官方明确报告 available=0 且 paid > occupied + held，则差额也属于平台暂缓锁定席位
+    let inferred_held = match api_available {
+        Some(avail) => (paid - occupied - avail.max(0)).max(held_clean).max(0),
+        None => held_clean,
+    };
+    (inferred_held, remaining)
 }
 
 /// 分页读取空间全部成员列表（用于核对入群与所有者角色）。
@@ -674,5 +721,18 @@ mod tests {
         assert_eq!(list[0].role, "owner");
         assert_eq!(list[1].platform_id, "ws-2");
         assert_eq!(list[1].role, "member");
+    }
+
+    #[test]
+    fn computes_held_seats_as_deferred_and_zero_remaining() {
+        // 真实复现场景：paid=5, assigned=4, held=1, available=0, invites=0 -> 暂缓 1，可用 0
+        let (held, rem) = compute_default_seat_availability(5, 4, 1, Some(0), 0);
+        assert_eq!(held, 1);
+        assert_eq!(rem, 0);
+
+        // 正常有空位 + 待接受邀请：paid=5, assigned=2, held=0, available=3, invites=1 -> 暂缓 0(+1)，可用 2
+        let (held2, rem2) = compute_default_seat_availability(5, 2, 0, Some(3), 1);
+        assert_eq!(held2, 0);
+        assert_eq!(rem2, 2);
     }
 }
