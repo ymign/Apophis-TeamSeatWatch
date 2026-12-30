@@ -2658,3 +2658,60 @@ table th {
   opacity: 0.72;
   text-decoration: underline;
 }
+
+/* 可点击排序的列头按钮（极简黑白双箭头指示当前升降序） */
+.tsw-sort-th-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--tsw-muted);
+  font: inherit;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 140ms var(--tsw-ease), color 140ms var(--tsw-ease);
+}
+
+.tsw-sort-th-btn:hover {
+  background: var(--tsw-hover);
+  color: var(--tsw-text);
+}
+
+.tsw-sort-th-btn[data-active='true'] {
+  color: var(--tsw-text);
+  font-weight: 500;
+}
+
+.tsw-sort-arrows {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1.5px;
+  line-height: 0;
+}
+
+.tsw-sort-arrow {
+  width: 0;
+  height: 0;
+  border-left: 3.5px solid transparent;
+  border-right: 3.5px solid transparent;
+  opacity: 0.28;
+  transition: opacity 140ms var(--tsw-ease);
+}
+
+.tsw-sort-arrow-up {
+  border-bottom: 4px solid currentColor;
+}
+
+.tsw-sort-arrow-down {
+  border-top: 4px solid currentColor;
+}
+
+.tsw-sort-arrow[data-on='true'] {
+  opacity: 1;
+}

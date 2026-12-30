@@ -208,6 +208,24 @@ export function formatShortTime(iso?: string | null): string {
   return `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
 }
 
+/** 格式化为含年份的紧凑日期时间（YYYY-MM-DD HH:mm），用于导入时间等长周期列表列展示。 */
+export function formatDateTimeMinute(iso?: string | null): string {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+}
+
+/** 格式化为完整精确时间戳（YYYY-MM-DD HH:mm:ss），用于悬停提示。 */
+export function formatFullDateTime(iso?: string | null): string {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+}
+
 export function formatClockOnly(iso?: string | null): string {
   if (!iso) return '—';
   const dt = new Date(iso);

@@ -26,6 +26,9 @@ import {
   copyToClipboard,
   daysUntilIso,
   formatDateOnly,
+  formatDateTimeMinute,
+  formatFullDateTime,
+  formatRelativeTime,
   formatWorkspaceRole,
   fuzzyMatchAny,
   RUN_STATUS_META,
@@ -159,6 +162,8 @@ export function MothersPage({
 
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
+  // 按母号导入时间排序：默认 desc（最新导入在最前），点击列头可切换 asc/desc
+  const [importSort, setImportSort] = useState<'desc' | 'asc'>('desc');
 
   useEffect(() => {
     if (!initialPreset) return;
@@ -189,7 +194,16 @@ export function MothersPage({
 
   useEffect(() => {
     setPage(1);
-  }, [preset, search, filterDiscovery, filterSeat, filterOwner, filterTotp, filterSession]);
+  }, [
+    preset,
+    search,
+    filterDiscovery,
+    filterSeat,
+    filterOwner,
+    filterTotp,
+    filterSession,
+    importSort,
+  ]);
 
   function matchesPreset(item: MotherAccountView, meta: MotherComputedMeta, tab: PresetTab): boolean {
     switch (tab) {
@@ -247,7 +261,7 @@ export function MothersPage({
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return enriched.filter(({ item, meta }) => {
+    const list = enriched.filter(({ item, meta }) => {
       if (!matchesPreset(item, meta, preset)) return false;
 
       if (filterDiscovery !== 'all' && meta.discoveryCategory !== filterDiscovery) return false;
@@ -272,7 +286,27 @@ export function MothersPage({
       }
       return true;
     });
-  }, [enriched, preset, filterDiscovery, filterSeat, filterOwner, filterTotp, filterSession, search]);
+
+    // 按导入时间（createdAt）稳定排序：desc=最新在前，asc=最早在前
+    return [...list].sort((a, b) => {
+      const ta = Date.parse(a.item.createdAt) || 0;
+      const tb = Date.parse(b.item.createdAt) || 0;
+      if (ta !== tb) {
+        return importSort === 'desc' ? tb - ta : ta - tb;
+      }
+      return a.item.email.localeCompare(b.item.email);
+    });
+  }, [
+    enriched,
+    preset,
+    filterDiscovery,
+    filterSeat,
+    filterOwner,
+    filterTotp,
+    filterSession,
+    search,
+    importSort,
+  ]);
 
   const activeFilterChips = useMemo(() => {
     const chips: { key: string; label: string; clear: () => void }[] = [];
@@ -736,6 +770,31 @@ export function MothersPage({
                   <Table.Th>空间状态</Table.Th>
                   <Table.Th>成员 / 可用 / 暂缓席位</Table.Th>
                   <Table.Th>当前状态</Table.Th>
+                  <Table.Th aria-sort={importSort === 'desc' ? 'descending' : 'ascending'}>
+                    <button
+                      type="button"
+                      className="tsw-sort-th-btn"
+                      data-active="true"
+                      title={
+                        importSort === 'desc'
+                          ? '当前：最新导入在前（点击切换为最早在前）'
+                          : '当前：最早导入在前（点击切换为最新在前）'
+                      }
+                      onClick={() => setImportSort((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
+                    >
+                      <span>导入时间</span>
+                      <span className="tsw-sort-arrows" aria-hidden="true">
+                        <span
+                          className="tsw-sort-arrow tsw-sort-arrow-up"
+                          data-on={importSort === 'asc' || undefined}
+                        />
+                        <span
+                          className="tsw-sort-arrow tsw-sort-arrow-down"
+                          data-on={importSort === 'desc' || undefined}
+                        />
+                      </span>
+                    </button>
+                  </Table.Th>
                   <Table.Th>操作</Table.Th>
                 </Table.Tr>
               </Table.Thead>
@@ -1067,6 +1126,23 @@ export function MothersPage({
                               已设 {m.ownerChildrenCount} 位 Owner
                             </span>
                           ) : null}
+                        </Stack>
+                      </Table.Td>
+
+                      <Table.Td>
+                        <Stack gap={2} align="center" title={`精确导入时间：${formatFullDateTime(m.createdAt)}`}>
+                          <span
+                            style={{
+                              fontFamily: 'var(--tsw-font-mono)',
+                              fontSize: 12,
+                              color: 'var(--tsw-text-secondary)',
+                            }}
+                          >
+                            {formatDateTimeMinute(m.createdAt)}
+                          </span>
+                          <span className="tsw-meta-line">
+                            {formatRelativeTime(m.createdAt) || '—'}
+                          </span>
                         </Stack>
                       </Table.Td>
 
