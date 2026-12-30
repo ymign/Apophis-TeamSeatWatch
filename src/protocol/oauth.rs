@@ -10,9 +10,10 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 
-use crate::models::StoredPersonalSession;
+use crate::models::{StoredPersonalSession, Sub2ExportTemplate};
 use crate::protocol::{
-    AccountHttp, BROWSER_ACCEPT_LANG, BROWSER_AUTH_UA, OFFICIAL_AUTH_BASE, ProtocolError,
+    AccountHttp, BROWSER_ACCEPT_LANG, BROWSER_AUTH_UA, BROWSER_OAI_LANG, OFFICIAL_AUTH_BASE,
+    OFFICIAL_CHAT_BASE, ProtocolError,
 };
 
 pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -26,6 +27,614 @@ pub struct OAuthStageUpdate {
     pub step: &'static str,
     pub message: String,
     pub http_status: Option<i64>,
+}
+
+/// 账号存活性 / 套餐健康度检查结果（识别 Team 在岗、掉车降级 Free/Plus、封号等状态）。
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct AccountHealthReport {
+    /// healthy_team | dropped_free | banned | error
+    pub status: &'static str,
+    pub plan_type: Option<String>,
+    pub workspace_id: Option<String>,
+    pub detail: String,
+}
+
+/// 将底层协议错误归一化为前端可归类筛选与选择性重试的诊断码。
+pub fn classify_sub2_error_code(err: &ProtocolError) -> &'static str {
+    let msg_lc = err.to_string().to_ascii_lowercase();
+    if msg_lc.contains("deactivated")
+        || msg_lc.contains("banned")
+        || msg_lc.contains("suspended")
+        || msg_lc.contains("disabled")
+        || msg_lc.contains("封禁")
+    {
+        return "account_banned";
+    }
+    match err {
+        ProtocolError::Network { .. }
+        | ProtocolError::CloudflareChallenge { .. }
+        | ProtocolError::RateLimited => "proxy_network",
+        ProtocolError::EmailVerificationRequired { .. } => "email_otp",
+        ProtocolError::PhoneVerificationRequired => "phone_required",
+        ProtocolError::InvalidCredentials { .. } | ProtocolError::NeedsTotp => {
+            "invalid_credentials"
+        }
+        ProtocolError::PermissionDenied { .. } => "account_banned",
+        _ => "oauth_failed",
+    }
+}
+
+/// 判断该诊断码是否属于可自动恢复类失败（网络/代理抖动、接码超时等），便于前端「一键仅重跑可恢复失败」。
+#[allow(dead_code)]
+pub fn is_recoverable_sub2_error_code(code: Option<&str>) -> bool {
+    matches!(code, Some("proxy_network" | "email_otp" | "oauth_failed"))
+}
+
+/// 按用户配置的导出模板参数动态重写单份 `sub2api-data` JSON（无需重登即可即时套用新并发/倍率/前缀/隐私/代理配置）。
+pub fn apply_sub2_export_template(
+    raw_json: &str,
+    tpl: &Sub2ExportTemplate,
+) -> Result<String, String> {
+    let mut root: Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析 Sub2API JSON 失败: {e}"))?;
+
+    let prefix = tpl.name_prefix.trim();
+    let proxy_trimmed = tpl.proxy_url.trim();
+    let mut proxy_name: Option<String> = None;
+
+    if !proxy_trimmed.is_empty() {
+        let name = "tsw-default-proxy".to_string();
+        let proxy_obj = json!({
+            "name": name,
+            "url": proxy_trimmed,
+        });
+        root["proxies"] = json!([proxy_obj]);
+        proxy_name = Some(name);
+    }
+
+    if let Some(accounts) = root.get_mut("accounts").and_then(Value::as_array_mut) {
+        for acc in accounts {
+            let email = acc
+                .pointer("/credentials/email")
+                .and_then(Value::as_str)
+                .or_else(|| acc.pointer("/extra/email").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !email.is_empty() {
+                let effective_prefix = if prefix.is_empty() { "oauth---" } else { prefix };
+                acc["name"] = json!(format!("{effective_prefix}{email}"));
+            }
+            acc["concurrency"] = json!(tpl.concurrency.clamp(1, 500));
+            acc["priority"] = json!(tpl.priority.clamp(0, 100));
+            acc["rate_multiplier"] = json!(tpl.rate_multiplier);
+            if let Some(extra) = acc.get_mut("extra").and_then(Value::as_object_mut) {
+                extra.insert("privacy_mode".into(), json!(tpl.privacy_mode));
+            }
+            if let Some(ref pname) = proxy_name {
+                acc["proxy_name"] = json!(pname);
+            }
+            let parsed_groups: Vec<Value> = tpl
+                .group_ids
+                .split(|c: char| c == ',' || c == ' ' || c == ';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    if let Ok(num) = s.parse::<i64>() {
+                        json!(num)
+                    } else {
+                        json!(s)
+                    }
+                })
+                .collect();
+            if !parsed_groups.is_empty() {
+                acc["group_ids"] = Value::Array(parsed_groups);
+            }
+        }
+    }
+
+    root["exported_at"] = json!(Utc::now().to_rfc3339());
+    serde_json::to_string_pretty(&root)
+        .map(|s| format!("{s}\n"))
+        .map_err(|e| format!("序列化 Sub2API JSON 失败: {e}"))
+}
+
+/// 合并多份 Sub2API JSON 并套用全局导出模板参数。
+pub fn merge_sub2_bundles_with_template(
+    raw_jsons: &[String],
+    tpl: &Sub2ExportTemplate,
+) -> Result<String, String> {
+    let merged = merge_sub2_bundles(raw_jsons)?;
+    apply_sub2_export_template(&merged, tpl)
+}
+
+/// 从已存 Sub2API JSON 中提取 `refresh_token`、`id_token` 与 `chatgpt_account_id`（用于 1 秒轻量续期）。
+pub fn extract_stored_refresh_material(
+    raw_json: &str,
+) -> Option<(String, Option<String>, Option<String>)> {
+    let root: Value = serde_json::from_str(raw_json).ok()?;
+    let creds = root.pointer("/accounts/0/credentials")?;
+    let refresh_token = creds
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let id_token = creds
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let account_id = creds
+        .get("chatgpt_account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((refresh_token, id_token, account_id))
+}
+
+/// 1~2 秒轻量级 `refresh_token` 续期（无需重登、无需接码、无需走 PKCE 重定向）。
+/// 若远端判定 `refresh_token` 已失效（HTTP 400/401 / `invalid_grant`），返回 `ProtocolError::SessionExpired` 由上层自动回退完整 PKCE 授权。
+pub async fn refresh_codex_sub2<F, Fut>(
+    http: &AccountHttp,
+    fallback_email: &str,
+    existing_sub2_json: &str,
+    preferred_workspace_id: Option<&str>,
+    mut on_stage: F,
+) -> Result<Sub2OAuthResult, ProtocolError>
+where
+    F: FnMut(OAuthStageUpdate) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let Some((old_rt, old_id_token, old_ws_id)) =
+        extract_stored_refresh_material(existing_sub2_json)
+    else {
+        return Err(ProtocolError::SessionExpired);
+    };
+
+    on_stage(OAuthStageUpdate {
+        step: "exchange",
+        message: "检测到已存 refresh_token，正在尝试轻量秒级续期（POST /oauth/token）".into(),
+        http_status: None,
+    })
+    .await;
+
+    let form_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("client_id", CODEX_CLIENT_ID)
+        .append_pair("refresh_token", &old_rt)
+        .finish();
+
+    let token_url = format!("{OFFICIAL_AUTH_BASE}/oauth/token");
+    let token_headers = [
+        ("User-Agent", BROWSER_AUTH_UA),
+        ("Accept", "application/json"),
+        ("Accept-Language", BROWSER_ACCEPT_LANG),
+        ("Content-Type", "application/x-www-form-urlencoded"),
+    ];
+    let (tok_status, _, tok_text) = http
+        .send_resilient(
+            http::Method::POST,
+            &token_url,
+            &token_headers,
+            Some(&form_body),
+            2,
+        )
+        .await?;
+
+    if tok_status == 429 {
+        return Err(ProtocolError::RateLimited);
+    }
+
+    let tok_json: Value = serde_json::from_str(&tok_text).map_err(|_| ProtocolError::Other {
+        code: "oauth_refresh_non_json",
+        http_status: Some(tok_status),
+        message: format!("OAuth 续期接口返回非 JSON (HTTP {tok_status})"),
+    })?;
+
+    if tok_status >= 400 {
+        let err_code = tok_json
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let err_desc = tok_json
+            .get("error_description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let combined = format!("{err_code} {err_desc}").to_ascii_lowercase();
+        if combined.contains("deactivated")
+            || combined.contains("suspended")
+            || combined.contains("banned")
+        {
+            return Err(ProtocolError::PermissionDenied {
+                http_status: Some(tok_status),
+                detail: format!("账号已被封禁或停用: {err_desc}"),
+            });
+        }
+        if matches!(tok_status, 400 | 401 | 403)
+            || combined.contains("invalid_grant")
+            || combined.contains("expired")
+            || combined.contains("revoked")
+        {
+            return Err(ProtocolError::SessionExpired);
+        }
+        return Err(ProtocolError::Other {
+            code: "oauth_refresh_failed",
+            http_status: Some(tok_status),
+            message: format!("refresh_token 续期失败 (HTTP {tok_status}): {err_desc}"),
+        });
+    }
+
+    let access_token = tok_json
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(ProtocolError::SessionExpired)?;
+    let refresh_token = tok_json
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&old_rt);
+    let id_token = tok_json
+        .get("id_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(old_id_token.as_deref())
+        .ok_or(ProtocolError::SessionExpired)?;
+    let expires_in = tok_json.get("expires_in").and_then(Value::as_i64);
+    let selected_ws = preferred_workspace_id.or(old_ws_id.as_deref());
+
+    build_sub2_export_json(
+        fallback_email,
+        access_token,
+        refresh_token,
+        id_token,
+        expires_in,
+        selected_ws,
+    )
+}
+
+/// 纯协议账号存活性 / 套餐健康度体检（识别 Team 正常在岗 / 掉车降级 Free / 封号停用）。
+pub async fn inspect_account_health(
+    http: &AccountHttp,
+    session: &StoredPersonalSession,
+    expected_workspace_id: Option<&str>,
+) -> Result<AccountHealthReport, ProtocolError> {
+    http.seed_session_cookies(session);
+    let url = format!(
+        "{OFFICIAL_CHAT_BASE}/backend-api/accounts/check/v4-2023-04-27?timezone_offset_min=-480"
+    );
+    let auth = format!("Bearer {}", session.access_token);
+    let referer = format!("{OFFICIAL_CHAT_BASE}/");
+    let headers = [
+        ("Accept", "application/json"),
+        ("Accept-Language", BROWSER_ACCEPT_LANG),
+        ("Authorization", auth.as_str()),
+        ("oai-device-id", session.device_id.as_str()),
+        ("oai-language", BROWSER_OAI_LANG),
+        ("Referer", referer.as_str()),
+        ("User-Agent", BROWSER_AUTH_UA),
+    ];
+
+    let (status, _, body) = http
+        .send_resilient(http::Method::GET, &url, &headers, None, 2)
+        .await?;
+
+    let body_lc = body.to_ascii_lowercase();
+    if body_lc.contains("account_deactivated")
+        || body_lc.contains("your openai account has been deactivated")
+        || body_lc.contains("account_suspended")
+    {
+        return Ok(AccountHealthReport {
+            status: "banned",
+            plan_type: None,
+            workspace_id: None,
+            detail: "OpenAI 返回账号已停用 / 封禁（account_deactivated）".into(),
+        });
+    }
+    if status == 401 {
+        return Err(ProtocolError::SessionExpired);
+    }
+    if status == 429 {
+        return Err(ProtocolError::RateLimited);
+    }
+    if status == 403 {
+        return Ok(AccountHealthReport {
+            status: "banned",
+            plan_type: None,
+            workspace_id: None,
+            detail: "账号访问被拒绝 (HTTP 403，疑似封禁或受限)".into(),
+        });
+    }
+    if status != 200 {
+        return Err(ProtocolError::Other {
+            code: "health_check_http_error",
+            http_status: Some(status),
+            message: format!("账号体检接口返回异常 HTTP {status}"),
+        });
+    }
+
+    Ok(parse_account_health_response(&body, expected_workspace_id))
+}
+
+pub fn parse_account_health_response(
+    body: &str,
+    expected_workspace_id: Option<&str>,
+) -> AccountHealthReport {
+    let Ok(root) = serde_json::from_str::<Value>(body) else {
+        return AccountHealthReport {
+            status: "error",
+            plan_type: None,
+            workspace_id: None,
+            detail: "体检响应不是合法 JSON".into(),
+        };
+    };
+
+    let Some(accounts) = root.get("accounts").and_then(Value::as_object) else {
+        return AccountHealthReport {
+            status: "error",
+            plan_type: None,
+            workspace_id: None,
+            detail: "体检响应缺少 accounts 字段".into(),
+        };
+    };
+
+    let mut matched_team_ws: Option<(String, String)> = None;
+    let mut any_team_ws: Option<(String, String)> = None;
+    let mut personal_plan: Option<String> = None;
+    let mut all_deactivated = true;
+    let mut saw_any_account = false;
+
+    for entry in accounts.values() {
+        let Some(acc) = entry.get("account") else {
+            continue;
+        };
+        saw_any_account = true;
+        let is_deactivated = acc
+            .get("is_deactivated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !is_deactivated {
+            all_deactivated = false;
+        }
+        let structure = acc
+            .get("structure")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let plan = acc
+            .get("plan_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let acc_id = acc
+            .get("account_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let has_active_sub = entry
+            .pointer("/entitlement/has_active_subscription")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        if structure == "workspace"
+            || matches!(plan.as_str(), "team" | "business" | "enterprise" | "edu")
+        {
+            if !is_deactivated && has_active_sub && !acc_id.is_empty() {
+                if expected_workspace_id
+                    .is_some_and(|exp| exp.eq_ignore_ascii_case(&acc_id))
+                {
+                    matched_team_ws = Some((acc_id.clone(), plan.clone()));
+                }
+                if any_team_ws.is_none() {
+                    any_team_ws = Some((acc_id, if plan.is_empty() { "team".into() } else { plan }));
+                }
+            }
+        } else if !is_deactivated && !plan.is_empty() && personal_plan.is_none() {
+            personal_plan = Some(plan);
+        }
+    }
+
+    if saw_any_account && all_deactivated {
+        return AccountHealthReport {
+            status: "banned",
+            plan_type: None,
+            workspace_id: None,
+            detail: "所有关联账号均处于 deactivated 封禁状态".into(),
+        };
+    }
+
+    if let Some((ws_id, plan)) = matched_team_ws.or(any_team_ws) {
+        return AccountHealthReport {
+            status: "healthy_team",
+            plan_type: Some(plan),
+            workspace_id: Some(ws_id.clone()),
+            detail: format!("Team 空间正常在岗（空间 {ws_id}）"),
+        };
+    }
+
+    let plan_label = personal_plan.clone().unwrap_or_else(|| "free".into());
+    AccountHealthReport {
+        status: "dropped_free",
+        plan_type: Some(plan_label.clone()),
+        workspace_id: None,
+        detail: format!("未检测到有效 Team 空间，当前仅剩个人套餐（{plan_label}），疑似已掉车/被移除"),
+    }
+}
+
+/// 一键直推合并后的 `sub2api-data` JSON 到用户自建 Sub2API 站点（自动探测常见导入路径并携带管理员 Token）。
+pub async fn push_bundle_to_sub2api(
+    base_url: &str,
+    admin_token: Option<&str>,
+    bundle_json: &str,
+) -> Result<(String, String), String> {
+    let clean_base = base_url.trim().trim_end_matches('/');
+    if clean_base.is_empty() {
+        return Err("请先在「代理与设置 → Sub2 模板与直推」中配置 Sub2API 站点地址".into());
+    }
+
+    let client = wreq::Client::builder()
+        .timeout(std::time::Duration::from_secs(25))
+        .build()
+        .map_err(|e| format!("初始化直推 HTTP 客户端失败: {e}"))?;
+
+    // 如果用户直接填了完整导入接口路径则直接推送；否则按 Sub2API 官方与常见路由顺序探测
+    let endpoints: Vec<String> = if clean_base.contains("/import") || clean_base.contains("/data") {
+        vec![clean_base.to_string()]
+    } else {
+        vec![
+            format!("{clean_base}/api/v1/admin/accounts/data"),
+            format!("{clean_base}/api/v1/admin/accounts/import"),
+            format!("{clean_base}/api/v1/admin/data/import"),
+            format!("{clean_base}/api/admin/accounts/import"),
+        ]
+    };
+
+    let mut last_err = String::new();
+    for endpoint in endpoints {
+        let mut req = client
+            .post(&endpoint)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .body(bundle_json.to_string());
+        if let Some(tok) = admin_token.map(str::trim).filter(|s| !s.is_empty()) {
+            let bearer = if tok.to_ascii_lowercase().starts_with("bearer ") {
+                tok.to_string()
+            } else {
+                format!("Bearer {tok}")
+            };
+            req = req
+                .header("Authorization", bearer)
+                .header("X-API-Key", tok);
+        }
+
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                if (200..300).contains(&status) {
+                    let msg = serde_json::from_str::<Value>(&text)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("message")
+                                .or_else(|| v.get("msg"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| format!("Sub2API 已接受导入 (HTTP {status})"));
+                    return Ok((endpoint, msg));
+                }
+                if status == 404 || status == 405 {
+                    last_err = format!("{endpoint} 返回 HTTP {status}");
+                    continue;
+                }
+                let snippet: String = text.trim().chars().take(180).collect();
+                return Err(format!("Sub2API 直推失败 (HTTP {status} @ {endpoint}): {snippet}"));
+            }
+            Err(err) => {
+                return Err(format!("连接 Sub2API 站点失败 ({endpoint}): {err}"));
+            }
+        }
+    }
+
+    Err(format!(
+        "未能匹配到 Sub2API 导入接口（可直接在设置里填写完整导入 URL）。最后响应：{last_err}"
+    ))
+}
+
+/// 一键测通 Sub2API 站点连通性与管理员 Token 鉴权状态。
+pub async fn test_sub2api_connection(
+    base_url: &str,
+    admin_token: Option<&str>,
+) -> Result<(String, i64, String), String> {
+    let clean_base = base_url.trim().trim_end_matches('/');
+    if clean_base.is_empty() {
+        return Err("请先填写 Sub2API 站点地址".into());
+    }
+    if !clean_base.starts_with("http://") && !clean_base.starts_with("https://") {
+        return Err("Sub2API 站点地址需以 http:// 或 https:// 开头".into());
+    }
+
+    let client = wreq::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+
+    // 提取站点根路径以探测管理鉴权与健康接口
+    let root = url::Url::parse(clean_base)
+        .ok()
+        .and_then(|u| {
+            let host = u.host_str()?;
+            let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+            Some(format!("{}://{}{}", u.scheme(), host, port))
+        })
+        .unwrap_or_else(|| clean_base.to_string());
+
+    let probes = vec![
+        format!("{root}/api/v1/admin/accounts?page=1&page_size=1"),
+        format!("{root}/api/v1/admin/groups"),
+        format!("{root}/api/v1/health"),
+        format!("{root}/health"),
+        clean_base.to_string(),
+    ];
+
+    let started = std::time::Instant::now();
+    let mut last_status = 0u16;
+    let mut last_endpoint = clean_base.to_string();
+
+    for endpoint in probes {
+        let mut req = client
+            .get(&endpoint)
+            .header("Accept", "application/json");
+        if let Some(tok) = admin_token.map(str::trim).filter(|s| !s.is_empty()) {
+            let bearer = if tok.to_ascii_lowercase().starts_with("bearer ") {
+                tok.to_string()
+            } else {
+                format!("Bearer {tok}")
+            };
+            req = req
+                .header("Authorization", bearer)
+                .header("X-API-Key", tok);
+        }
+
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let latency = started.elapsed().as_millis() as i64;
+                last_status = status;
+                last_endpoint = endpoint.clone();
+                if (200..300).contains(&status) {
+                    let msg = if endpoint.contains("/admin/") {
+                        format!("连接与管理员鉴权均通过 (HTTP {status} · {latency}ms)")
+                    } else {
+                        format!("站点连通正常 (HTTP {status} · {latency}ms)")
+                    };
+                    return Ok((endpoint, latency, msg));
+                }
+                if status == 401 || status == 403 {
+                    return Err(format!(
+                        "站点可达但管理员 Token 鉴权未通过 (HTTP {status} @ {endpoint})，请检查 Token 是否正确"
+                    ));
+                }
+                if status == 404 || status == 405 {
+                    continue;
+                }
+            }
+            Err(err) => {
+                return Err(format!("无法连接 Sub2API 站点 ({endpoint}): {err}"));
+            }
+        }
+    }
+
+    Err(format!(
+        "探测未返回 200（最后状态 HTTP {last_status} @ {last_endpoint}），请确认站点地址是否正确"
+    ))
 }
 
 /// 纯协议 Codex OAuth 授权产物（含可直接导入 Sub2API 的完整 `sub2api-data` v1 JSON）。
@@ -919,5 +1528,72 @@ mod tests {
         let merged_val: Value = serde_json::from_str(&merged).unwrap();
         assert_eq!(merged_val["type"], "sub2api-data");
         assert_eq!(merged_val["accounts"].as_array().unwrap().len(), 2);
+
+        // 验证自定义 Sub2 导出模板参数重写与 refresh_token 提取
+        let custom_tpl = Sub2ExportTemplate {
+            name_prefix: "doraemon---".into(),
+            concurrency: 25,
+            priority: 5,
+            rate_multiplier: 1.5,
+            privacy_mode: "default".into(),
+            proxy_url: "socks5://127.0.0.1:10808".into(),
+            group_ids: "1, 2".into(),
+        };
+        let templated = apply_sub2_export_template(&merged, &custom_tpl).unwrap();
+        let tv: Value = serde_json::from_str(&templated).unwrap();
+        assert_eq!(tv["accounts"][0]["name"], "doraemon---child1@example.com");
+        assert_eq!(tv["accounts"][0]["concurrency"], 25);
+        assert_eq!(tv["accounts"][0]["priority"], 5);
+        assert_eq!(tv["accounts"][0]["rate_multiplier"], 1.5);
+        assert_eq!(tv["accounts"][0]["extra"]["privacy_mode"], "default");
+        assert_eq!(tv["proxies"][0]["url"], "socks5://127.0.0.1:10808");
+        assert_eq!(tv["accounts"][0]["group_ids"], json!([1, 2]));
+
+        let (rt, idt, ws) = extract_stored_refresh_material(&templated).unwrap();
+        assert_eq!(rt, "rt_demo_1");
+        assert!(idt.is_some());
+        assert_eq!(ws.as_deref(), Some("ws-team-999"));
+    }
+
+    #[test]
+    fn parses_account_health_states_accurately() {
+        let team_body = json!({
+            "accounts": {
+                "ws-1": {
+                    "account": { "account_id": "ws-1", "structure": "workspace", "plan_type": "team", "is_deactivated": false },
+                    "entitlement": { "has_active_subscription": true }
+                },
+                "default": {
+                    "account": { "account_id": "p-1", "structure": "personal", "plan_type": "free", "is_deactivated": false }
+                }
+            }
+        })
+        .to_string();
+        let h1 = parse_account_health_response(&team_body, Some("ws-1"));
+        assert_eq!(h1.status, "healthy_team");
+        assert_eq!(h1.workspace_id.as_deref(), Some("ws-1"));
+
+        let dropped_body = json!({
+            "accounts": {
+                "default": {
+                    "account": { "account_id": "p-1", "structure": "personal", "plan_type": "free", "is_deactivated": false }
+                }
+            }
+        })
+        .to_string();
+        let h2 = parse_account_health_response(&dropped_body, Some("ws-1"));
+        assert_eq!(h2.status, "dropped_free");
+        assert_eq!(h2.plan_type.as_deref(), Some("free"));
+
+        let banned_body = json!({
+            "accounts": {
+                "default": {
+                    "account": { "account_id": "p-1", "structure": "personal", "plan_type": "free", "is_deactivated": true }
+                }
+            }
+        })
+        .to_string();
+        let h3 = parse_account_health_response(&banned_body, None);
+        assert_eq!(h3.status, "banned");
     }
 }

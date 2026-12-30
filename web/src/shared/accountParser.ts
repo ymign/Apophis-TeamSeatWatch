@@ -4,6 +4,7 @@ export interface ParsedAccountPreview {
   hasTotp: boolean;
   hasPickupUrl: boolean;
   pickupHost?: string | undefined;
+  remark?: string | undefined;
   valid: boolean;
   reason?: string | undefined;
 }
@@ -35,11 +36,11 @@ export function validatePickupUrl(raw: string): { ok: true; host: string } | { o
   }
 }
 
-/** 按指定分隔符最多切分 4 段，避免取件 URL 内部参数意外包含分隔符被截断。 */
-function splitMaxFour(line: string, sep: string): string[] {
+/** 按指定分隔符最多切分 5 段（第 5 段为可选备注/标签）。 */
+function splitMaxFive(line: string, sep: string): string[] {
   const out: string[] = [];
   let rest = line;
-  for (let i = 0; i < 3; i += 1) {
+  for (let i = 0; i < 4; i += 1) {
     const idx = rest.indexOf(sep);
     if (idx === -1) break;
     out.push(rest.slice(0, idx).trim());
@@ -71,13 +72,13 @@ export function parseAccountPreviewLines(
     if (!trimmed || trimmed.startsWith('#')) return;
 
     const parts = trimmed.includes('----')
-      ? splitMaxFour(trimmed, '----')
+      ? splitMaxFive(trimmed, '----')
       : trimmed.includes('---')
-        ? splitMaxFour(trimmed, '---')
+        ? splitMaxFive(trimmed, '---')
         : trimmed.includes('\t')
-          ? splitMaxFour(trimmed, '\t')
+          ? splitMaxFive(trimmed, '\t')
           : trimmed.includes('|')
-            ? splitMaxFour(trimmed, '|')
+            ? splitMaxFive(trimmed, '|')
             : [trimmed];
 
     const email = (parts[0] ?? '').toLowerCase();
@@ -109,9 +110,11 @@ export function parseAccountPreviewLines(
 
     const third = (parts[2] ?? '').trim();
     const fourth = (parts[3] ?? '').trim();
+    const fifth = (parts[4] ?? '').trim();
     const thirdIsUrl = !fourth && /^https?:\/\//i.test(third);
     const rawTotp = thirdIsUrl ? '' : third;
     const rawPickup = thirdIsUrl ? third : fourth;
+    const remark = fifth ? fifth.slice(0, 120) : undefined;
 
     const normTotp = rawTotp.replace(/[\s=-]/g, '').toUpperCase();
     if (normTotp && (normTotp.length < 8 || !/^[A-Z2-7]+$/.test(normTotp))) {
@@ -163,6 +166,7 @@ export function parseAccountPreviewLines(
       hasTotp: Boolean(normTotp),
       hasPickupUrl: Boolean(pickupHost),
       pickupHost,
+      remark,
       valid: true,
     });
   });

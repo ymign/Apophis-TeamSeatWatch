@@ -169,6 +169,61 @@ pub fn verify_remote_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
+const BACKUP_MAGIC: &[u8; 8] = b"TSWBAK01";
+
+/// 使用用户口令（Argon2id 派生 32 字节密钥 + AES-256-GCM 随机 Nonce）加密二进制备份归档。
+pub fn seal_with_passphrase(passphrase: &str, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let trimmed = passphrase.trim();
+    if trimmed.len() < 4 {
+        return Err("备份加密口令至少需要 4 位字符".to_string());
+    }
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+
+    let mut key = [0u8; 32];
+    argon2::Argon2::default()
+        .hash_password_into(trimmed.as_bytes(), &salt, &mut key)
+        .map_err(|e| format!("派生备份密钥失败: {e}"))?;
+
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|_| "加密备份包失败".to_string())?;
+
+    let mut out = Vec::with_capacity(8 + 16 + 12 + ciphertext.len());
+    out.extend_from_slice(BACKUP_MAGIC);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// 使用用户口令解密 `.tswbak` 加密备份包。
+pub fn open_with_passphrase(passphrase: &str, blob: &[u8]) -> Result<Vec<u8>, String> {
+    let trimmed = passphrase.trim();
+    if trimmed.is_empty() {
+        return Err("请输入备份解密口令".to_string());
+    }
+    if blob.len() < 8 + 16 + 12 + 16 || &blob[..8] != BACKUP_MAGIC {
+        return Err("不是有效的哆啦A梦加密备份文件 (.tswbak)".to_string());
+    }
+    let salt = &blob[8..24];
+    let nonce_bytes = &blob[24..36];
+    let ciphertext = &blob[36..];
+
+    let mut key = [0u8; 32];
+    argon2::Argon2::default()
+        .hash_password_into(trimmed.as_bytes(), salt, &mut key)
+        .map_err(|e| format!("派生解密密钥失败: {e}"))?;
+
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+    cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
+        .map_err(|_| "备份解密失败：口令错误或备份文件已损坏".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +256,14 @@ mod tests {
         assert_ne!(fp1, fp3);
         assert_eq!(fp1.len(), 16);
         assert!(!fp1.contains("203"));
+    }
+
+    #[test]
+    fn passphrase_backup_seal_and_open_roundtrip() {
+        let payload = b"{\"db\":\"hello\",\"key\":\"world\"}";
+        let blob = seal_with_passphrase("my-backup-pass", payload).unwrap();
+        assert!(blob.starts_with(BACKUP_MAGIC));
+        assert_eq!(open_with_passphrase("my-backup-pass", &blob).unwrap(), payload);
+        assert!(open_with_passphrase("wrong-pass", &blob).is_err());
     }
 }

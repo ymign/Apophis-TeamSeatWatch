@@ -13,6 +13,19 @@ export interface AppSettings {
   proxyMaxRetries: number;
   remoteAuthEnabled: boolean;
   remotePasswordSet: boolean;
+  autoSub2AfterOwner: boolean;
+  autoRefreshSub2Enabled: boolean;
+  logRetentionDays: number;
+  autoBackupEnabled: boolean;
+  sub2ExportNamePrefix: string;
+  sub2ExportConcurrency: number;
+  sub2ExportPriority: number;
+  sub2ExportRateMultiplier: number;
+  sub2ExportPrivacyMode: string;
+  sub2ExportProxyUrl: string;
+  sub2ExportGroupIds: string;
+  sub2ApiBaseUrl: string;
+  sub2ApiTokenSet: boolean;
 }
 
 export type MotherProxyMode = 'direct' | 'local_proxy' | 'same_as_child';
@@ -20,6 +33,7 @@ export type MotherProxyMode = 'direct' | 'local_proxy' | 'same_as_child';
 export interface ProxyConfigView {
   motherMode: MotherProxyMode;
   motherLocalProxy: string;
+  motherFallbackProxies: string[];
   mode: ProxyMode;
   label: string;
   host: string;
@@ -40,6 +54,7 @@ export interface ProxyConfigView {
 export interface SaveProxyConfigPayload {
   motherMode?: MotherProxyMode | undefined;
   motherLocalProxy?: string | undefined;
+  motherFallbackProxiesText?: string | undefined;
   mode: ProxyMode;
   label?: string | undefined;
   host?: string | undefined;
@@ -82,6 +97,15 @@ export type RunStatus = 'queued' | 'running' | 'completed' | 'partial' | 'failed
 export type ChildStep = 'assigned' | 'invited' | 'accepting' | 'joined' | 'owner';
 export type ChildRunStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'replaced';
 export type Sub2Status = 'none' | 'authorizing' | 'ready' | 'failed';
+export type Sub2AuthMode = 'auto' | 'refresh_only' | 'full';
+export type ChildHealthStatus =
+  | 'unknown'
+  | 'healthy_team'
+  | 'dropped_free'
+  | 'banned'
+  | 'phone_required'
+  | 'invalid_cred'
+  | 'error';
 export type Sub2Step =
   | 'idle'
   | 'proxy'
@@ -148,6 +172,17 @@ export interface MotherAccountView {
   workspaces: MotherWorkspaceSummary[];
   lastErrorCode?: string | null;
   lastErrorMsg?: string | null;
+  boundProxyMasked?: string | null;
+  hasBoundProxy: boolean;
+  sub2Status: Sub2Status;
+  sub2Step: Sub2Step;
+  hasSub2Json: boolean;
+  sub2WorkspaceId?: string | null;
+  sub2ExpiresAt?: string | null;
+  sub2UpdatedAt?: string | null;
+  sub2Error?: string | null;
+  sub2ErrorCode?: string | null;
+  sub2PushedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -155,10 +190,15 @@ export interface MotherAccountView {
 export interface ChildAccountView {
   id: string;
   email: string;
+  remark: string;
   hasTotp: boolean;
   hasPickupUrl: boolean;
   hasValidSession: boolean;
   poolStatus: 'idle' | 'assigned' | 'owner' | 'invalid';
+  healthStatus: ChildHealthStatus;
+  healthPlanType?: string | null;
+  healthCheckedAt?: string | null;
+  healthError?: string | null;
   runId?: string | null;
   motherEmail?: string | null;
   workspaceName?: string | null;
@@ -174,6 +214,8 @@ export interface ChildAccountView {
   sub2ExpiresAt?: string | null;
   sub2UpdatedAt?: string | null;
   sub2Error?: string | null;
+  sub2ErrorCode?: string | null;
+  sub2PushedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -200,6 +242,8 @@ export interface WorkspaceRunChildView {
   sub2ExpiresAt?: string | null;
   sub2UpdatedAt?: string | null;
   sub2Error?: string | null;
+  sub2ErrorCode?: string | null;
+  sub2PushedAt?: string | null;
   updatedAt: string;
 }
 
@@ -215,6 +259,7 @@ export interface WorkspaceRunView {
   targetCount: number;
   seatMode: SeatMode;
   runMode: 'full' | 'discover_only';
+  autoSub2?: boolean;
   step: MotherStep;
   status: RunStatus;
   activeProxyTag?: string | null;
@@ -258,6 +303,10 @@ export interface DashboardStats {
   idleChildren: number;
   ownerChildren: number;
   totalChildren: number;
+  sub2ReadyChildren: number;
+  sub2ExpiringChildren: number;
+  healthWarnChildren: number;
+  expiringMothers: number;
   paused: boolean;
   proxyMode: ProxyMode;
   activeProxyCount: number;
@@ -274,12 +323,13 @@ export interface ImportRowOutcome {
   email: string;
   hasTotp: boolean;
   hasPickupUrl: boolean;
-  status: 'imported' | 'duplicate' | 'invalid';
+  status: 'imported' | 'updated' | 'duplicate' | 'invalid';
   reason?: string | null;
 }
 
 export interface ImportAccountsResult {
   imported: number;
+  updated?: number;
   duplicate: number;
   invalid: number;
   withoutTotp: number;
@@ -390,6 +440,46 @@ export interface ActivityTelemetryView {
 export interface AuthorizeChildrenSub2Response {
   startedIds: string[];
   skippedIds: string[];
+}
+
+export interface PushSub2Response {
+  pushedCount: number;
+  endpoint: string;
+  message: string;
+}
+
+export interface TestSub2ApiResponse {
+  ok: boolean;
+  endpoint: string;
+  latencyMs: number;
+  message: string;
+}
+
+export interface ChildSub2PreviewResponse {
+  email: string;
+  json: string;
+  workspaceId?: string | null;
+  expiresAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface CheckChildrenHealthResponse {
+  startedIds: string[];
+  skippedIds: string[];
+}
+
+export interface BackupFileView {
+  filename: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface SystemInfoView {
+  version: string;
+  dataDir: string;
+  dbSizeBytes: number;
+  logCount: number;
+  backups: BackupFileView[];
 }
 
 export interface ChildMaterialLineResponse {

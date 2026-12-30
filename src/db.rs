@@ -292,8 +292,41 @@ impl Database {
                 .await
                 .map_err(|e| format!("迁移 workspace_access_enc 列失败: {e}"))?;
         }
+        let has_auto_sub2 = run_cols
+            .iter()
+            .any(|r| r.get::<String, _>("name") == "auto_sub2");
+        if !has_auto_sub2 {
+            sqlx::query(
+                "ALTER TABLE workspace_runs ADD COLUMN auto_sub2 INTEGER NOT NULL DEFAULT 0",
+            )
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("迁移 workspace_runs.auto_sub2 列失败: {e}"))?;
+        }
 
-        // 兼容老版本数据库：幂等补齐 mother_accounts / child_accounts 的取件 URL 列
+        // 幂等补齐 app_settings 扩展配置列（Sub2 导出模板、直推配置、自动化与日志保留天数）
+        let setting_cols = sqlx::query("PRAGMA table_info(app_settings)")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("检查 app_settings 表结构失败: {e}"))?;
+        for (col_name, col_def) in [
+            ("extra_json", "TEXT"),
+            ("sub2_api_token_enc", "TEXT"),
+        ] {
+            if !setting_cols
+                .iter()
+                .any(|r| r.get::<String, _>("name") == col_name)
+            {
+                sqlx::query(&format!(
+                    "ALTER TABLE app_settings ADD COLUMN {col_name} {col_def}"
+                ))
+                .execute(&self.pool)
+                .await
+                .map_err(|e| format!("迁移 app_settings.{col_name} 列失败: {e}"))?;
+            }
+        }
+
+        // 兼容老版本数据库：幂等补齐 mother_accounts / child_accounts 的取件 URL、备注、Sub2 与体检列
         for table in ["mother_accounts", "child_accounts"] {
             let cols = sqlx::query(&format!("PRAGMA table_info({table})"))
                 .fetch_all(&self.pool)
@@ -313,16 +346,11 @@ impl Database {
                 .await
                 .map_err(|e| format!("迁移 {table}.has_pickup_url 列失败: {e}"))?;
             }
-            if table == "mother_accounts"
-                && !cols.iter().any(|r| r.get::<String, _>("name") == "remark")
-            {
-                sqlx::query("ALTER TABLE mother_accounts ADD COLUMN remark TEXT NOT NULL DEFAULT ''")
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| format!("迁移 mother_accounts.remark 列失败: {e}"))?;
-            }
-            if table == "child_accounts" {
-                let sub2_migrations = [
+            if table == "mother_accounts" {
+                let mother_migrations = [
+                    ("remark", "TEXT NOT NULL DEFAULT ''"),
+                    ("bound_proxy_enc", "TEXT"),
+                    ("bound_proxy_masked", "TEXT"),
                     ("sub2_json_enc", "TEXT"),
                     ("sub2_status", "TEXT NOT NULL DEFAULT 'none'"),
                     ("sub2_step", "TEXT NOT NULL DEFAULT 'idle'"),
@@ -330,6 +358,36 @@ impl Database {
                     ("sub2_expires_at", "TEXT"),
                     ("sub2_updated_at", "TEXT"),
                     ("sub2_error", "TEXT"),
+                    ("sub2_error_code", "TEXT"),
+                    ("sub2_pushed_at", "TEXT"),
+                ];
+                for (col_name, col_def) in mother_migrations {
+                    if !cols.iter().any(|r| r.get::<String, _>("name") == col_name) {
+                        sqlx::query(&format!(
+                            "ALTER TABLE mother_accounts ADD COLUMN {col_name} {col_def}"
+                        ))
+                        .execute(&self.pool)
+                        .await
+                        .map_err(|e| format!("迁移 mother_accounts.{col_name} 列失败: {e}"))?;
+                    }
+                }
+            }
+            if table == "child_accounts" {
+                let sub2_migrations = [
+                    ("remark", "TEXT NOT NULL DEFAULT ''"),
+                    ("health_status", "TEXT NOT NULL DEFAULT 'unknown'"),
+                    ("health_plan_type", "TEXT"),
+                    ("health_checked_at", "TEXT"),
+                    ("health_error", "TEXT"),
+                    ("sub2_json_enc", "TEXT"),
+                    ("sub2_status", "TEXT NOT NULL DEFAULT 'none'"),
+                    ("sub2_step", "TEXT NOT NULL DEFAULT 'idle'"),
+                    ("sub2_workspace_id", "TEXT"),
+                    ("sub2_expires_at", "TEXT"),
+                    ("sub2_updated_at", "TEXT"),
+                    ("sub2_error", "TEXT"),
+                    ("sub2_error_code", "TEXT"),
+                    ("sub2_pushed_at", "TEXT"),
                 ];
                 for (col_name, col_def) in sub2_migrations {
                     if !cols.iter().any(|r| r.get::<String, _>("name") == col_name) {
@@ -363,6 +421,19 @@ impl Database {
         .execute(&self.pool)
         .await
         .map_err(|e| format!("恢复中断子号 Sub2 授权状态失败: {e}"))?;
+        sqlx::query(
+            r#"
+            UPDATE mother_accounts
+            SET sub2_status = CASE WHEN sub2_json_enc IS NOT NULL AND sub2_json_enc != '' THEN 'ready' ELSE 'none' END,
+                sub2_step = CASE WHEN sub2_json_enc IS NOT NULL AND sub2_json_enc != '' THEN 'done' ELSE 'idle' END,
+                updated_at = ?
+            WHERE sub2_status = 'authorizing'
+            "#,
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("恢复中断母号 Sub2 授权状态失败: {e}"))?;
         sqlx::query(
             "UPDATE workspace_runs SET status = 'paused', active_proxy_tag = NULL, updated_at = ? WHERE status = 'running'",
         )
@@ -404,12 +475,17 @@ impl Database {
 
     pub async fn get_settings(&self) -> AppResult<AppSettings> {
         let row = sqlx::query(
-            "SELECT default_seats_per_workspace, mother_concurrency, child_concurrency, proxy_max_retries, remote_auth_enabled, remote_password_hash FROM app_settings WHERE id = 1",
+            "SELECT default_seats_per_workspace, mother_concurrency, child_concurrency, proxy_max_retries, remote_auth_enabled, remote_password_hash, extra_json, sub2_api_token_enc FROM app_settings WHERE id = 1",
         )
         .fetch_one(&self.pool)
         .await?;
 
         let hash: Option<String> = row.get("remote_password_hash");
+        let extra: AppSettingsExtra = row
+            .get::<Option<String>, _>("extra_json")
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let sub2_token_enc: Option<String> = row.get("sub2_api_token_enc");
         Ok(AppSettings {
             default_seats_per_workspace: row.get("default_seats_per_workspace"),
             mother_concurrency: row.get("mother_concurrency"),
@@ -417,7 +493,31 @@ impl Database {
             proxy_max_retries: row.get("proxy_max_retries"),
             remote_auth_enabled: row.get::<i64, _>("remote_auth_enabled") != 0,
             remote_password_set: hash.as_deref().is_some_and(|v| !v.is_empty()),
+            auto_sub2_after_owner: extra.auto_sub2_after_owner,
+            auto_refresh_sub2_enabled: extra.auto_refresh_sub2_enabled,
+            log_retention_days: extra.log_retention_days,
+            auto_backup_enabled: extra.auto_backup_enabled,
+            sub2_export_name_prefix: extra.sub2_export_name_prefix,
+            sub2_export_concurrency: extra.sub2_export_concurrency,
+            sub2_export_priority: extra.sub2_export_priority,
+            sub2_export_rate_multiplier: extra.sub2_export_rate_multiplier,
+            sub2_export_privacy_mode: extra.sub2_export_privacy_mode,
+            sub2_export_proxy_url: extra.sub2_export_proxy_url,
+            sub2_export_group_ids: extra.sub2_export_group_ids,
+            sub2_api_base_url: extra.sub2_api_base_url,
+            sub2_api_token_set: sub2_token_enc.as_deref().is_some_and(|v| !v.is_empty()),
         })
+    }
+
+    /// 读取已加密保存的 Sub2API 管理员 Token 明文（仅后端直推请求使用）。
+    pub async fn get_sub2_api_token(&self) -> AppResult<Option<String>> {
+        let enc: Option<String> = sqlx::query_scalar(
+            "SELECT sub2_api_token_enc FROM app_settings WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        open_optional_vault(&self.vault, enc)
     }
 
     pub async fn get_remote_password_hash(&self) -> AppResult<Option<String>> {
@@ -460,12 +560,17 @@ impl Database {
         }
 
         let current_row = sqlx::query(
-            "SELECT remote_auth_enabled, remote_password_hash FROM app_settings WHERE id = 1",
+            "SELECT remote_auth_enabled, remote_password_hash, extra_json, sub2_api_token_enc FROM app_settings WHERE id = 1",
         )
         .fetch_one(&self.pool)
         .await?;
         let current_enabled = current_row.get::<i64, _>("remote_auth_enabled") != 0;
         let current_hash: Option<String> = current_row.get("remote_password_hash");
+        let mut extra: AppSettingsExtra = current_row
+            .get::<Option<String>, _>("extra_json")
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let current_sub2_token_enc: Option<String> = current_row.get("sub2_api_token_enc");
 
         let new_hash = match req.remote_password.as_deref().map(str::trim) {
             Some(pw) if !pw.is_empty() => {
@@ -489,8 +594,76 @@ impl Database {
             ));
         }
 
+        if let Some(v) = req.auto_sub2_after_owner {
+            extra.auto_sub2_after_owner = v;
+        }
+        if let Some(v) = req.auto_refresh_sub2_enabled {
+            extra.auto_refresh_sub2_enabled = v;
+        }
+        if let Some(days) = req.log_retention_days {
+            extra.log_retention_days = days.clamp(0, 365);
+        }
+        if let Some(v) = req.auto_backup_enabled {
+            extra.auto_backup_enabled = v;
+        }
+        if let Some(ref prefix) = req.sub2_export_name_prefix {
+            let trimmed: String = prefix.trim().chars().take(48).collect();
+            extra.sub2_export_name_prefix = trimmed;
+        }
+        if let Some(v) = req.sub2_export_concurrency {
+            extra.sub2_export_concurrency = v.clamp(1, 500);
+        }
+        if let Some(v) = req.sub2_export_priority {
+            extra.sub2_export_priority = v.clamp(0, 100);
+        }
+        if let Some(v) = req.sub2_export_rate_multiplier {
+            if v.is_finite() && v > 0.0 && v <= 100.0 {
+                extra.sub2_export_rate_multiplier = v;
+            }
+        }
+        if let Some(ref mode) = req.sub2_export_privacy_mode {
+            let m = mode.trim();
+            if matches!(m, "training_off" | "default" | "training_on") {
+                extra.sub2_export_privacy_mode = m.to_string();
+            }
+        }
+        if let Some(ref proxy_url) = req.sub2_export_proxy_url {
+            extra.sub2_export_proxy_url = proxy_url.trim().to_string();
+        }
+        if let Some(ref group_ids) = req.sub2_export_group_ids {
+            extra.sub2_export_group_ids = group_ids.trim().chars().take(120).collect();
+        }
+        if let Some(ref base_url) = req.sub2_api_base_url {
+            let trimmed = base_url.trim().trim_end_matches('/').to_string();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+            {
+                return Err(AppError::bad_request(
+                    "invalid_sub2_api_url",
+                    "Sub2API 站点地址需以 http:// 或 https:// 开头",
+                ));
+            }
+            extra.sub2_api_base_url = trimmed;
+        }
+
+        let new_sub2_token_enc = if req.clear_sub2_api_token {
+            None
+        } else if let Some(tok) = req.sub2_api_token.as_deref().map(str::trim) {
+            if !tok.is_empty() {
+                Some(self.vault.seal(tok).map_err(AppError::internal)?)
+            } else {
+                current_sub2_token_enc
+            }
+        } else {
+            current_sub2_token_enc
+        };
+
+        let extra_json =
+            serde_json::to_string(&extra).map_err(|e| AppError::internal(e.to_string()))?;
+
         sqlx::query(
-            "UPDATE app_settings SET default_seats_per_workspace = ?, mother_concurrency = ?, child_concurrency = ?, proxy_max_retries = ?, remote_auth_enabled = ?, remote_password_hash = ?, updated_at = ? WHERE id = 1",
+            "UPDATE app_settings SET default_seats_per_workspace = ?, mother_concurrency = ?, child_concurrency = ?, proxy_max_retries = ?, remote_auth_enabled = ?, remote_password_hash = ?, extra_json = ?, sub2_api_token_enc = ?, updated_at = ? WHERE id = 1",
         )
         .bind(req.default_seats_per_workspace)
         .bind(req.mother_concurrency)
@@ -498,6 +671,8 @@ impl Database {
         .bind(req.proxy_max_retries)
         .bind(if enabled { 1 } else { 0 })
         .bind(&new_hash)
+        .bind(&extra_json)
+        .bind(&new_sub2_token_enc)
         .bind(now_iso())
         .execute(&self.pool)
         .await?;
@@ -538,6 +713,7 @@ impl Database {
         Ok(ProxyConfigView {
             mother_mode: public.mother_mode,
             mother_local_proxy: public.mother_local_proxy,
+            mother_fallback_proxies: public.mother_fallback_proxies,
             mode: public.mode,
             label: public.label,
             host: public.host,
@@ -581,18 +757,29 @@ impl Database {
 
     // ==================== Mother Accounts ====================
 
+    #[cfg(test)]
     pub async fn import_mothers(&self, content: &str) -> AppResult<ImportAccountsResult> {
+        self.import_mothers_with_options(content, false).await
+    }
+
+    pub async fn import_mothers_with_options(
+        &self,
+        content: &str,
+        update_existing: bool,
+    ) -> AppResult<ImportAccountsResult> {
         let parsed = parse_account_lines(content);
         let mut tx = self.pool.begin().await?;
-        let existing_rows = sqlx::query("SELECT email FROM mother_accounts")
+        let existing_rows = sqlx::query("SELECT id, email FROM mother_accounts")
             .fetch_all(&mut *tx)
             .await?;
-        let mut seen: HashSet<String> = existing_rows
+        let mut existing_by_email: HashMap<String, String> = existing_rows
             .into_iter()
-            .map(|r| r.get::<String, _>("email"))
+            .map(|r| (r.get::<String, _>("email"), r.get::<String, _>("id")))
             .collect();
+        let mut seen_in_batch: HashSet<String> = HashSet::new();
 
         let mut imported = 0usize;
+        let mut updated = 0usize;
         let mut duplicate = 0usize;
         let mut invalid = 0usize;
         let mut without_totp = 0usize;
@@ -614,7 +801,7 @@ impl Database {
                 });
                 continue;
             }
-            if !seen.insert(item.email.clone()) {
+            if !seen_in_batch.insert(item.email.clone()) {
                 duplicate += 1;
                 rows.push(ImportRowOutcome {
                     line: item.line,
@@ -622,7 +809,73 @@ impl Database {
                     has_totp: item.totp_secret.is_some(),
                     has_pickup_url: item.pickup_url.is_some(),
                     status: "duplicate".into(),
-                    reason: Some("母号已存在或文本内重复".into()),
+                    reason: Some("导入文本内邮箱重复".into()),
+                });
+                continue;
+            }
+
+            if let Some(existing_id) = existing_by_email.get(&item.email).cloned() {
+                if !update_existing {
+                    duplicate += 1;
+                    rows.push(ImportRowOutcome {
+                        line: item.line,
+                        email: item.email,
+                        has_totp: item.totp_secret.is_some(),
+                        has_pickup_url: item.pickup_url.is_some(),
+                        status: "duplicate".into(),
+                        reason: Some("母号已存在（勾选覆盖更新可刷新凭据）".into()),
+                    });
+                    continue;
+                }
+                let password_enc = self.vault.seal(&item.password).map_err(AppError::internal)?;
+                sqlx::query(
+                    "UPDATE mother_accounts SET password_enc = ?, session_enc = NULL, session_expires_at = NULL, updated_at = ? WHERE id = ?",
+                )
+                .bind(&password_enc)
+                .bind(&now)
+                .bind(&existing_id)
+                .execute(&mut *tx)
+                .await?;
+                if let Some(ref t) = item.totp_secret {
+                    let totp_enc = self.vault.seal(t).map_err(AppError::internal)?;
+                    sqlx::query(
+                        "UPDATE mother_accounts SET totp_enc = ?, has_totp = 1, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&totp_enc)
+                    .bind(&now)
+                    .bind(&existing_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                if let Some(ref u) = item.pickup_url {
+                    with_pickup_url += 1;
+                    let pickup_enc = self.vault.seal(u).map_err(AppError::internal)?;
+                    sqlx::query(
+                        "UPDATE mother_accounts SET pickup_url_enc = ?, has_pickup_url = 1, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&pickup_enc)
+                    .bind(&now)
+                    .bind(&existing_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                if let Some(ref rem) = item.remark {
+                    sqlx::query("UPDATE mother_accounts SET remark = ?, updated_at = ? WHERE id = ?")
+                        .bind(rem)
+                        .bind(&now)
+                        .bind(&existing_id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                updated += 1;
+                imported_ids.push(existing_id);
+                rows.push(ImportRowOutcome {
+                    line: item.line,
+                    email: item.email,
+                    has_totp: item.totp_secret.is_some(),
+                    has_pickup_url: item.pickup_url.is_some(),
+                    status: "updated".into(),
+                    reason: Some("已覆盖更新凭据".into()),
                 });
                 continue;
             }
@@ -645,12 +898,14 @@ impl Database {
                 None => None,
             };
             let has_pickup_url = if item.pickup_url.is_some() { 1 } else { 0 };
+            let remark = item.remark.unwrap_or_default();
 
             sqlx::query(
-                "INSERT INTO mother_accounts (id, email, password_enc, totp_enc, has_totp, pickup_url_enc, has_pickup_url, status, current_step, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 'pending', ?, ?)",
+                "INSERT INTO mother_accounts (id, email, remark, password_enc, totp_enc, has_totp, pickup_url_enc, has_pickup_url, status, current_step, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending', ?, ?)",
             )
             .bind(&id)
             .bind(&item.email)
+            .bind(&remark)
             .bind(&password_enc)
             .bind(&totp_enc)
             .bind(has_totp)
@@ -661,6 +916,7 @@ impl Database {
             .execute(&mut *tx)
             .await?;
 
+            existing_by_email.insert(item.email.clone(), id.clone());
             imported += 1;
             imported_ids.push(id);
             rows.push(ImportRowOutcome {
@@ -676,6 +932,7 @@ impl Database {
         tx.commit().await?;
         Ok(ImportAccountsResult {
             imported,
+            updated,
             duplicate,
             invalid,
             without_totp,
@@ -694,7 +951,11 @@ impl Database {
             r#"
             SELECT
                 m.id, m.email, m.remark, m.has_totp, m.has_pickup_url, m.session_expires_at, m.status, m.current_step,
-                m.last_error_code, m.last_error_msg, m.created_at, m.updated_at,
+                m.last_error_code, m.last_error_msg,
+                m.bound_proxy_enc, m.bound_proxy_masked,
+                m.sub2_status, m.sub2_step, m.sub2_json_enc, m.sub2_workspace_id,
+                m.sub2_expires_at, m.sub2_updated_at, m.sub2_error, m.sub2_error_code, m.sub2_pushed_at,
+                m.created_at, m.updated_at,
                 (SELECT COUNT(*) FROM workspace_runs r WHERE r.mother_id = m.id AND r.platform_workspace_id IS NOT NULL) AS workspace_count,
                 (SELECT COUNT(*) FROM workspace_run_children c JOIN workspace_runs r ON r.id = c.run_id WHERE r.mother_id = m.id AND c.step = 'owner' AND c.status = 'succeeded') AS owner_children_count
             FROM mother_accounts m
@@ -796,6 +1057,8 @@ impl Database {
                 .as_deref()
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .is_some_and(|dt| dt.with_timezone(&Utc) > now);
+            let bound_proxy_enc: Option<String> = row.get("bound_proxy_enc");
+            let sub2_json_enc: Option<String> = row.get("sub2_json_enc");
 
             list.push(MotherAccountView {
                 id,
@@ -812,6 +1075,17 @@ impl Database {
                 workspaces,
                 last_error_code: row.get("last_error_code"),
                 last_error_msg: row.get("last_error_msg"),
+                bound_proxy_masked: row.get("bound_proxy_masked"),
+                has_bound_proxy: bound_proxy_enc.as_deref().is_some_and(|s| !s.is_empty()),
+                sub2_status: row.get("sub2_status"),
+                sub2_step: row.get("sub2_step"),
+                has_sub2_json: sub2_json_enc.as_deref().is_some_and(|s| !s.is_empty()),
+                sub2_workspace_id: row.get("sub2_workspace_id"),
+                sub2_expires_at: row.get("sub2_expires_at"),
+                sub2_updated_at: row.get("sub2_updated_at"),
+                sub2_error: row.get("sub2_error"),
+                sub2_error_code: row.get("sub2_error_code"),
+                sub2_pushed_at: row.get("sub2_pushed_at"),
                 created_at: row.get("created_at"),
                 updated_at: row.get("updated_at"),
             });
@@ -1021,7 +1295,174 @@ impl Database {
                 .await?;
         }
 
+        if req.clear_bound_proxy {
+            sqlx::query(
+                "UPDATE mother_accounts SET bound_proxy_enc = NULL, bound_proxy_masked = NULL, updated_at = ? WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(mother_id)
+            .execute(&self.pool)
+            .await?;
+        } else if let Some(raw_proxy) = req.bound_proxy_url.as_deref().map(str::trim) {
+            if !raw_proxy.is_empty() {
+                let norm = if raw_proxy.contains("://") {
+                    raw_proxy.to_string()
+                } else {
+                    format!("http://{raw_proxy}")
+                };
+                let parsed = url::Url::parse(&norm).map_err(|_| {
+                    AppError::bad_request(
+                        "invalid_bound_proxy",
+                        "单母号绑定代理地址无效，示例：http://127.0.0.1:10809 或 socks5h://user:pass@host:port",
+                    )
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h")
+                    || parsed.host_str().is_none()
+                {
+                    return Err(AppError::bad_request(
+                        "invalid_bound_proxy",
+                        "单母号绑定代理仅支持 http/https/socks5/socks5h 协议",
+                    ));
+                }
+                let enc = self.vault.seal(&norm).map_err(AppError::internal)?;
+                let masked = mask_proxy_template(&norm);
+                sqlx::query(
+                    "UPDATE mother_accounts SET bound_proxy_enc = ?, bound_proxy_masked = ?, updated_at = ? WHERE id = ?",
+                )
+                .bind(&enc)
+                .bind(&masked)
+                .bind(&now)
+                .bind(mother_id)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+
         Ok(())
+    }
+
+    /// 读取单母号专属绑定的固定代理 URL（未绑定返回 None，自动沿用全局母号通道）。
+    pub async fn get_mother_bound_proxy(&self, mother_id: &str) -> AppResult<Option<String>> {
+        let enc: Option<String> = sqlx::query_scalar(
+            "SELECT bound_proxy_enc FROM mother_accounts WHERE id = ?",
+        )
+        .bind(mother_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        open_optional_vault(&self.vault, enc)
+    }
+
+    /// 更新母号本人 Sub2API OAuth 授权实时进度与错误码。
+    pub async fn update_mother_sub2_progress(
+        &self,
+        mother_id: &str,
+        status: &str,
+        step: &str,
+        error: Option<&str>,
+        error_code: Option<&str>,
+    ) -> AppResult<()> {
+        let now = now_iso();
+        sqlx::query(
+            "UPDATE mother_accounts SET sub2_status = ?, sub2_step = ?, sub2_error = ?, sub2_error_code = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(status)
+        .bind(step)
+        .bind(error)
+        .bind(error_code)
+        .bind(&now)
+        .bind(mother_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 保存母号本人授权拿到的 Sub2API JSON（AES-256-GCM 加密落盘）。
+    pub async fn save_mother_sub2_json(
+        &self,
+        mother_id: &str,
+        sub2_json: &str,
+        workspace_id: Option<&str>,
+        expires_at: Option<&str>,
+    ) -> AppResult<()> {
+        let enc = self.vault.seal(sub2_json).map_err(AppError::internal)?;
+        let now = now_iso();
+        sqlx::query(
+            r#"
+            UPDATE mother_accounts
+            SET sub2_json_enc = ?,
+                sub2_status = 'ready',
+                sub2_step = 'done',
+                sub2_workspace_id = ?,
+                sub2_expires_at = ?,
+                sub2_updated_at = ?,
+                sub2_error = NULL,
+                sub2_error_code = NULL,
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(&enc)
+        .bind(workspace_id)
+        .bind(expires_at)
+        .bind(&now)
+        .bind(&now)
+        .bind(mother_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 读取母号本人已保存的 Sub2API JSON（自动解密）。
+    pub async fn get_mother_sub2_json(&self, mother_id: &str) -> AppResult<(String, String)> {
+        let row = sqlx::query("SELECT email, sub2_json_enc FROM mother_accounts WHERE id = ?")
+            .bind(mother_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| AppError::not_found("mother_not_found", "母号不存在"))?;
+        let email: String = row.get("email");
+        let enc: Option<String> = row.get("sub2_json_enc");
+        let Some(cipher) = enc.filter(|s| !s.is_empty()) else {
+            return Err(AppError::bad_request(
+                "mother_sub2_not_ready",
+                "该母号尚未完成 Sub2API 授权，请先点击「授权母号 Sub2」获取 JSON",
+            ));
+        };
+        let plain = self.vault.open(&cipher).map_err(AppError::internal)?;
+        let tpl = self.get_settings().await?.sub2_export_template();
+        let templated = crate::protocol::oauth::apply_sub2_export_template(&plain, &tpl)
+            .unwrap_or(plain);
+        Ok((email, templated))
+    }
+
+    /// 记录母号已直推 Sub2API 时间戳。
+    pub async fn mark_mother_sub2_pushed(&self, mother_id: &str) -> AppResult<()> {
+        let now = now_iso();
+        sqlx::query("UPDATE mother_accounts SET sub2_pushed_at = ?, updated_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(&now)
+            .bind(mother_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// 查询母号名下首选已发现空间 ID（用于母号 Sub2 授权默认绑定 Team 空间）。
+    pub async fn get_mother_primary_workspace_id(&self, mother_id: &str) -> AppResult<Option<String>> {
+        let ws_id: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT platform_workspace_id
+            FROM workspace_runs
+            WHERE mother_id = ? AND platform_workspace_id IS NOT NULL AND platform_workspace_id != ''
+            ORDER BY CASE WHEN mother_role = 'owner' THEN 0 ELSE 1 END, updated_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(mother_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        Ok(ws_id)
     }
 
     pub async fn delete_mothers(&self, ids: &[String]) -> AppResult<usize> {
@@ -1074,18 +1515,29 @@ impl Database {
 
     // ==================== Child Accounts ====================
 
+    #[cfg(test)]
     pub async fn import_children(&self, content: &str) -> AppResult<ImportAccountsResult> {
+        self.import_children_with_options(content, false).await
+    }
+
+    pub async fn import_children_with_options(
+        &self,
+        content: &str,
+        update_existing: bool,
+    ) -> AppResult<ImportAccountsResult> {
         let parsed = parse_account_lines(content);
         let mut tx = self.pool.begin().await?;
-        let existing_rows = sqlx::query("SELECT email FROM child_accounts")
+        let existing_rows = sqlx::query("SELECT id, email FROM child_accounts")
             .fetch_all(&mut *tx)
             .await?;
-        let mut seen: HashSet<String> = existing_rows
+        let mut existing_by_email: HashMap<String, String> = existing_rows
             .into_iter()
-            .map(|r| r.get::<String, _>("email"))
+            .map(|r| (r.get::<String, _>("email"), r.get::<String, _>("id")))
             .collect();
+        let mut seen_in_batch: HashSet<String> = HashSet::new();
 
         let mut imported = 0usize;
+        let mut updated = 0usize;
         let mut duplicate = 0usize;
         let mut invalid = 0usize;
         let mut without_totp = 0usize;
@@ -1107,7 +1559,7 @@ impl Database {
                 });
                 continue;
             }
-            if !seen.insert(item.email.clone()) {
+            if !seen_in_batch.insert(item.email.clone()) {
                 duplicate += 1;
                 rows.push(ImportRowOutcome {
                     line: item.line,
@@ -1115,7 +1567,73 @@ impl Database {
                     has_totp: item.totp_secret.is_some(),
                     has_pickup_url: item.pickup_url.is_some(),
                     status: "duplicate".into(),
-                    reason: Some("子号已存在或文本内重复".into()),
+                    reason: Some("导入文本内邮箱重复".into()),
+                });
+                continue;
+            }
+
+            if let Some(existing_id) = existing_by_email.get(&item.email).cloned() {
+                if !update_existing {
+                    duplicate += 1;
+                    rows.push(ImportRowOutcome {
+                        line: item.line,
+                        email: item.email,
+                        has_totp: item.totp_secret.is_some(),
+                        has_pickup_url: item.pickup_url.is_some(),
+                        status: "duplicate".into(),
+                        reason: Some("子号已存在（勾选覆盖更新可刷新凭据）".into()),
+                    });
+                    continue;
+                }
+                let password_enc = self.vault.seal(&item.password).map_err(AppError::internal)?;
+                sqlx::query(
+                    "UPDATE child_accounts SET password_enc = ?, session_enc = NULL, session_expires_at = NULL, pool_status = CASE WHEN pool_status = 'invalid' THEN 'idle' ELSE pool_status END, updated_at = ? WHERE id = ?",
+                )
+                .bind(&password_enc)
+                .bind(&now)
+                .bind(&existing_id)
+                .execute(&mut *tx)
+                .await?;
+                if let Some(ref t) = item.totp_secret {
+                    let totp_enc = self.vault.seal(t).map_err(AppError::internal)?;
+                    sqlx::query(
+                        "UPDATE child_accounts SET totp_enc = ?, has_totp = 1, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&totp_enc)
+                    .bind(&now)
+                    .bind(&existing_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                if let Some(ref u) = item.pickup_url {
+                    with_pickup_url += 1;
+                    let pickup_enc = self.vault.seal(u).map_err(AppError::internal)?;
+                    sqlx::query(
+                        "UPDATE child_accounts SET pickup_url_enc = ?, has_pickup_url = 1, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&pickup_enc)
+                    .bind(&now)
+                    .bind(&existing_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                if let Some(ref rem) = item.remark {
+                    sqlx::query("UPDATE child_accounts SET remark = ?, updated_at = ? WHERE id = ?")
+                        .bind(rem)
+                        .bind(&now)
+                        .bind(&existing_id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                updated += 1;
+                imported_ids.push(existing_id);
+                rows.push(ImportRowOutcome {
+                    line: item.line,
+                    email: item.email,
+                    has_totp: item.totp_secret.is_some(),
+                    has_pickup_url: item.pickup_url.is_some(),
+                    status: "updated".into(),
+                    reason: Some("已覆盖更新凭据".into()),
                 });
                 continue;
             }
@@ -1138,12 +1656,14 @@ impl Database {
                 None => None,
             };
             let has_pickup_url = if item.pickup_url.is_some() { 1 } else { 0 };
+            let remark = item.remark.unwrap_or_default();
 
             sqlx::query(
-                "INSERT INTO child_accounts (id, email, password_enc, totp_enc, has_totp, pickup_url_enc, has_pickup_url, pool_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)",
+                "INSERT INTO child_accounts (id, email, remark, password_enc, totp_enc, has_totp, pickup_url_enc, has_pickup_url, pool_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)",
             )
             .bind(&id)
             .bind(&item.email)
+            .bind(&remark)
             .bind(&password_enc)
             .bind(&totp_enc)
             .bind(has_totp)
@@ -1154,6 +1674,7 @@ impl Database {
             .execute(&mut *tx)
             .await?;
 
+            existing_by_email.insert(item.email.clone(), id.clone());
             imported += 1;
             imported_ids.push(id);
             rows.push(ImportRowOutcome {
@@ -1169,6 +1690,7 @@ impl Database {
         tx.commit().await?;
         Ok(ImportAccountsResult {
             imported,
+            updated,
             duplicate,
             invalid,
             without_totp,
@@ -1186,8 +1708,10 @@ impl Database {
         let rows = sqlx::query(
             r#"
             SELECT
-                c.id, c.email, c.has_totp, c.has_pickup_url, c.session_expires_at, c.pool_status,
-                c.sub2_status, c.sub2_step, c.sub2_json_enc, c.sub2_workspace_id, c.sub2_expires_at, c.sub2_updated_at, c.sub2_error,
+                c.id, c.email, c.remark, c.has_totp, c.has_pickup_url, c.session_expires_at, c.pool_status,
+                c.health_status, c.health_plan_type, c.health_checked_at, c.health_error,
+                c.sub2_status, c.sub2_step, c.sub2_json_enc, c.sub2_workspace_id, c.sub2_expires_at,
+                c.sub2_updated_at, c.sub2_error, c.sub2_error_code, c.sub2_pushed_at,
                 c.created_at, c.updated_at,
                 rc.run_id, rc.step AS child_step, rc.status AS child_run_status, rc.error_code, rc.error_msg,
                 r.workspace_name, r.platform_workspace_id, m.email AS mother_email
@@ -1212,11 +1736,13 @@ impl Database {
         let mut list = Vec::with_capacity(rows.len());
         for row in rows {
             let email: String = row.get("email");
+            let remark: String = row.get("remark");
             let pool_status: String = row.get("pool_status");
             let mother_email: Option<String> = row.get("mother_email");
             let workspace_name: Option<String> = row.get("workspace_name");
             if let Some(ref q) = search_lc {
                 let matched = email.to_ascii_lowercase().contains(q)
+                    || remark.to_lowercase().contains(q)
                     || mother_email
                         .as_deref()
                         .is_some_and(|m| m.to_ascii_lowercase().contains(q))
@@ -1243,10 +1769,15 @@ impl Database {
             list.push(ChildAccountView {
                 id: row.get("id"),
                 email,
+                remark,
                 has_totp: row.get::<i64, _>("has_totp") != 0,
                 has_pickup_url: row.get::<i64, _>("has_pickup_url") != 0,
                 has_valid_session,
                 pool_status,
+                health_status: row.get("health_status"),
+                health_plan_type: row.get("health_plan_type"),
+                health_checked_at: row.get("health_checked_at"),
+                health_error: row.get("health_error"),
                 run_id: row.get("run_id"),
                 mother_email,
                 workspace_name,
@@ -1262,6 +1793,8 @@ impl Database {
                 sub2_expires_at: row.get("sub2_expires_at"),
                 sub2_updated_at: row.get("sub2_updated_at"),
                 sub2_error: row.get("sub2_error"),
+                sub2_error_code: row.get("sub2_error_code"),
+                sub2_pushed_at: row.get("sub2_pushed_at"),
                 created_at: row.get("created_at"),
                 updated_at: row.get("updated_at"),
             });
@@ -1300,26 +1833,91 @@ impl Database {
         })
     }
 
-    /// 实时更新子号 Sub2API OAuth 授权状态与当前执行阶段（驱动前端实时进度条）。
+    /// 实时更新子号 Sub2API OAuth 授权状态、当前阶段与归一化诊断码（驱动进度条与失败归类）。
     pub async fn update_child_sub2_progress(
         &self,
         child_id: &str,
         status: &str,
         step: &str,
         error: Option<&str>,
+        error_code: Option<&str>,
     ) -> AppResult<()> {
         let now = now_iso();
         sqlx::query(
-            "UPDATE child_accounts SET sub2_status = ?, sub2_step = ?, sub2_error = ?, updated_at = ? WHERE id = ?",
+            "UPDATE child_accounts SET sub2_status = ?, sub2_step = ?, sub2_error = ?, sub2_error_code = ?, updated_at = ? WHERE id = ?",
         )
         .bind(status)
         .bind(step)
+        .bind(error)
+        .bind(error_code)
+        .bind(&now)
+        .bind(child_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 写入子号存活性 / 封号 / 掉车体检结果。
+    pub async fn update_child_health(
+        &self,
+        child_id: &str,
+        health_status: &str,
+        plan_type: Option<&str>,
+        error: Option<&str>,
+    ) -> AppResult<()> {
+        let now = now_iso();
+        sqlx::query(
+            "UPDATE child_accounts SET health_status = ?, health_plan_type = ?, health_checked_at = ?, health_error = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(health_status)
+        .bind(plan_type)
+        .bind(&now)
         .bind(error)
         .bind(&now)
         .bind(child_id)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// 标记指定子号集合已成功直推至 Sub2API。
+    pub async fn mark_children_sub2_pushed(&self, child_ids: &[String]) -> AppResult<()> {
+        let now = now_iso();
+        for cid in child_ids {
+            sqlx::query(
+                "UPDATE child_accounts SET sub2_pushed_at = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(&now)
+            .bind(cid)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// 查询即将在 `within_hours` 小时内到期或已过期的已授权子号 ID 列表（供定时自动续期或手动一键续期）。
+    pub async fn list_expiring_sub2_child_ids(&self, within_hours: i64) -> AppResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT id, sub2_expires_at FROM child_accounts WHERE sub2_status = 'ready' AND sub2_json_enc IS NOT NULL AND sub2_json_enc != ''",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let cutoff = Utc::now() + chrono::Duration::hours(within_hours.max(1));
+        let mut ids = Vec::new();
+        for row in rows {
+            let exp: Option<String> = row.get("sub2_expires_at");
+            let is_expiring = match exp.as_deref() {
+                Some(raw) => DateTime::parse_from_rfc3339(raw)
+                    .map(|dt| dt.with_timezone(&Utc) <= cutoff)
+                    .unwrap_or(false),
+                None => false,
+            };
+            if is_expiring {
+                ids.push(row.get("id"));
+            }
+        }
+        Ok(ids)
     }
 
     /// 批量停止当前所有处于 `authorizing` 中的子号授权（保留已入库 JSON 的子号为 `ready`，其余恢复为 `none`）。
@@ -1381,6 +1979,7 @@ impl Database {
                 sub2_expires_at = ?,
                 sub2_updated_at = ?,
                 sub2_error = NULL,
+                sub2_error_code = NULL,
                 updated_at = ?
             WHERE id = ?
             "#,
@@ -1413,15 +2012,18 @@ impl Database {
             ));
         };
         let plain = self.vault.open(&cipher).map_err(AppError::internal)?;
-        Ok((email, plain))
+        let tpl = self.get_settings().await?.sub2_export_template();
+        let templated = crate::protocol::oauth::apply_sub2_export_template(&plain, &tpl)
+            .unwrap_or(plain);
+        Ok((email, templated))
     }
 
-    /// 批量合并导出多个子号（或指定空间流水线下全部已授权子号）的 Sub2API JSON 文件。
+    /// 批量合并导出多个子号（或指定空间流水线下全部已授权子号）的 Sub2API JSON 文件，并实时套用最新导出模板参数。
     pub async fn export_children_sub2_bundle(
         &self,
         child_ids: Option<&[String]>,
         run_id: Option<&str>,
-    ) -> AppResult<(usize, String)> {
+    ) -> AppResult<(usize, Vec<String>, String)> {
         let rows = if let Some(rid) = run_id.filter(|s| !s.trim().is_empty()) {
             sqlx::query(
                 r#"
@@ -1452,6 +2054,7 @@ impl Database {
         let filter: Option<HashSet<&str>> =
             child_ids.map(|list| list.iter().map(String::as_str).collect());
 
+        let mut exported_ids = Vec::new();
         let mut jsons = Vec::new();
         for row in rows {
             let id: String = row.get("id");
@@ -1462,6 +2065,7 @@ impl Database {
             }
             let enc: String = row.get("sub2_json_enc");
             let plain = self.vault.open(&enc).map_err(AppError::internal)?;
+            exported_ids.push(id);
             jsons.push(plain);
         }
 
@@ -1473,8 +2077,65 @@ impl Database {
         }
 
         let count = jsons.len();
-        let merged = crate::protocol::oauth::merge_sub2_bundles(&jsons).map_err(AppError::internal)?;
-        Ok((count, merged))
+        let tpl = self.get_settings().await?.sub2_export_template();
+        let merged = crate::protocol::oauth::merge_sub2_bundles_with_template(&jsons, &tpl)
+            .map_err(AppError::internal)?;
+        Ok((count, exported_ids, merged))
+    }
+
+    /// 读取单子号已入库的 Sub2 JSON 与元信息（供前端弹窗预览与一键复制）。
+    pub async fn get_child_sub2_preview(&self, child_id: &str) -> AppResult<ChildSub2PreviewResponse> {
+        let row = sqlx::query(
+            "SELECT email, sub2_json_enc, sub2_workspace_id, sub2_expires_at, sub2_updated_at FROM child_accounts WHERE id = ?",
+        )
+        .bind(child_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| AppError::not_found("child_not_found", "子号不存在"))?;
+
+        let email: String = row.get("email");
+        let enc: Option<String> = row.get("sub2_json_enc");
+        let Some(cipher) = enc.filter(|s| !s.is_empty()) else {
+            return Err(AppError::bad_request(
+                "sub2_not_ready",
+                "该子号尚未完成 Sub2API 授权，请先点击「授权 Sub2」获取 JSON",
+            ));
+        };
+        let plain = self.vault.open(&cipher).map_err(AppError::internal)?;
+        let tpl = self.get_settings().await?.sub2_export_template();
+        let json = crate::protocol::oauth::apply_sub2_export_template(&plain, &tpl)
+            .unwrap_or(plain);
+        Ok(ChildSub2PreviewResponse {
+            email,
+            json,
+            workspace_id: row.get("sub2_workspace_id"),
+            expires_at: row.get("sub2_expires_at"),
+            updated_at: row.get("sub2_updated_at"),
+        })
+    }
+
+    /// 查找指定子号所绑定的有效母号空间流水线，供「异常子号一键从母号空间移除腾位」使用。
+    pub async fn get_child_eviction_target(&self, child_id: &str) -> AppResult<(String, String, String)> {
+        let row = sqlx::query(
+            r#"
+            SELECT rc.run_id, COALESCE(rc.platform_member_id, '') AS member_id, c.email
+            FROM workspace_run_children rc
+            JOIN child_accounts c ON c.id = rc.child_id
+            WHERE rc.child_id = ? AND rc.status != 'replaced'
+            ORDER BY rc.updated_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(child_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| {
+            AppError::bad_request(
+                "child_no_workspace",
+                "该子号未绑定到任何母号空间，无需执行空间移除",
+            )
+        })?;
+        Ok((row.get("run_id"), row.get("member_id"), row.get("email")))
     }
 
     /// 导出单个子号的原始导入格式凭据行（`账号----密码----2FA----取件URL`）。
@@ -1665,6 +2326,15 @@ impl Database {
                 .execute(&self.pool)
                 .await?;
             }
+        }
+        if let Some(raw_remark) = req.remark.as_deref() {
+            let trimmed: String = raw_remark.trim().chars().take(120).collect();
+            sqlx::query("UPDATE child_accounts SET remark = ?, updated_at = ? WHERE id = ?")
+                .bind(&trimmed)
+                .bind(&now)
+                .bind(child_id)
+                .execute(&self.pool)
+                .await?;
         }
         Ok(())
     }
@@ -2078,6 +2748,8 @@ impl Database {
             sub2_expires_at: None,
             sub2_updated_at: None,
             sub2_error: None,
+            sub2_error_code: None,
+            sub2_pushed_at: None,
             updated_at: now,
         })
     }
@@ -2090,7 +2762,7 @@ impl Database {
                 rc.step, rc.status, rc.platform_member_id, rc.role, rc.active_proxy_tag,
                 rc.error_code, rc.error_msg, rc.updated_at,
                 c.sub2_status, c.sub2_step, c.sub2_json_enc, c.sub2_workspace_id,
-                c.sub2_expires_at, c.sub2_updated_at, c.sub2_error
+                c.sub2_expires_at, c.sub2_updated_at, c.sub2_error, c.sub2_error_code, c.sub2_pushed_at
             FROM workspace_run_children rc
             JOIN child_accounts c ON c.id = rc.child_id
             WHERE rc.run_id = ? AND rc.status != 'replaced'
@@ -2127,6 +2799,8 @@ impl Database {
                     sub2_expires_at: r.get("sub2_expires_at"),
                     sub2_updated_at: r.get("sub2_updated_at"),
                     sub2_error: r.get("sub2_error"),
+                    sub2_error_code: r.get("sub2_error_code"),
+                    sub2_pushed_at: r.get("sub2_pushed_at"),
                     updated_at: r.get("updated_at"),
                 }
             })
@@ -2635,7 +3309,7 @@ impl Database {
                 rc.step, rc.status, rc.platform_member_id, rc.role, rc.active_proxy_tag,
                 rc.error_code, rc.error_msg, rc.updated_at,
                 c.sub2_status, c.sub2_step, c.sub2_json_enc, c.sub2_workspace_id,
-                c.sub2_expires_at, c.sub2_updated_at, c.sub2_error
+                c.sub2_expires_at, c.sub2_updated_at, c.sub2_error, c.sub2_error_code, c.sub2_pushed_at
             FROM workspace_run_children rc
             JOIN child_accounts c ON c.id = rc.child_id
             WHERE rc.status != 'replaced'
@@ -2672,6 +3346,8 @@ impl Database {
                     sub2_expires_at: cr.get("sub2_expires_at"),
                     sub2_updated_at: cr.get("sub2_updated_at"),
                     sub2_error: cr.get("sub2_error"),
+                    sub2_error_code: cr.get("sub2_error_code"),
+                    sub2_pushed_at: cr.get("sub2_pushed_at"),
                     updated_at: cr.get("updated_at"),
                 },
             );
@@ -2730,6 +3406,7 @@ impl Database {
                 target_count: r.get("target_count"),
                 seat_mode: r.get("seat_mode"),
                 run_mode: r.get("run_mode"),
+                auto_sub2: r.get::<i64, _>("auto_sub2") != 0,
                 step: r.get("step"),
                 status,
                 active_proxy_tag: r.get("active_proxy_tag"),
@@ -2794,6 +3471,46 @@ impl Database {
             sqlx::query_scalar("SELECT COUNT(*) FROM child_accounts")
                 .fetch_one(&self.pool)
                 .await?;
+        let sub2_ready_children: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM child_accounts WHERE sub2_json_enc IS NOT NULL AND sub2_json_enc != ''",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let sub2_expiring_children = self
+            .list_expiring_sub2_child_ids(48)
+            .await
+            .map(|v| v.len() as i64)
+            .unwrap_or(0);
+        let health_warn_children: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM child_accounts WHERE health_status IN ('dropped_free', 'banned', 'phone_required', 'invalid_cred')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+
+        // 统计订阅异常或 3 天内临期/已过期的母号数
+        let snap_rows = sqlx::query(
+            "SELECT mother_id, snapshot_json FROM workspace_runs WHERE snapshot_json IS NOT NULL AND snapshot_json != ''",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mother_cutoff = Utc::now() + chrono::Duration::days(3);
+        let mut expiring_mother_set: HashSet<String> = HashSet::new();
+        for sr in snap_rows {
+            let mid: String = sr.get("mother_id");
+            let raw: String = sr.get("snapshot_json");
+            if let Ok(snap) = serde_json::from_str::<WorkspaceSnapshotCache>(&raw) {
+                let expired_or_soon = !snap.subscription_active
+                    || snap
+                        .active_until
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .is_some_and(|dt| dt.with_timezone(&Utc) <= mother_cutoff);
+                if expired_or_soon {
+                    expiring_mother_set.insert(mid);
+                }
+            }
+        }
+        let expiring_mothers = expiring_mother_set.len() as i64;
 
         Ok(DashboardStats {
             total_mothers,
@@ -2804,6 +3521,10 @@ impl Database {
             idle_children,
             owner_children,
             total_children,
+            sub2_ready_children,
+            sub2_expiring_children,
+            health_warn_children,
+            expiring_mothers,
             paused,
             proxy_mode,
             active_proxy_count,
@@ -2879,9 +3600,10 @@ impl Database {
         mother_id: Option<&str>,
         child_id: Option<&str>,
         level: Option<&str>,
+        stage: Option<&str>,
         limit: i64,
     ) -> AppResult<Vec<ExecutionLogView>> {
-        let limit = limit.clamp(1, 500);
+        let limit = limit.clamp(1, 1000);
         let rows = sqlx::query(
             r#"
             SELECT
@@ -2896,6 +3618,7 @@ impl Database {
               AND (? IS NULL OR l.mother_id = ?)
               AND (? IS NULL OR l.child_id = ?)
               AND (? IS NULL OR l.level = ?)
+              AND (? IS NULL OR l.stage = ?)
             ORDER BY l.id DESC
             LIMIT ?
             "#,
@@ -2908,6 +3631,8 @@ impl Database {
         .bind(child_id)
         .bind(level)
         .bind(level)
+        .bind(stage)
+        .bind(stage)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -3320,15 +4045,16 @@ impl Database {
         Ok(out)
     }
 
-    /// 按筛选/勾选 ID 导出子号（支持 `txt` 凭据或 `emails` 纯邮箱）。
+    /// 按筛选/勾选 ID 导出子号（支持 `txt` 凭据或 `emails` 纯邮箱，支持 `sub2_only` 仅导出已授权入库子号）。
     pub async fn export_children_filtered(
         &self,
         ids: Option<&[String]>,
         pool_status: Option<&str>,
         format: &str,
+        sub2_only: bool,
     ) -> AppResult<String> {
         let rows = sqlx::query(
-            "SELECT id, email, password_enc, totp_enc, pickup_url_enc FROM child_accounts WHERE (? IS NULL OR pool_status = ?) ORDER BY created_at ASC",
+            "SELECT id, email, password_enc, totp_enc, pickup_url_enc, sub2_json_enc FROM child_accounts WHERE (? IS NULL OR pool_status = ?) ORDER BY created_at ASC",
         )
         .bind(pool_status)
         .bind(pool_status)
@@ -3342,6 +4068,12 @@ impl Database {
             let id: String = row.get("id");
             if let Some(ref set) = filter {
                 if !set.contains(id.as_str()) {
+                    continue;
+                }
+            }
+            if sub2_only {
+                let enc: Option<String> = row.get("sub2_json_enc");
+                if !enc.as_deref().is_some_and(|s| !s.is_empty()) {
                     continue;
                 }
             }
@@ -3677,12 +4409,14 @@ impl Database {
         }
 
         // 将目标空间任务设为 explicit（仅邀请本次明确绑定的子号，不从全局号池自动抓号）并立即入队
+        let auto_sub2_flag = if req.auto_sub2 { 1i64 } else { 0i64 };
         sqlx::query(
             r#"
             UPDATE workspace_runs
             SET status = 'queued',
                 run_mode = 'full',
                 seat_mode = 'explicit',
+                auto_sub2 = ?,
                 target_count = ?,
                 error_code = NULL,
                 error_msg = NULL,
@@ -3692,6 +4426,7 @@ impl Database {
             WHERE id = ?
             "#,
         )
+        .bind(auto_sub2_flag)
         .bind(total_active_children.max(imported as i64))
         .bind(&now)
         .bind(&target_run_id)
@@ -3737,6 +4472,7 @@ impl Database {
             batch,
             import_result: ImportAccountsResult {
                 imported,
+                updated: 0,
                 duplicate,
                 invalid,
                 without_totp,
@@ -4462,7 +5198,7 @@ impl Database {
     /// 当用户在 Studio 弹窗内对单个失败项点「单条重试」时，唤醒所属批次为 running 状态以便进度条与任务中心实时同步。
     pub async fn reactivate_batches_for_run(&self, run_id: &str) -> AppResult<()> {
         let now = now_iso();
-        sqlx::query(
+        let res = sqlx::query(
             r#"
             UPDATE batch_tasks
             SET status = 'running', finished_at = NULL, updated_at = ?
@@ -4473,7 +5209,257 @@ impl Database {
         .bind(run_id)
         .execute(&self.pool)
         .await?;
+        let _ = res;
         Ok(())
+    }
+
+    // ==================== 日志自动清理、SQLite 热备份与加密包导出/恢复 ====================
+
+    /// 统计当前执行日志总条数。
+    pub async fn log_count(&self) -> AppResult<i64> {
+        let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM execution_logs")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(cnt)
+    }
+
+    /// 按保留天数清理过期执行日志并执行 `PRAGMA optimize`（retention_days <= 0 时不删日志，仅优化索引）。
+    pub async fn cleanup_old_logs(&self, retention_days: i64) -> AppResult<usize> {
+        let mut deleted = 0usize;
+        if retention_days > 0 {
+            let cutoff = (Utc::now() - chrono::Duration::days(retention_days)).to_rfc3339();
+            let res = sqlx::query("DELETE FROM execution_logs WHERE created_at < ?")
+                .bind(&cutoff)
+                .execute(&self.pool)
+                .await?;
+            deleted = res.rows_affected() as usize;
+        }
+        let _ = sqlx::query("PRAGMA optimize").execute(&self.pool).await;
+        Ok(deleted)
+    }
+
+    /// 使用 SQLite `VACUUM INTO` 创建 WAL 一致性热备份快照，并自动滚动保留最近 7 份。
+    pub async fn create_hot_backup(&self, data_dir: &Path) -> AppResult<BackupFileView> {
+        let backup_dir = data_dir.join("backups");
+        std::fs::create_dir_all(&backup_dir)
+            .map_err(|e| AppError::internal(format!("创建备份目录失败: {e}")))?;
+
+        let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+        let filename = format!("teamseatwatch-{ts}.db");
+        let dest = backup_dir.join(&filename);
+        let dest_escaped = dest
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace('\'', "''");
+
+        // 如同一秒已生成则先清理旧同名文件再热备
+        let _ = std::fs::remove_file(&dest);
+        sqlx::query(&format!("VACUUM INTO '{dest_escaped}'"))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::internal(format!("SQLite 热备份失败: {e}")))?;
+
+        // 自动滚动保留最近 7 份自动热备份（不删除 pre-restore-* 安全快照）
+        let mut auto_backups: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&backup_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("teamseatwatch-") && name.ends_with(".db") {
+                    Some((name, e.path()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        auto_backups.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, old_path) in auto_backups.into_iter().skip(7) {
+            let _ = std::fs::remove_file(old_path);
+        }
+
+        let size_bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+        Ok(BackupFileView {
+            filename,
+            size_bytes,
+            created_at: now_iso(),
+        })
+    }
+
+    /// 列出 `data/backups` 目录下的所有热备份文件（按时间倒序）。
+    pub fn list_backups(data_dir: &Path) -> Vec<BackupFileView> {
+        let backup_dir = data_dir.join("backups");
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&backup_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.ends_with(".db") {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let created_at = meta
+                    .modified()
+                    .ok()
+                    .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
+                    .unwrap_or_else(now_iso);
+                out.push(BackupFileView {
+                    filename: name,
+                    size_bytes: meta.len(),
+                    created_at,
+                });
+            }
+        }
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out
+    }
+
+    /// 打包带用户口令加密的完整资产归档 `.tswbak`（包含一致性热备 SQLite + `master.key`，支持换机无缝迁移）。
+    pub async fn export_encrypted_backup_bundle(
+        &self,
+        data_dir: &Path,
+        passphrase: &str,
+    ) -> AppResult<Vec<u8>> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+        let key_path = data_dir.join("master.key");
+        let master_key_hex = std::fs::read_to_string(&key_path)
+            .map_err(|e| AppError::internal(format!("读取主密钥失败: {e}")))?
+            .trim()
+            .to_string();
+
+        let tmp_dir = data_dir.join("backups");
+        std::fs::create_dir_all(&tmp_dir)
+            .map_err(|e| AppError::internal(format!("创建临时备份目录失败: {e}")))?;
+        let tmp_db = tmp_dir.join(format!("bundle-tmp-{}.db", Uuid::new_v4()));
+        let escaped = tmp_db
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace('\'', "''");
+
+        let vacuum_res = sqlx::query(&format!("VACUUM INTO '{escaped}'"))
+            .execute(&self.pool)
+            .await;
+        if let Err(e) = vacuum_res {
+            let _ = std::fs::remove_file(&tmp_db);
+            return Err(AppError::internal(format!("生成一致性数据库快照失败: {e}")));
+        }
+
+        let db_bytes = std::fs::read(&tmp_db).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_db);
+            AppError::internal(format!("读取临时快照失败: {e}"))
+        })?;
+        let _ = std::fs::remove_file(&tmp_db);
+
+        let bundle_json = serde_json::json!({
+            "format": "tsw-encrypted-backup",
+            "version": 1,
+            "createdAt": now_iso(),
+            "masterKeyHex": master_key_hex,
+            "dbBase64": BASE64.encode(db_bytes),
+        });
+        let raw_payload =
+            serde_json::to_vec(&bundle_json).map_err(|e| AppError::internal(e.to_string()))?;
+        crate::crypto::seal_with_passphrase(passphrase, &raw_payload)
+            .map_err(|msg| AppError::bad_request("invalid_backup_passphrase", msg))
+    }
+
+    /// 校验并解密 `.tswbak` 备份包，先自动做一份还原前安全热备，再暂存至 `data/restore_pending/`（下次重启工作台时自动原子替换生效，避免 Windows SQLite 文件句柄锁冲突）。
+    pub async fn stage_restore_encrypted_backup_bundle(
+        &self,
+        data_dir: &Path,
+        passphrase: &str,
+        bundle_bytes: &[u8],
+    ) -> AppResult<String> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+        let plain = crate::crypto::open_with_passphrase(passphrase, bundle_bytes)
+            .map_err(|msg| AppError::bad_request("backup_decrypt_failed", msg))?;
+        let val: serde_json::Value = serde_json::from_slice(&plain)
+            .map_err(|_| AppError::bad_request("backup_corrupted", "备份包结构无效"))?;
+
+        let key_hex = val
+            .get("masterKeyHex")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let decoded_key = hex::decode(key_hex)
+            .map_err(|_| AppError::bad_request("backup_corrupted", "备份包内主密钥格式无效"))?;
+        if decoded_key.len() != 32 {
+            return Err(AppError::bad_request(
+                "backup_corrupted",
+                "备份包内主密钥长度异常",
+            ));
+        }
+
+        let db_b64 = val
+            .get("dbBase64")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let db_bytes = BASE64
+            .decode(db_b64)
+            .map_err(|_| AppError::bad_request("backup_corrupted", "备份包内数据库数据解码失败"))?;
+        if db_bytes.len() < 16 || &db_bytes[..16] != b"SQLite format 3\0" {
+            return Err(AppError::bad_request(
+                "backup_corrupted",
+                "备份包内不是合法的 SQLite 数据库文件",
+            ));
+        }
+
+        // 先为当前数据生成一份还原前保底热备份
+        let _ = self.create_hot_backup(data_dir).await;
+
+        let staging = data_dir.join("restore_pending");
+        std::fs::create_dir_all(&staging)
+            .map_err(|e| AppError::internal(format!("创建还原暂存目录失败: {e}")))?;
+        std::fs::write(staging.join("master.key"), key_hex)
+            .map_err(|e| AppError::internal(format!("写入待还原主密钥失败: {e}")))?;
+        std::fs::write(staging.join("teamseatwatch.db"), &db_bytes)
+            .map_err(|e| AppError::internal(format!("写入待还原数据库失败: {e}")))?;
+
+        let created_at = val
+            .get("createdAt")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("未知时间");
+        Ok(format!(
+            "备份校验与解密成功（快照时间：{created_at}，已自动备份当前数据）。请重启工作台（关闭窗口后重新双击 start.bat），系统启动瞬间将自动完成原子还原！"
+        ))
+    }
+
+    /// 启动阶段（打开 SQLite 之前）自动应用已校验的 `restore_pending/` 待还原备份。
+    pub fn apply_pending_restore_if_exists(data_dir: &Path) -> Result<bool, String> {
+        let staging = data_dir.join("restore_pending");
+        let staged_db = staging.join("teamseatwatch.db");
+        let staged_key = staging.join("master.key");
+        if !staged_db.exists() || !staged_key.exists() {
+            return Ok(false);
+        }
+
+        let backup_dir = data_dir.join("backups");
+        let _ = std::fs::create_dir_all(&backup_dir);
+        let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+
+        let live_db = data_dir.join("teamseatwatch.db");
+        let live_key = data_dir.join("master.key");
+        if live_db.exists() {
+            let _ = std::fs::copy(&live_db, backup_dir.join(format!("pre-restore-{ts}.db")));
+        }
+        if live_key.exists() {
+            let _ = std::fs::copy(&live_key, backup_dir.join(format!("pre-restore-{ts}.key")));
+        }
+
+        // 清理旧 WAL / SHM，确保还原后的单一数据库文件完全干净
+        let _ = std::fs::remove_file(data_dir.join("teamseatwatch.db-wal"));
+        let _ = std::fs::remove_file(data_dir.join("teamseatwatch.db-shm"));
+
+        std::fs::copy(&staged_key, &live_key)
+            .map_err(|e| format!("应用待还原主密钥失败: {e}"))?;
+        std::fs::copy(&staged_db, &live_db)
+            .map_err(|e| format!("应用待还原数据库失败: {e}"))?;
+        let _ = std::fs::remove_dir_all(&staging);
+        Ok(true)
     }
 }
 
@@ -4602,6 +5588,7 @@ mod tests {
                 proxy_max_retries: 3,
                 remote_auth_enabled: Some(true),
                 remote_password: Some("secret-123456".into()),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4615,6 +5602,7 @@ mod tests {
                 proxy_max_retries: 3,
                 remote_auth_enabled: None,
                 remote_password: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4649,6 +5637,7 @@ mod tests {
                     ),
                     run_id: None,
                     child_concurrency: Some(2),
+                    auto_sub2: true,
                 },
                 &settings,
             )
@@ -4693,12 +5682,8 @@ mod tests {
         db.update_mother_material(
             id,
             UpdateAccountMaterialRequest {
-                password: None,
-                totp_secret: None,
-                clear_totp: false,
-                pickup_url: None,
-                clear_pickup_url: false,
                 remark: Some("  美区一号主力车  ".into()),
+                ..Default::default()
             },
         )
         .await
@@ -4851,7 +5836,7 @@ mod tests {
         assert_eq!(email1, "c1@example.com");
         assert!(loaded1.contains("oauth---c1@example.com"));
 
-        let (count, merged) = db
+        let (count, _ids, merged) = db
             .export_children_sub2_bundle(Some(&[c1.clone(), c2.clone()]), None)
             .await
             .unwrap();
@@ -4866,5 +5851,136 @@ mod tests {
             mat_line,
             "c1@example.com----Pass1!----JBSWY3DPEHPK3PXP----https://remail.best/pickup?email=c1%40example.com&token=st_demo1"
         );
+    }
+
+    #[tokio::test]
+    async fn child_remark_health_expiring_mother_sub2_bound_proxy_and_backup_roundtrip() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tsw-backup-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let key_path = tmp_dir.join("master.key");
+        let db_path = tmp_dir.join("teamseatwatch.db");
+        let vault = Vault::load_or_create(&key_path).unwrap();
+        let db = Database::connect(&db_path, vault).await.unwrap();
+
+        // 1. 母号专属代理绑定 + 母号本人 Sub2 JSON 加密落盘
+        let m = db
+            .import_mothers("m-sub2@example.com----Pass1!----JBSWY3DPEHPK3PXP")
+            .await
+            .unwrap();
+        let mid = &m.imported_ids[0];
+        db.update_mother_material(
+            mid,
+            UpdateAccountMaterialRequest {
+                bound_proxy_url: Some("socks5h://u1:secret@127.0.0.1:10809".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_mother_bound_proxy(mid).await.unwrap().as_deref(),
+            Some("socks5h://u1:secret@127.0.0.1:10809")
+        );
+        let mothers = db.list_mothers(None, None).await.unwrap();
+        assert!(mothers[0].has_bound_proxy);
+        assert!(mothers[0].bound_proxy_masked.as_deref().unwrap().contains("******"));
+
+        let m_json = r#"{"type":"sub2api-data","version":1,"exported_at":"2026-12-30T00:00:00Z","proxies":[],"accounts":[{"name":"oauth---m-sub2@example.com","platform":"openai","type":"oauth","credentials":{"email":"m-sub2@example.com"},"extra":{}}]}"#;
+        db.save_mother_sub2_json(mid, m_json, Some("ws-m1"), Some("2027-01-15T00:00:00Z"))
+            .await
+            .unwrap();
+        let (_, loaded_m_json) = db.get_mother_sub2_json(mid).await.unwrap();
+        assert!(loaded_m_json.contains("oauth---m-sub2@example.com"));
+
+        // 2. 子号备注、体检状态、48h 临期扫描与仅导出已授权子号
+        let c = db
+            .import_children("c-exp@example.com----P1!\nc-fresh@example.com----P2!")
+            .await
+            .unwrap();
+        let c_exp = &c.imported_ids[0];
+        let _c_fresh = &c.imported_ids[1];
+        db.update_child_material(
+            c_exp,
+            UpdateAccountMaterialRequest {
+                remark: Some("客户A交付组".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        db.update_child_health(c_exp, "healthy_team", Some("team"), None)
+            .await
+            .unwrap();
+        let soon_iso = (Utc::now() + chrono::Duration::hours(12)).to_rfc3339();
+        let c_json = r#"{"type":"sub2api-data","version":1,"exported_at":"2026-12-30T00:00:00Z","proxies":[],"accounts":[{"name":"oauth---c-exp@example.com","platform":"openai","type":"oauth","credentials":{"email":"c-exp@example.com"},"extra":{}}]}"#;
+        db.save_child_sub2_json(c_exp, c_json, Some("ws-m1"), Some(&soon_iso))
+            .await
+            .unwrap();
+
+        let expiring = db.list_expiring_sub2_child_ids(48).await.unwrap();
+        assert_eq!(expiring, vec![c_exp.clone()]);
+
+        let only_sub2_txt = db
+            .export_children_filtered(None, None, "txt", true)
+            .await
+            .unwrap();
+        assert!(only_sub2_txt.contains("c-exp@example.com"));
+        assert!(!only_sub2_txt.contains("c-fresh@example.com"));
+
+        let searched = db.list_children(Some("客户A"), None).await.unwrap();
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].health_status, "healthy_team");
+
+        // 3. 热备份 + 口令加密包导出与暂存还原验证
+        let hot = db.create_hot_backup(&tmp_dir).await.unwrap();
+        assert!(hot.size_bytes > 0);
+        assert!(!Database::list_backups(&tmp_dir).is_empty());
+
+        let bundle = db
+            .export_encrypted_backup_bundle(&tmp_dir, "doraemon-pass-2026")
+            .await
+            .unwrap();
+        let msg = db
+            .stage_restore_encrypted_backup_bundle(&tmp_dir, "doraemon-pass-2026", &bundle)
+            .await
+            .unwrap();
+        assert!(msg.contains("自动完成原子还原"));
+        assert!(tmp_dir.join("restore_pending").join("teamseatwatch.db").exists());
+
+        drop(db);
+        let applied = Database::apply_pending_restore_if_exists(&tmp_dir).unwrap();
+        assert!(applied);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn import_supports_fifth_remark_and_update_existing_upsert() {
+        let vault = Vault::from_bytes([47u8; 32]);
+        let db = Database::connect_memory(vault).await;
+
+        let line1 = "u1@example.com----OldPass1!----JBSWY3DPEHPK3PXP----https://remail.best/pickup?email=u1%40example.com&token=st_old----一期车";
+        let first = db.import_children_with_options(line1, false).await.unwrap();
+        assert_eq!(first.imported, 1);
+        assert_eq!(first.updated, 0);
+        let list1 = db.list_children(Some("一期车"), None).await.unwrap();
+        assert_eq!(list1.len(), 1);
+        assert_eq!(list1[0].remark, "一期车");
+
+        // 默认跳过重复
+        let dup = db.import_children_with_options(line1, false).await.unwrap();
+        assert_eq!(dup.imported, 0);
+        assert_eq!(dup.duplicate, 1);
+
+        // 开启覆盖更新 -> 刷新密码、取件 URL 与备注
+        let line2 = "u1@example.com----NewPass2!----JBSWY3DPEHPK3PXP----https://remail.best/pickup?email=u1%40example.com&token=st_new----二期主力";
+        let up = db.import_children_with_options(line2, true).await.unwrap();
+        assert_eq!(up.imported, 0);
+        assert_eq!(up.updated, 1);
+        let mat = db.get_child_material(&first.imported_ids[0]).await.unwrap();
+        assert_eq!(mat.password, "NewPass2!");
+        assert!(mat.pickup_url.unwrap().contains("st_new"));
+        let list2 = db.list_children(Some("二期主力"), None).await.unwrap();
+        assert_eq!(list2.len(), 1);
     }
 }

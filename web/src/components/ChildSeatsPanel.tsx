@@ -36,8 +36,9 @@ export function ChildSeatsPanel({
   const [busyChildId, setBusyChildId] = useState<string | null>(null);
   const [authorizingBatch, setAuthorizingBatch] = useState(false);
   const [stoppingSub2, setStoppingSub2] = useState(false);
-  const [exporting, setExporting] = useState<'txt' | 'sub2' | null>(null);
+  const [exporting, setExporting] = useState<'txt' | 'sub2' | 'push' | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pushSuccess, setPushSuccess] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [copyModalTarget, setCopyModalTarget] = useState<MaterialCopyTarget | null>(null);
 
@@ -109,6 +110,21 @@ export function ChildSeatsPanel({
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : '打包导出 Sub2API JSON 失败');
+    } finally {
+      setExporting(null);
+    }
+  }
+
+  async function handlePushRunSub2() {
+    setExporting('push');
+    setError(null);
+    setPushSuccess(null);
+    try {
+      const res = await api.pushChildrenSub2({ runId: run.id });
+      setPushSuccess(`已直推本空间 ${res.pushedCount} 个 Sub2 账号：${res.message}`);
+      onMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '直推 Sub2API 失败');
     } finally {
       setExporting(null);
     }
@@ -187,6 +203,11 @@ export function ChildSeatsPanel({
           {error}
         </Alert>
       ) : null}
+      {pushSuccess ? (
+        <Alert color="teal" variant="light" py={5} mb={8} withCloseButton onClose={() => setPushSuccess(null)}>
+          {pushSuccess}
+        </Alert>
+      ) : null}
 
       <Group justify="space-between" align="center" mb={8} wrap="wrap" gap={8}>
         <span className="tsw-meta-line" style={{ fontSize: 12 }}>
@@ -235,6 +256,15 @@ export function ChildSeatsPanel({
           >
             <Icon name="download" size={12} />
             <span>打包导出 JSON ({readySub2Count})</span>
+          </button>
+          <button
+            type="button"
+            className="tsw-ghost-action"
+            disabled={readySub2Count === 0 || exporting !== null}
+            onClick={() => void handlePushRunSub2()}
+          >
+            <Icon name="upload" size={12} />
+            <span>{exporting === 'push' ? '直推中...' : `直推 Sub2API (${readySub2Count})`}</span>
           </button>
           <button
             type="button"

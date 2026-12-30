@@ -14,27 +14,20 @@ import {
   useComputedColorScheme,
   useMantineColorScheme,
 } from '@mantine/core';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiError,
   api,
   setSavedRemotePassword,
   subscribeEvents,
 } from './api';
-import { BatchStudioModal, type BatchStudioSession } from './components/BatchStudioModal';
-import { EditMaterialModal, type EditMaterialTarget } from './components/EditMaterialModal';
+import type { BatchStudioSession } from './components/BatchStudioModal';
+import type { EditMaterialTarget } from './components/EditMaterialModal';
 import { Icon, type IconName } from './components/Icons';
-import { ImportModal } from './components/ImportModal';
-import { InviteChildrenModal, type InviteModalTarget } from './components/InviteChildrenModal';
+import type { InviteModalTarget } from './components/InviteChildrenModal';
 import type { LogTarget } from './components/LogDrawer';
-import { MotherDetailModal } from './components/MotherDetailModal';
-import { TaskCenterDrawer } from './components/TaskCenterDrawer';
-import { TerminalLogModal } from './components/TerminalLogModal';
-import { ChildrenPage } from './pages/ChildrenPage';
-import { MothersPage } from './pages/MothersPage';
+import { ToastHost, pushToast } from './components/ToastHost';
 import { OverviewPage } from './pages/OverviewPage';
-import { ProxySettingsPage } from './pages/ProxySettingsPage';
-import { RunsHistoryPage } from './pages/RunsHistoryPage';
 import BrandIdentity from './shared/BrandIdentity';
 import { computeMotherMeta } from './shared/format';
 import { appTheme } from './shared/theme';
@@ -47,6 +40,41 @@ import type {
   ImportAccountsResult,
   MotherAccountView,
 } from './types';
+
+// 路由级与大型弹窗按需懒加载拆包，缩减冷启动首屏 JS 体积
+const MothersPage = lazy(() =>
+  import('./pages/MothersPage').then((m) => ({ default: m.MothersPage })),
+);
+const ChildrenPage = lazy(() =>
+  import('./pages/ChildrenPage').then((m) => ({ default: m.ChildrenPage })),
+);
+const RunsHistoryPage = lazy(() =>
+  import('./pages/RunsHistoryPage').then((m) => ({ default: m.RunsHistoryPage })),
+);
+const ProxySettingsPage = lazy(() =>
+  import('./pages/ProxySettingsPage').then((m) => ({ default: m.ProxySettingsPage })),
+);
+const BatchStudioModal = lazy(() =>
+  import('./components/BatchStudioModal').then((m) => ({ default: m.BatchStudioModal })),
+);
+const InviteChildrenModal = lazy(() =>
+  import('./components/InviteChildrenModal').then((m) => ({ default: m.InviteChildrenModal })),
+);
+const MotherDetailModal = lazy(() =>
+  import('./components/MotherDetailModal').then((m) => ({ default: m.MotherDetailModal })),
+);
+const TaskCenterDrawer = lazy(() =>
+  import('./components/TaskCenterDrawer').then((m) => ({ default: m.TaskCenterDrawer })),
+);
+const TerminalLogModal = lazy(() =>
+  import('./components/TerminalLogModal').then((m) => ({ default: m.TerminalLogModal })),
+);
+const ImportModal = lazy(() =>
+  import('./components/ImportModal').then((m) => ({ default: m.ImportModal })),
+);
+const EditMaterialModal = lazy(() =>
+  import('./components/EditMaterialModal').then((m) => ({ default: m.EditMaterialModal })),
+);
 
 type PageId = 'overview' | 'mothers' | 'children' | 'history' | 'proxy';
 
@@ -73,6 +101,19 @@ const DEFAULT_SETTINGS: AppSettings = {
   proxyMaxRetries: 3,
   remoteAuthEnabled: false,
   remotePasswordSet: false,
+  autoSub2AfterOwner: false,
+  autoRefreshSub2Enabled: false,
+  logRetentionDays: 30,
+  autoBackupEnabled: true,
+  sub2ExportNamePrefix: 'oauth---',
+  sub2ExportConcurrency: 10,
+  sub2ExportPriority: 1,
+  sub2ExportRateMultiplier: 1,
+  sub2ExportPrivacyMode: 'training_off',
+  sub2ExportProxyUrl: '',
+  sub2ExportGroupIds: '',
+  sub2ApiBaseUrl: '',
+  sub2ApiTokenSet: false,
 };
 
 function readPageFromHash(): PageId {
@@ -174,7 +215,12 @@ function WorkbenchShell() {
   const [logTarget, setLogTarget] = useState<LogTarget | null>(null);
   const [importKind, setImportKind] = useState<'mother' | 'child' | null>(null);
   const [editTarget, setEditTarget] = useState<EditMaterialTarget | null>(null);
-  const [importToast, setImportToast] = useState<string | null>(null);
+  const [mothersPresetJump, setMothersPresetJump] = useState<{ tab: string; seq: number } | null>(
+    null,
+  );
+  const [childrenTabJump, setChildrenTabJump] = useState<{ tab: string; seq: number } | null>(
+    null,
+  );
 
   const refreshTimer = useRef<number | null>(null);
 
@@ -244,8 +290,21 @@ function WorkbenchShell() {
 
   function navigate(next: PageId) {
     setPage(next);
-    setImportToast(null);
     window.location.hash = next;
+  }
+
+  function jumpToMothers(preset?: string) {
+    if (preset) {
+      setMothersPresetJump((prev) => ({ tab: preset, seq: (prev?.seq ?? 0) + 1 }));
+    }
+    navigate('mothers');
+  }
+
+  function jumpToChildren(tab?: string) {
+    if (tab) {
+      setChildrenTabJump((prev) => ({ tab, seq: (prev?.seq ?? 0) + 1 }));
+    }
+    navigate('children');
   }
 
   function openNewStudio(kind: BatchKind, motherIds: string[]) {
@@ -262,8 +321,10 @@ function WorkbenchShell() {
     openDiscoverAfter?: boolean,
   ) {
     const label = kind === 'mother' ? '母号' : '子号';
-    setImportToast(
-      `已导入 ${res.imported} 个${label}（重复 ${res.duplicate} · 无效 ${res.invalid}${res.withPickupUrl ? ` · 含取件 URL ${res.withPickupUrl}` : ''}${res.withoutTotp ? ` · 无 2FA ${res.withoutTotp}` : ''}）`,
+    const updatedPart = res.updated ? ` · 覆盖更新 ${res.updated}` : '';
+    pushToast(
+      'ok',
+      `已导入 ${res.imported} 个${label}${updatedPart}（重复 ${res.duplicate} · 无效 ${res.invalid}${res.withPickupUrl ? ` · 含取件 URL ${res.withPickupUrl}` : ''}${res.withoutTotp ? ` · 无 2FA ${res.withoutTotp}` : ''}）`,
     );
     void loadCoreData();
     setDataRevision((v) => v + 1);
@@ -461,19 +522,6 @@ function WorkbenchShell() {
         </header>
 
         <main className="tsw-main">
-          {importToast ? (
-            <Alert
-              color="gray"
-              variant="light"
-              py={6}
-              withCloseButton
-              onClose={() => setImportToast(null)}
-              style={{ flexShrink: 0 }}
-            >
-              {importToast}
-            </Alert>
-          ) : null}
-
           {page === 'overview' ? (
             <OverviewPage
               mothers={mothers}
@@ -484,151 +532,178 @@ function WorkbenchShell() {
               onOpenStudio={openNewStudio}
               onOpenInviteModal={(mother, runId) => setInviteTarget({ mother, runId })}
               onOpenDetail={(m) => setDetailMotherId(m.id)}
-              onGoMothers={() => navigate('mothers')}
+              onGoMothers={jumpToMothers}
+              onGoChildren={jumpToChildren}
             />
           ) : null}
 
-          {page === 'mothers' ? (
-            <MothersPage
-              mothers={mothers}
-              loading={loadingCore}
-              runningBatchCount={runningBatchCount}
-              onReload={() => void loadCoreData()}
-              onOpenImport={() => setImportKind('mother')}
-              onOpenStudio={openNewStudio}
-              onOpenInviteModal={(mother, runId) => setInviteTarget({ mother, runId })}
-              onOpenTaskCenter={() => setTaskCenterOpen(true)}
-              onOpenDetail={(m) => setDetailMotherId(m.id)}
-              onOpenLogs={setLogTarget}
-              onEditMaterial={setEditTarget}
-            />
-          ) : null}
+          <Suspense fallback={null}>
+            {page === 'mothers' ? (
+              <MothersPage
+                mothers={mothers}
+                loading={loadingCore}
+                runningBatchCount={runningBatchCount}
+                initialPreset={mothersPresetJump?.tab}
+                initialPresetSeq={mothersPresetJump?.seq}
+                onReload={() => void loadCoreData()}
+                onOpenImport={() => setImportKind('mother')}
+                onOpenStudio={openNewStudio}
+                onOpenInviteModal={(mother, runId) => setInviteTarget({ mother, runId })}
+                onOpenTaskCenter={() => setTaskCenterOpen(true)}
+                onOpenDetail={(m) => setDetailMotherId(m.id)}
+                onOpenLogs={setLogTarget}
+                onEditMaterial={setEditTarget}
+              />
+            ) : null}
 
-          {page === 'children' ? (
-            <ChildrenPage
-              revision={dataRevision}
-              onOpenImport={() => setImportKind('child')}
-              onOpenLogs={setLogTarget}
-              onEditMaterial={setEditTarget}
-            />
-          ) : null}
+            {page === 'children' ? (
+              <ChildrenPage
+                revision={dataRevision}
+                initialTab={childrenTabJump?.tab}
+                initialTabSeq={childrenTabJump?.seq}
+                onOpenImport={() => setImportKind('child')}
+                onOpenLogs={setLogTarget}
+                onEditMaterial={setEditTarget}
+              />
+            ) : null}
 
-          {page === 'history' ? (
-            <RunsHistoryPage
-              batches={batches}
-              loadingBatches={loadingCore}
-              revision={dataRevision}
-              onReloadBatches={() => void loadCoreData()}
-              onOpenBatch={openExistingBatch}
-            />
-          ) : null}
+            {page === 'history' ? (
+              <RunsHistoryPage
+                batches={batches}
+                loadingBatches={loadingCore}
+                revision={dataRevision}
+                onReloadBatches={() => void loadCoreData()}
+                onOpenBatch={openExistingBatch}
+              />
+            ) : null}
 
-          {page === 'proxy' ? (
-            <ProxySettingsPage
-              proxyRevision={proxyRevision}
-              onChanged={() => {
-                void loadCoreData();
-                setDataRevision((v) => v + 1);
-              }}
-            />
-          ) : null}
+            {page === 'proxy' ? (
+              <ProxySettingsPage
+                proxyRevision={proxyRevision}
+                onChanged={() => {
+                  void loadCoreData();
+                  setDataRevision((v) => v + 1);
+                }}
+              />
+            ) : null}
+          </Suspense>
         </main>
       </div>
 
-      {/* 宽屏实时执行 Studio 弹窗 */}
-      <BatchStudioModal
-        session={studioSession}
-        mothers={mothers}
-        settings={settings}
-        idleChildrenCount={stats?.idleChildren ?? 0}
-        proxyMode={stats?.proxyMode ?? 'direct'}
-        revision={dataRevision}
-        onClose={() => setStudioSession(null)}
-        onBatchMutated={() => {
-          void loadCoreData();
-          setDataRevision((v) => v + 1);
-        }}
-        onHandoffToInvite={(motherIds) => {
-          const first = mothers.find((m) => motherIds.includes(m.id));
-          setStudioSession(null);
-          if (first) {
-            setInviteTarget({ mother: first });
-          }
-        }}
-        onOpenLogs={setLogTarget}
-        onEditMaterial={setEditTarget}
-      />
+      <Suspense fallback={null}>
+        {/* 宽屏实时执行 Studio 弹窗 */}
+        {studioSession ? (
+          <BatchStudioModal
+            session={studioSession}
+            mothers={mothers}
+            settings={settings}
+            idleChildrenCount={stats?.idleChildren ?? 0}
+            proxyMode={stats?.proxyMode ?? 'direct'}
+            revision={dataRevision}
+            onClose={() => setStudioSession(null)}
+            onBatchMutated={() => {
+              void loadCoreData();
+              setDataRevision((v) => v + 1);
+            }}
+            onHandoffToInvite={(motherIds) => {
+              const first = mothers.find((m) => motherIds.includes(m.id));
+              setStudioSession(null);
+              if (first) {
+                setInviteTarget({ mother: first });
+              }
+            }}
+            onOpenLogs={setLogTarget}
+            onEditMaterial={setEditTarget}
+          />
+        ) : null}
 
-      {/* 定向邀请子号现场导入弹窗 */}
-      <InviteChildrenModal
-        target={inviteTarget}
-        settings={settings}
-        onClose={() => setInviteTarget(null)}
-        onStarted={(batch, importedCount) => {
-          setImportToast(
-            `已导入 ${importedCount} 个子号并启动「邀请 → 邮箱验证码入群 → 授予所有者」流水线`,
-          );
-          void loadCoreData();
-          setDataRevision((v) => v + 1);
-          setStudioSession({
-            kind: 'invite_owner',
-            motherIds: [],
-            batchId: batch.summary.id,
-          });
-        }}
-      />
+        {/* 定向邀请子号现场导入弹窗 */}
+        {inviteTarget ? (
+          <InviteChildrenModal
+            target={inviteTarget}
+            settings={settings}
+            onClose={() => setInviteTarget(null)}
+            onStarted={(batch, importedCount) => {
+              pushToast(
+                'ok',
+                `已导入 ${importedCount} 个子号并启动「邀请 → 邮箱验证码入群 → 授予所有者」流水线`,
+              );
+              void loadCoreData();
+              setDataRevision((v) => v + 1);
+              setStudioSession({
+                kind: 'invite_owner',
+                motherIds: [],
+                batchId: batch.summary.id,
+              });
+            }}
+          />
+        ) : null}
 
-      {/* 后台任务中心抽屉 */}
-      <TaskCenterDrawer
-        opened={taskCenterOpen}
-        batches={batches}
-        loading={loadingCore}
-        onClose={() => setTaskCenterOpen(false)}
-        onRefresh={() => void loadCoreData()}
-        onOpenBatch={openExistingBatch}
-      />
+        {/* 后台任务中心抽屉 */}
+        {taskCenterOpen ? (
+          <TaskCenterDrawer
+            opened={taskCenterOpen}
+            batches={batches}
+            loading={loadingCore}
+            onClose={() => setTaskCenterOpen(false)}
+            onRefresh={() => void loadCoreData()}
+            onOpenBatch={openExistingBatch}
+          />
+        ) : null}
 
-      {/* 母号空间状态、席位与成员管理弹窗 */}
-      <MotherDetailModal
-        mother={detailMother}
-        runs={dashboard?.runs ?? []}
-        onClose={() => setDetailMotherId(null)}
-        onMutated={() => {
-          void loadCoreData();
-          setDataRevision((v) => v + 1);
-        }}
-        onLaunchDiscover={(id) => openNewStudio('discover', [id])}
-        onLaunchInvite={(mother, runId) => setInviteTarget({ mother, runId })}
-        onOpenLogs={setLogTarget}
-        onEditMaterial={setEditTarget}
-      />
+        {/* 母号空间状态、席位与成员管理弹窗 */}
+        {detailMother ? (
+          <MotherDetailModal
+            mother={detailMother}
+            runs={dashboard?.runs ?? []}
+            onClose={() => setDetailMotherId(null)}
+            onMutated={() => {
+              void loadCoreData();
+              setDataRevision((v) => v + 1);
+            }}
+            onLaunchDiscover={(id) => openNewStudio('discover', [id])}
+            onLaunchInvite={(mother, runId) => setInviteTarget({ mother, runId })}
+            onOpenLogs={setLogTarget}
+            onEditMaterial={setEditTarget}
+          />
+        ) : null}
 
-      {/* macOS 风格高对比暗色实时终端日志弹窗 */}
-      <TerminalLogModal
-        target={logTarget}
-        liveLogs={liveLogs}
-        onClose={() => setLogTarget(null)}
-      />
+        {/* macOS 风格高对比暗色实时终端日志弹窗 */}
+        {logTarget ? (
+          <TerminalLogModal
+            target={logTarget}
+            liveLogs={liveLogs}
+            onClose={() => setLogTarget(null)}
+          />
+        ) : null}
 
-      {/* 导入母号 / 子号弹窗 */}
-      <ImportModal
-        kind={importKind ?? 'mother'}
-        opened={importKind !== null}
-        onClose={() => setImportKind(null)}
-        onImported={(res, openDiscover) =>
-          handleImportedAccounts(importKind ?? 'mother', res, openDiscover)
-        }
-      />
+        {/* 导入母号 / 子号弹窗 */}
+        {importKind !== null ? (
+          <ImportModal
+            kind={importKind}
+            opened
+            onClose={() => setImportKind(null)}
+            onImported={(res, openDiscover) =>
+              handleImportedAccounts(importKind, res, openDiscover)
+            }
+          />
+        ) : null}
 
-      {/* 凭据修正弹窗 */}
-      <EditMaterialModal
-        target={editTarget}
-        onClose={() => setEditTarget(null)}
-        onSaved={() => {
-          void loadCoreData();
-          setDataRevision((v) => v + 1);
-        }}
-      />
+        {/* 凭据修正弹窗 */}
+        {editTarget ? (
+          <EditMaterialModal
+            target={editTarget}
+            onClose={() => setEditTarget(null)}
+            onSaved={() => {
+              void loadCoreData();
+              setDataRevision((v) => v + 1);
+            }}
+          />
+        ) : null}
+      </Suspense>
+
+      {/* 右上角非侵入式极简黑白浮层 Toast */}
+      <ToastHost />
     </div>
   );
 }

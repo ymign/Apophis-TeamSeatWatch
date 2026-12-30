@@ -295,6 +295,26 @@ impl ProxyManager {
             mother_local_proxy
         };
 
+        // 母号备用本地代理容灾列表（每行一个，如 http://127.0.0.1:10809）
+        let mother_fallback_proxies = match req.mother_fallback_proxies_text.as_deref() {
+            Some(raw_text) => {
+                let mut parsed_list = Vec::new();
+                for line in raw_text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    let norm = normalize_proxy_url(trimmed);
+                    validate_proxy_url(&norm)?;
+                    if !parsed_list.contains(&norm) {
+                        parsed_list.push(norm);
+                    }
+                }
+                parsed_list
+            }
+            None => old_pub.mother_fallback_proxies.clone(),
+        };
+
         let (default_label, default_host, default_port, min_min, max_min) =
             supplier_defaults(&mode);
 
@@ -437,6 +457,7 @@ impl ProxyManager {
         let public = ProxyPublicConfig {
             mother_mode,
             mother_local_proxy,
+            mother_fallback_proxies,
             mode,
             label,
             host,
@@ -536,13 +557,26 @@ impl ProxyManager {
     }
 
     /// 核心方法：按「母号 / 子号」分流策略即时签发账号专属 Sticky 租约：
-    /// - 母号默认直连 v2rayN TUN（零拨号延迟、单 IP 全程稳定）；
+    /// - 母号默认直连 v2rayN TUN，支持单母号专属固定代理绑定与多端口备用容灾自动故障转移；
     /// - 子号按 `yhm-gpt--register` 动态规则即时生成独立 `sid` + IPv4 网关预解析，不再卡在慢速外部 IP-Echo 探测。
     pub async fn acquire_for_account(
         &self,
         owner_kind: &str,
         account_email: &str,
         run_id: Option<&str>,
+    ) -> Result<StickyLease, String> {
+        self.acquire_for_account_with_options(owner_kind, account_email, run_id, 0, None)
+            .await
+    }
+
+    /// 增强版按需代理签发：支持单母号专属绑定代理 (`override_proxy_url`) 以及按重试序号 `attempt` 自动切换备用本地代理节点。
+    pub async fn acquire_for_account_with_options(
+        &self,
+        owner_kind: &str,
+        account_email: &str,
+        run_id: Option<&str>,
+        attempt: usize,
+        override_proxy_url: Option<&str>,
     ) -> Result<StickyLease, String> {
         let (public, secret, _) = self
             .db
@@ -552,8 +586,90 @@ impl ProxyManager {
 
         let lease_id = Uuid::new_v4().to_string();
 
-        // 1. 母号通道分流（默认本机直连/v2rayN：若本机系统代理如 127.0.0.1:10808 已开启则优先走远程 DNS 防污染，否则走纯 IPv4 TUN）
+        // 0. 单母号专属绑定固定代理优先（一母号一固定静态 IP，完全隔离全局通道）
+        if let Some(raw_override) = override_proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = normalize_proxy_url(raw_override);
+            let (pinned, gw) = self.pin_gateway_ipv4(&norm).await;
+            let host_port = Url::parse(&norm)
+                .ok()
+                .and_then(|u| Some(format!("{}:{}", u.host_str()?, u.port_or_known_default()?)))
+                .unwrap_or_else(|| "bound-proxy".into());
+            let fp_label = gw
+                .map(|ip| mask_ip(&ip))
+                .unwrap_or_else(|| host_port.clone());
+            let display_tag = format!("专属绑定({host_port})");
+            self.state.lock().unwrap().leases.insert(
+                lease_id.clone(),
+                ActiveLeaseRecord {
+                    lease_id: lease_id.clone(),
+                    owner_kind: owner_kind.to_string(),
+                    account_email: account_email.to_string(),
+                    run_id: run_id.map(str::to_string),
+                    mode: "bound_proxy".to_string(),
+                    session_tag: "bound".to_string(),
+                    exit_fingerprint: fp_label.clone(),
+                    raw_fingerprint: String::new(),
+                    static_url: None,
+                    started_at: now_iso(),
+                    expires_at: None,
+                },
+            );
+            let _ = self.events.send(SseEvent::ProxyChanged);
+            return Ok(StickyLease {
+                manager: self.clone(),
+                lease_id,
+                mode: "bound_proxy".into(),
+                proxy_url: Some(pinned),
+                session_tag: "bound".into(),
+                exit_fingerprint: fp_label,
+                display_tag,
+                expires_at: None,
+            });
+        }
+
+        // 1. 母号通道分流（支持多端口备用代理自动故障转移：attempt > 0 且配置了备用列表时自动轮切）
         if owner_kind == "mother" {
+            if attempt > 0
+                && matches!(public.mother_mode.as_str(), "direct" | "local_proxy")
+                && !public.mother_fallback_proxies.is_empty()
+            {
+                let fb_idx = (attempt - 1) % public.mother_fallback_proxies.len();
+                let fb_url = &public.mother_fallback_proxies[fb_idx];
+                let (pinned, _) = self.pin_gateway_ipv4(fb_url).await;
+                let host_port = Url::parse(fb_url)
+                    .ok()
+                    .and_then(|u| Some(format!("{}:{}", u.host_str()?, u.port_or_known_default()?)))
+                    .unwrap_or_else(|| format!("fallback-{}", fb_idx + 1));
+                let display_tag = format!("母号备用节点#{}({host_port})", fb_idx + 1);
+                self.state.lock().unwrap().leases.insert(
+                    lease_id.clone(),
+                    ActiveLeaseRecord {
+                        lease_id: lease_id.clone(),
+                        owner_kind: owner_kind.to_string(),
+                        account_email: account_email.to_string(),
+                        run_id: run_id.map(str::to_string),
+                        mode: "local_proxy".to_string(),
+                        session_tag: format!("fb-{}", fb_idx + 1),
+                        exit_fingerprint: host_port.clone(),
+                        raw_fingerprint: String::new(),
+                        static_url: None,
+                        started_at: now_iso(),
+                        expires_at: None,
+                    },
+                );
+                let _ = self.events.send(SseEvent::ProxyChanged);
+                return Ok(StickyLease {
+                    manager: self.clone(),
+                    lease_id,
+                    mode: "local_proxy".into(),
+                    proxy_url: Some(pinned),
+                    session_tag: format!("fb-{}", fb_idx + 1),
+                    exit_fingerprint: host_port,
+                    display_tag,
+                    expires_at: None,
+                });
+            }
+
             match public.mother_mode.as_str() {
                 "direct" => {
                     let (sys_proxy, tag) = self.resolve_direct_route("母号").await;
@@ -1460,6 +1576,7 @@ mod tests {
         mgr.save_config(SaveProxyConfigRequest {
             mother_mode: Some("direct".into()),
             mother_local_proxy: None,
+            mother_fallback_proxies_text: Some("http://127.0.0.1:10809\nhttp://127.0.0.1:10810".into()),
             mode: "cliproxy".into(),
             label: None,
             host: Some("127.0.0.1".into()),

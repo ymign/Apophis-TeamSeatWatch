@@ -2554,3 +2554,107 @@ table th {
   border-top: 1px solid #26262c;
   flex-wrap: wrap;
 }
+
+/* ====== 右上角非侵入式极简悬浮 Toast（零页面跳动） ====== */
+.tsw-toast-stack {
+  position: fixed;
+  top: 54px;
+  right: 22px;
+  z-index: 900;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 420px;
+  pointer-events: none;
+}
+
+.tsw-toast-card {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 12px 9px 13px;
+  border-radius: 9px;
+  background: var(--tsw-surface);
+  color: var(--tsw-text);
+  border: 1px solid var(--tsw-border-strong);
+  box-shadow: 0 12px 32px rgba(9, 9, 11, 0.14);
+  font-size: 12.5px;
+  line-height: 1.45;
+  animation: tsw-toast-in 180ms var(--tsw-ease);
+}
+
+:root[data-mantine-color-scheme='dark'] .tsw-toast-card {
+  background: #18181b;
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+}
+
+.tsw-toast-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.tsw-toast-close {
+  border: none;
+  background: transparent;
+  color: var(--tsw-muted);
+  cursor: pointer;
+  padding: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+}
+
+.tsw-toast-close:hover {
+  color: var(--tsw-text);
+  background: var(--tsw-hover);
+}
+
+@keyframes tsw-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* ====== 弹窗内统一黑白灰提示条（取代蓝框 Alert） ====== */
+.tsw-modal-hint-bar {
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--tsw-hairline);
+  background: var(--tsw-surface-card);
+  color: var(--tsw-text-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.tsw-modal-hint-bar strong {
+  color: var(--tsw-text);
+  font-weight: 500;
+}
+
+/* 可点击跳转的 KPI 芯片 */
+.tsw-kpi-jump {
+  border: none;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: opacity 140ms var(--tsw-ease);
+}
+
+.tsw-kpi-jump:hover {
+  opacity: 0.72;
+  text-decoration: underline;
+}

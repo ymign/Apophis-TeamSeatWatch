@@ -17,5 +17,17 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        // 将框架依赖与业务代码拆分，缩小首屏 JS 体积并提升浏览器缓存命中率
+        manualChunks(id) {
+          if (id.includes('node_modules/@mantine')) return 'mantine';
+          if (id.includes('node_modules/react') || id.includes('node_modules/scheduler')) {
+            return 'react-vendor';
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

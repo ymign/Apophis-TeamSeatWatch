@@ -2,14 +2,16 @@ import {
   Group,
   Progress,
   SegmentedControl,
+  Select,
   Table,
   Text,
   TextInput,
 } from '@mantine/core';
 import { useEffect, useMemo, useState } from 'react';
-import { api } from '../api';
+import { api, downloadFile } from '../api';
 import { Icon } from '../components/Icons';
 import { PaginationFooter } from '../components/PaginationFooter';
+import { pushToast } from '../components/ToastHost';
 import {
   formatClockMs,
   formatRunDuration,
@@ -17,6 +19,20 @@ import {
   STAGE_LABELS,
 } from '../shared/format';
 import type { BatchTaskSummaryView, ExecutionLogView } from '../types';
+
+const STAGE_FILTER_OPTIONS = [
+  { value: 'all', label: '全部执行阶段' },
+  { value: 'login', label: '登录认证' },
+  { value: 'discover', label: '发现空间' },
+  { value: 'invite', label: '发送邀请' },
+  { value: 'accept', label: '接受邀请' },
+  { value: 'grant_owner', label: '授予所有者' },
+  { value: 'sub2_auth', label: 'Sub2 授权' },
+  { value: 'health_check', label: '账号体检' },
+  { value: 'remove_member', label: '移除成员' },
+  { value: 'change_role', label: '修改角色' },
+  { value: 'proxy', label: '代理调度' },
+];
 
 /**
  * 运行记录与全局审计页（3+1 菜单中的「运行记录」）：
@@ -48,15 +64,18 @@ export function RunsHistoryPage({
   const [logs, setLogs] = useState<ExecutionLogView[]>([]);
   const [logsLoading, setLogsLoading] = useState(false);
   const [logLevel, setLogLevel] = useState<'all' | 'error' | 'warn' | 'info'>('all');
+  const [logStage, setLogStage] = useState<string>('all');
   const [logSearch, setLogSearch] = useState('');
   const [logPage, setLogPage] = useState(1);
   const [logPageSize, setLogPageSize] = useState(20);
+  const [exportingLogs, setExportingLogs] = useState(false);
 
   async function loadLogs() {
     setLogsLoading(true);
     try {
       const items = await api.listLogs({
         level: logLevel === 'all' ? undefined : logLevel,
+        stage: logStage === 'all' ? undefined : logStage,
         limit: 400,
       });
       setLogs(items);
@@ -65,10 +84,29 @@ export function RunsHistoryPage({
     }
   }
 
+  async function handleExportLogs() {
+    setExportingLogs(true);
+    try {
+      const qs = new URLSearchParams();
+      if (logLevel !== 'all') qs.set('level', logLevel);
+      if (logStage !== 'all') qs.set('stage', logStage);
+      qs.set('limit', '2000');
+      await downloadFile(
+        `/logs/export.txt?${qs.toString()}`,
+        `doraemon-execution-logs-${logStage === 'all' ? 'all' : logStage}.txt`,
+      );
+      pushToast('ok', '已开始下载全局执行日志 (TXT，最多最近 2000 条)');
+    } catch (err) {
+      pushToast('err', err instanceof Error ? err.message : '导出日志失败');
+    } finally {
+      setExportingLogs(false);
+    }
+  }
+
   useEffect(() => {
     if (view !== 'logs') return;
     void loadLogs();
-  }, [view, logLevel, revision]);
+  }, [view, logLevel, logStage, revision]);
 
   useEffect(() => {
     setBatchPage(1);
@@ -76,7 +114,7 @@ export function RunsHistoryPage({
 
   useEffect(() => {
     setLogPage(1);
-  }, [logLevel, logSearch]);
+  }, [logLevel, logStage, logSearch]);
 
   const filteredBatches = useMemo(() => {
     const q = batchSearch.trim().toLowerCase();
@@ -416,18 +454,38 @@ export function RunsHistoryPage({
                     { value: 'info', label: '仅常规' },
                   ]}
                 />
+                <Select
+                  size="xs"
+                  w={148}
+                  allowDeselect={false}
+                  data={STAGE_FILTER_OPTIONS}
+                  value={logStage}
+                  onChange={(v) => setLogStage(v ?? 'all')}
+                />
                 <TextInput
                   size="xs"
-                  w={280}
+                  w={250}
                   placeholder="搜索母号 / 子号 / 代理标签 / 日志内容..."
                   leftSection={<Icon name="search" size={13} />}
                   value={logSearch}
                   onChange={(e) => setLogSearch(e.currentTarget.value)}
                 />
               </Group>
-              <Text size="xs" c="dimmed">
-                展示最近 400 条协议与代理结构化日志
-              </Text>
+              <Group gap={8}>
+                <Text size="xs" c="dimmed">
+                  当前匹配 {filteredLogs.length} 条
+                </Text>
+                <button
+                  type="button"
+                  className="tsw-ghost-action"
+                  style={{ height: 28, padding: '0 10px' }}
+                  disabled={exportingLogs}
+                  onClick={() => void handleExportLogs()}
+                >
+                  <Icon name="download" size={12} />
+                  <span>{exportingLogs ? '导出中...' : '导出日志 TXT'}</span>
+                </button>
+              </Group>
             </Group>
           </div>
 

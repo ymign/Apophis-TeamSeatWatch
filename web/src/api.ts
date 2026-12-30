@@ -4,10 +4,13 @@ import type {
   ActivityTelemetryView,
   AppSettings,
   AuthorizeChildrenSub2Response,
+  BackupFileView,
   BatchTaskDetailView,
   BatchTaskSummaryView,
+  CheckChildrenHealthResponse,
   ChildAccountView,
   ChildMaterialLineResponse,
+  ChildSub2PreviewResponse,
   CreateBatchPayload,
   DashboardResponse,
   DirectInviteChildrenResponse,
@@ -16,8 +19,12 @@ import type {
   MotherAccountView,
   ProxyConfigView,
   ProxyTestResult,
+  PushSub2Response,
   SaveProxyConfigPayload,
   SseEvent,
+  Sub2AuthMode,
+  SystemInfoView,
+  TestSub2ApiResponse,
   WorkspaceRunView,
 } from './types';
 
@@ -183,6 +190,7 @@ export const api = {
     motherId?: string | undefined;
     childId?: string | undefined;
     level?: string | undefined;
+    stage?: string | undefined;
     limit?: number | undefined;
   }) => {
     const qs = new URLSearchParams();
@@ -190,6 +198,7 @@ export const api = {
     if (params?.motherId) qs.set('motherId', params.motherId);
     if (params?.childId) qs.set('childId', params.childId);
     if (params?.level) qs.set('level', params.level);
+    if (params?.stage) qs.set('stage', params.stage);
     if (params?.limit) qs.set('limit', String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<ExecutionLogView[]>(`/logs${suffix}`);
@@ -203,10 +212,10 @@ export const api = {
     return request<MotherAccountView[]>(`/mothers${suffix}`);
   },
 
-  importMothers: (content: string, autoStart: boolean) =>
+  importMothers: (content: string, autoStart: boolean, updateExisting = false) =>
     request<ImportAccountsResult>('/mothers/import', {
       method: 'POST',
-      body: JSON.stringify({ content, autoStart }),
+      body: JSON.stringify({ content, autoStart, updateExisting }),
     }),
 
   updateMother: (
@@ -218,6 +227,8 @@ export const api = {
       pickupUrl?: string | undefined;
       clearPickupUrl?: boolean | undefined;
       remark?: string | undefined;
+      boundProxyUrl?: string | undefined;
+      clearBoundProxy?: boolean | undefined;
     },
   ) =>
     request<{ ok: boolean }>(`/mothers/${encodeURIComponent(id)}`, {
@@ -227,11 +238,30 @@ export const api = {
 
   inviteMotherChildren: (
     motherId: string,
-    payload: { content: string; runId?: string | undefined; childConcurrency?: number | undefined },
+    payload: {
+      content: string;
+      runId?: string | undefined;
+      childConcurrency?: number | undefined;
+      autoSub2?: boolean | undefined;
+    },
   ) =>
     request<DirectInviteChildrenResponse>(`/mothers/${encodeURIComponent(motherId)}/invite-children`, {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  authorizeMotherSub2: (
+    motherId: string,
+    payload?: { workspaceId?: string | undefined; mode?: Sub2AuthMode | undefined },
+  ) =>
+    request<{ ok: boolean }>(`/mothers/${encodeURIComponent(motherId)}/sub2/authorize`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  pushMotherSub2: (motherId: string) =>
+    request<PushSub2Response>(`/mothers/${encodeURIComponent(motherId)}/sub2/push`, {
+      method: 'POST',
     }),
 
   deleteMothers: (ids: string[]) =>
@@ -248,10 +278,10 @@ export const api = {
     return request<ChildAccountView[]>(`/children${suffix}`);
   },
 
-  importChildren: (content: string) =>
+  importChildren: (content: string, updateExisting = false) =>
     request<ImportAccountsResult>('/children/import', {
       method: 'POST',
-      body: JSON.stringify({ content, autoStart: false }),
+      body: JSON.stringify({ content, autoStart: false, updateExisting }),
     }),
 
   updateChild: (
@@ -262,6 +292,7 @@ export const api = {
       clearTotp?: boolean | undefined;
       pickupUrl?: string | undefined;
       clearPickupUrl?: boolean | undefined;
+      remark?: string | undefined;
     },
   ) =>
     request<{ ok: boolean }>(`/children/${encodeURIComponent(id)}`, {
@@ -279,6 +310,7 @@ export const api = {
     childIds: string[];
     runId?: string | undefined;
     workspaceId?: string | undefined;
+    mode?: Sub2AuthMode | undefined;
   }) =>
     request<AuthorizeChildrenSub2Response>('/children/sub2/authorize', {
       method: 'POST',
@@ -290,8 +322,49 @@ export const api = {
       method: 'POST',
     }),
 
+  pushChildrenSub2: (payload: {
+    childIds?: string[] | undefined;
+    runId?: string | undefined;
+    motherId?: string | undefined;
+  }) =>
+    request<PushSub2Response>('/children/sub2/push', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  checkChildrenHealth: (childIds: string[]) =>
+    request<CheckChildrenHealthResponse>('/children/health/check', {
+      method: 'POST',
+      body: JSON.stringify({ childIds }),
+    }),
+
+  stopChildrenHealth: () =>
+    request<{ stopped: number }>('/children/health/stop', {
+      method: 'POST',
+    }),
+
+  getChildrenHealthStatus: () =>
+    request<{ activeCount: number }>('/children/health/status'),
+
   getChildMaterialLine: (id: string) =>
     request<ChildMaterialLineResponse>(`/children/${encodeURIComponent(id)}/material`),
+
+  previewChildSub2Json: (id: string) =>
+    request<ChildSub2PreviewResponse>(`/children/${encodeURIComponent(id)}/sub2/preview`),
+
+  evictChildFromWorkspace: (id: string) =>
+    request<WorkspaceRunView>(`/children/${encodeURIComponent(id)}/evict-workspace`, {
+      method: 'POST',
+    }),
+
+  testSub2ApiConnection: (payload?: {
+    baseUrl?: string | undefined;
+    adminToken?: string | undefined;
+  }) =>
+    request<TestSub2ApiResponse>('/settings/sub2api/test', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
 
   getSettings: () => request<AppSettings>('/settings'),
   updateSettings: (payload: {
@@ -301,9 +374,39 @@ export const api = {
     proxyMaxRetries: number;
     remoteAuthEnabled?: boolean | undefined;
     remotePassword?: string | undefined;
+    autoSub2AfterOwner?: boolean | undefined;
+    autoRefreshSub2Enabled?: boolean | undefined;
+    logRetentionDays?: number | undefined;
+    autoBackupEnabled?: boolean | undefined;
+    sub2ExportNamePrefix?: string | undefined;
+    sub2ExportConcurrency?: number | undefined;
+    sub2ExportPriority?: number | undefined;
+    sub2ExportRateMultiplier?: number | undefined;
+    sub2ExportPrivacyMode?: string | undefined;
+    sub2ExportProxyUrl?: string | undefined;
+    sub2ExportGroupIds?: string | undefined;
+    sub2ApiBaseUrl?: string | undefined;
+    sub2ApiToken?: string | undefined;
+    clearSub2ApiToken?: boolean | undefined;
   }) =>
     request<AppSettings>('/settings', {
       method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  getSystemInfo: () => request<SystemInfoView>('/system/info'),
+  cleanupSystemLogs: (retentionDays?: number) =>
+    request<{ deleted: number; remaining: number; retentionDays: number }>('/system/logs/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({ retentionDays }),
+    }),
+  createHotBackup: () =>
+    request<BackupFileView>('/system/backups/create', {
+      method: 'POST',
+    }),
+  restoreBackupBundle: (payload: { passphrase: string; bundleBase64: string }) =>
+    request<{ ok: boolean; message: string }>('/system/backups/restore-bundle', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
 

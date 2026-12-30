@@ -141,11 +141,17 @@ if not "%EXIT_CODE%"=="0" (
 exit /b %EXIT_CODE%
 
 :usage
-echo Apophis-TeamSeatWatch 2.0 Launcher
+echo Doraemon TSW Workbench (Apophis-TeamSeatWatch 2.0) Launcher
 echo.
 echo Usage:
 echo   start.bat                  Start server and open workbench in browser
 echo   start.bat --port 19000     Start server on a custom local port
 echo   start.bat --rebuild        Rebuild frontend + Rust release binary then start
+echo.
+echo Environment variables:
+echo   TSW_BIND                   Listen address (default: 127.0.0.1:18443)
+echo   TSW_DATA_DIR               SQLite + master.key + backups directory (default: .\data)
+echo   TSW_NO_OPEN=1              Disable auto-opening browser (alias: TSW_NO_BROWSER=1)
+echo   TSW_NO_PAUSE=1             Do not pause on exit
 echo.
 exit /b 0

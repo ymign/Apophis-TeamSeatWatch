@@ -20,9 +20,11 @@ import { Icon } from '../components/Icons';
 import type { LogTarget } from '../components/LogDrawer';
 import { PaginationFooter } from '../components/PaginationFooter';
 import { SeatProgressBar } from '../components/SeatProgressBar';
+import { pushToast } from '../components/ToastHost';
 import {
   computeMotherMeta,
   copyToClipboard,
+  daysUntilIso,
   formatDateOnly,
   formatWorkspaceRole,
   fuzzyMatchAny,
@@ -38,6 +40,7 @@ type PresetTab =
   | 'available'
   | 'pending_seats'
   | 'full'
+  | 'expiring'
   | 'running'
   | 'completed'
   | 'unusable'
@@ -49,6 +52,7 @@ const PRESET_TABS: { value: PresetTab; label: string }[] = [
   { value: 'available', label: '有可用席位' },
   { value: 'pending_seats', label: '有暂缓席位' },
   { value: 'full', label: '已满席' },
+  { value: 'expiring', label: '临期/过期' },
   { value: 'running', label: '执行中' },
   { value: 'completed', label: '已成Owner' },
   { value: 'unusable', label: '无可用空间' },
@@ -109,6 +113,8 @@ export function MothersPage({
   mothers,
   loading,
   runningBatchCount,
+  initialPreset,
+  initialPresetSeq,
   onReload,
   onOpenImport,
   onOpenStudio,
@@ -121,6 +127,8 @@ export function MothersPage({
   mothers: MotherAccountView[];
   loading: boolean;
   runningBatchCount: number;
+  initialPreset?: string | undefined;
+  initialPresetSeq?: number | undefined;
   onReload: () => void;
   onOpenImport: () => void;
   onOpenStudio: (kind: BatchKind, motherIds: string[]) => void;
@@ -142,7 +150,7 @@ export function MothersPage({
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<{ tone: 'teal' | 'red' | 'blue'; text: string } | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [confirmDiscoverIds, setConfirmDiscoverIds] = useState<string[] | null>(null);
   const [editingRemarkId, setEditingRemarkId] = useState<string | null>(null);
@@ -151,6 +159,14 @@ export function MothersPage({
 
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
+
+  useEffect(() => {
+    if (!initialPreset) return;
+    if (PRESET_TABS.some((t) => t.value === initialPreset)) {
+      setPreset(initialPreset as PresetTab);
+      setPage(1);
+    }
+  }, [initialPreset, initialPresetSeq]);
 
   const enriched = useMemo(
     () => mothers.map((item) => ({ item, meta: computeMotherMeta(item) })),
@@ -187,6 +203,12 @@ export function MothersPage({
         return meta.totalPendingSeats > 0;
       case 'full':
         return meta.isFullSeat;
+      case 'expiring':
+        return (item.workspaces ?? []).some((ws) => {
+          if (ws.subscriptionActive === false) return true;
+          const d = daysUntilIso(ws.activeUntil);
+          return d !== null && d <= 3;
+        });
       case 'running':
         return item.status === 'running';
       case 'completed':
@@ -207,6 +229,7 @@ export function MothersPage({
       available: 0,
       pending_seats: 0,
       full: 0,
+      expiring: 0,
       running: 0,
       completed: 0,
       unusable: 0,
@@ -329,7 +352,7 @@ export function MothersPage({
       return;
     }
     if (!filtered.length) {
-      setNotice({ tone: 'red', text: '当前筛选视图下没有可同步的母号，请先导入母号或调整筛选条件。' });
+      pushToast('warn', '当前筛选视图下没有可同步的母号，请先导入母号或调整筛选条件');
       return;
     }
     setConfirmDiscoverIds(filtered.map((r) => r.item.id));
@@ -338,10 +361,11 @@ export function MothersPage({
   async function handleExport(format: 'txt' | 'emails', useSelectedOnly: boolean) {
     const ids = useSelectedOnly ? [...selected] : filtered.map((r) => r.item.id);
     if (!ids.length) {
-      setNotice({ tone: 'red', text: '没有可导出的母号记录' });
+      pushToast('info', '没有可导出的母号记录');
       return;
     }
     setBusy(true);
+    setErrorBanner(null);
     try {
       await downloadFile(
         '/mothers/export',
@@ -351,8 +375,9 @@ export function MothersPage({
           body: JSON.stringify({ ids, format }),
         },
       );
+      pushToast('ok', `已导出 ${ids.length} 条母号记录`);
     } catch (err) {
-      setNotice({ tone: 'red', text: err instanceof Error ? err.message : '导出失败' });
+      setErrorBanner(err instanceof Error ? err.message : '导出失败');
     } finally {
       setBusy(false);
     }
@@ -365,7 +390,7 @@ export function MothersPage({
     if (!list.length) return;
     const ok = await copyToClipboard(list.join('\n'));
     if (ok) {
-      setNotice({ tone: 'teal', text: `已复制 ${list.length} 个母号邮箱到剪贴板` });
+      pushToast('ok', `已复制 ${list.length} 个母号邮箱到剪贴板`);
     }
   }
 
@@ -376,17 +401,17 @@ export function MothersPage({
       return;
     }
     setSavingRemarkId(mother.id);
-    setNotice(null);
+    setErrorBanner(null);
     try {
       await api.updateMother(mother.id, { remark: nextVal });
       setEditingRemarkId(null);
-      setNotice({
-        tone: 'teal',
-        text: nextVal ? `已更新母号备注为「${nextVal}」` : `已清空 ${mother.email} 的备注名称`,
-      });
+      pushToast(
+        'ok',
+        nextVal ? `已更新母号备注为「${nextVal}」` : `已清空 ${mother.email} 的备注名称`,
+      );
       onReload();
     } catch (err) {
-      setNotice({ tone: 'red', text: err instanceof Error ? err.message : '保存备注失败' });
+      setErrorBanner(err instanceof Error ? err.message : '保存备注失败');
     } finally {
       setSavingRemarkId(null);
     }
@@ -395,14 +420,14 @@ export function MothersPage({
   async function handleBatchDelete() {
     if (!selected.size) return;
     setBusy(true);
-    setNotice(null);
+    setErrorBanner(null);
     try {
       const res = await api.deleteMothers([...selected]);
-      setNotice({ tone: 'teal', text: `已删除 ${res.deleted} 个母号` });
+      pushToast('ok', `已删除 ${res.deleted} 个母号`);
       setSelected(new Set());
       onReload();
     } catch (err) {
-      setNotice({ tone: 'red', text: err instanceof Error ? err.message : '删除失败' });
+      setErrorBanner(err instanceof Error ? err.message : '删除失败');
     } finally {
       setBusy(false);
     }
@@ -676,16 +701,16 @@ export function MothersPage({
         ) : null}
       </div>
 
-      {notice ? (
+      {errorBanner ? (
         <Alert
-          color={notice.tone}
+          color="red"
           variant="light"
           py={5}
           withCloseButton
-          onClose={() => setNotice(null)}
+          onClose={() => setErrorBanner(null)}
           style={{ flexShrink: 0 }}
         >
-          {notice.text}
+          {errorBanner}
         </Alert>
       ) : null}
 
@@ -858,6 +883,18 @@ export function MothersPage({
                             ) : (
                               <span>需登录</span>
                             )}
+                            {m.hasBoundProxy ? (
+                              <>
+                                <span className="tsw-meta-sep">·</span>
+                                <span title={m.boundProxyMasked ?? '已绑定专属固定代理'}>专属代理</span>
+                              </>
+                            ) : null}
+                            {m.hasSub2Json ? (
+                              <>
+                                <span className="tsw-meta-sep">·</span>
+                                <span style={{ color: 'var(--tsw-bamboo-text)' }}>Sub2✓</span>
+                              </>
+                            ) : null}
                           </span>
                         </Stack>
                       </Table.Td>
@@ -908,9 +945,31 @@ export function MothersPage({
                                       {ws.activeUntil ? (
                                         <>
                                           <span className="tsw-meta-sep">·</span>
-                                          <span style={{ fontFamily: 'var(--tsw-font-mono)' }}>
-                                            至 {formatDateOnly(ws.activeUntil)}
-                                          </span>
+                                          {(() => {
+                                            const d = daysUntilIso(ws.activeUntil);
+                                            const isExpired = d !== null && d <= 0;
+                                            const isSoon = d !== null && d > 0 && d <= 3;
+                                            return (
+                                              <span
+                                                style={{
+                                                  fontFamily: 'var(--tsw-font-mono)',
+                                                  color: isExpired
+                                                    ? 'var(--tsw-cinnabar-text)'
+                                                    : isSoon
+                                                      ? 'var(--tsw-amber-text)'
+                                                      : undefined,
+                                                  fontWeight: isExpired || isSoon ? 500 : undefined,
+                                                }}
+                                              >
+                                                至 {formatDateOnly(ws.activeUntil)}
+                                                {isExpired
+                                                  ? ' (已过期)'
+                                                  : isSoon
+                                                    ? ` (剩${d}天)`
+                                                    : ''}
+                                              </span>
+                                            );
+                                          })()}
                                         </>
                                       ) : null}
                                     </span>

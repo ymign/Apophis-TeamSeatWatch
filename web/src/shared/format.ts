@@ -12,10 +12,73 @@ export const STAGE_LABELS: Record<string, string> = {
   remove_member: '移除成员',
   revoke_invite: '撤回邀请',
   sub2_auth: 'Sub2授权',
+  health_check: '账号体检',
+  proxy: '代理调度',
   done: '流程完结',
   retry: '单号重试',
   replace: '补位换号',
 };
+
+/** 子号存活性 / 封号 / 掉车体检状态语义表。 */
+export const HEALTH_STATUS_META: Record<
+  string,
+  { label: string; tone: 'ok' | 'warn' | 'err' | 'muted' }
+> = {
+  unknown: { label: '未体检', tone: 'muted' },
+  healthy_team: { label: 'Team 在岗', tone: 'ok' },
+  dropped_free: { label: '已掉车(Free)', tone: 'warn' },
+  banned: { label: '已封禁', tone: 'err' },
+  phone_required: { label: '需手机盾', tone: 'warn' },
+  invalid_cred: { label: '凭据异常', tone: 'err' },
+  error: { label: '体检异常', tone: 'muted' },
+};
+
+/** Sub2 授权失败诊断归类表（支持按错误类型筛选与仅重试可恢复失败）。 */
+export const SUB2_ERROR_CATEGORY_META: Record<
+  string,
+  { label: string; recoverable: boolean }
+> = {
+  proxy_network: { label: '网络 / 代理超时', recoverable: true },
+  email_otp: { label: '邮箱接码超时', recoverable: true },
+  oauth_failed: { label: 'OAuth 流程异常', recoverable: true },
+  phone_required: { label: '需手机验证', recoverable: false },
+  invalid_credentials: { label: '凭据 / 2FA 错误', recoverable: false },
+  account_banned: { label: '账号封禁 / 受限', recoverable: false },
+};
+
+export function isRecoverableSub2Error(code?: string | null): boolean {
+  if (!code) return true;
+  return SUB2_ERROR_CATEGORY_META[code]?.recoverable ?? true;
+}
+
+/** 判断 Sub2 Token 是否已过期或在指定小时数（默认 48h）内即将到期。 */
+export function getSub2ExpiryState(
+  expiresAt?: string | null,
+  withinHours = 48,
+): 'none' | 'expired' | 'expiring' | 'valid' {
+  if (!expiresAt) return 'none';
+  const ts = Date.parse(expiresAt);
+  if (Number.isNaN(ts)) return 'none';
+  const diffMs = ts - Date.now();
+  if (diffMs <= 0) return 'expired';
+  if (diffMs <= withinHours * 3600 * 1000) return 'expiring';
+  return 'valid';
+}
+
+/** 计算距某日期/时间戳剩余天数（负数表示已过期）。 */
+export function daysUntilIso(iso?: string | null): number | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return null;
+  return Math.ceil((ts - Date.now()) / (24 * 3600 * 1000));
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 /** 子号 Sub2API OAuth 授权实时阶段中文标签。 */
 export const SUB2_STEP_LABELS: Record<string, string> = {

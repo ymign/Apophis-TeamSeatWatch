@@ -46,6 +46,13 @@ async fn main() {
     let key_path = data_dir.join("master.key");
     let db_path = data_dir.join("teamseatwatch.db");
 
+    // 若上次操作提交了待还原加密备份包，在打开 SQLite 之前原子应用替换
+    match Database::apply_pending_restore_if_exists(&data_dir) {
+        Ok(true) => tracing::info!("检测到待还原备份包，已自动完成原子还原！"),
+        Ok(false) => {}
+        Err(err) => tracing::error!(error = %err, "应用待还原备份包失败"),
+    }
+
     let vault = Vault::load_or_create(&key_path).expect("无法加载或创建本地加密主密钥");
     let db = Database::connect(&db_path, vault.clone())
         .await
@@ -55,12 +62,14 @@ async fn main() {
     let proxy = ProxyManager::new(db.clone(), vault, events_tx.clone());
     let pipeline = PipelineEngine::new(db.clone(), proxy.clone(), events_tx.clone());
     pipeline.clone().spawn_dispatcher();
+    pipeline.clone().spawn_maintenance_loop(data_dir.clone());
 
     let state = AppState {
         db,
         proxy,
         pipeline,
         events: events_tx,
+        data_dir: data_dir.clone(),
     };
 
     let app = Router::new()
@@ -80,8 +89,10 @@ async fn main() {
     tracing::info!("Apophis-TeamSeatWatch 2.0 已就绪: http://{addr}");
     tracing::info!("本地数据目录: {}", data_dir.display());
 
-    // 若未显式禁止自动打开浏览器，在 Windows 下启动后自动打开工作台
-    if std::env::var("TSW_NO_OPEN").is_err() && addr.ip().is_loopback() {
+    // 若未显式禁止自动打开浏览器（兼容 TSW_NO_OPEN 与 TSW_NO_BROWSER），在 Windows 下启动后自动打开工作台
+    let suppress_open = std::env::var("TSW_NO_OPEN").is_ok()
+        || std::env::var("TSW_NO_BROWSER").is_ok();
+    if !suppress_open && addr.ip().is_loopback() {
         let open_url = format!("http://{addr}");
         let _ = std::process::Command::new("cmd")
             .args(["/C", "start", "", &open_url])

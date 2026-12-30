@@ -1,6 +1,5 @@
 import {
   Alert,
-  Badge,
   Button,
   FileInput,
   Group,
@@ -9,6 +8,7 @@ import {
   Paper,
   Select,
   Stack,
+  Switch,
   Table,
   Text,
   Textarea,
@@ -50,6 +50,7 @@ export function InviteChildrenModal({
   const [text, setText] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [childConcurrency, setChildConcurrency] = useState<number>(settings.childConcurrency || 4);
+  const [autoSub2, setAutoSub2] = useState<boolean>(settings.autoSub2AfterOwner ?? false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -67,8 +68,9 @@ export function InviteChildrenModal({
     setText('');
     setFile(null);
     setChildConcurrency(settings.childConcurrency || 4);
+    setAutoSub2(settings.autoSub2AfterOwner ?? false);
     setError('');
-  }, [target?.mother.id, target?.runId, settings.childConcurrency]);
+  }, [target?.mother.id, target?.runId, settings.childConcurrency, settings.autoSub2AfterOwner]);
 
   const activeWs = useMemo(
     () => workspaces.find((w) => w.runId === selectedRunId) ?? workspaces[0] ?? null,
@@ -109,6 +111,7 @@ export function InviteChildrenModal({
         content: text,
         runId: selectedRunId || undefined,
         childConcurrency,
+        autoSub2,
       });
       setText('');
       setFile(null);
@@ -174,17 +177,16 @@ export function InviteChildrenModal({
                 />
               ) : (
                 <Group gap={6}>
-                  <Text size="xs" fw={700}>
+                  <Text size="xs" fw={500}>
                     空间：{activeWs?.name ?? '尚未扫描（启动后将自动发现并验证空间）'}
                   </Text>
                   {activeWs ? (
-                    <Badge
-                      size="xs"
-                      variant="light"
-                      color={activeWs.role === 'owner' ? 'teal' : 'orange'}
+                    <span
+                      className="tsw-subtle-tag"
+                      data-tone={activeWs.role === 'owner' ? 'ok' : 'warn'}
                     >
                       母号：{formatWorkspaceRole(activeWs.role).label}
-                    </Badge>
+                    </span>
                   ) : null}
                 </Group>
               )}
@@ -192,33 +194,37 @@ export function InviteChildrenModal({
 
             {activeWs ? (
               <Group gap={6} wrap="wrap">
-                <Badge size="xs" variant="light" color="gray">
+                <span className="tsw-subtle-tag">
                   成员 {memberCount ?? '—'}/{activeWs.seatLimit ?? '—'}
-                </Badge>
-                <Badge
-                  size="xs"
-                  variant="light"
-                  color={remainingSeats != null && remainingSeats > 0 ? 'teal' : 'red'}
+                </span>
+                <span
+                  className="tsw-subtle-tag"
+                  data-tone={remainingSeats != null && remainingSeats > 0 ? 'ok' : undefined}
+                  style={{
+                    color:
+                      remainingSeats != null && remainingSeats <= 0
+                        ? 'var(--tsw-cinnabar-text)'
+                        : undefined,
+                  }}
                 >
                   可用席位 {remainingSeats ?? '—'}
-                </Badge>
-                <Badge
-                  size="xs"
-                  variant="light"
-                  color={pendingSeats > 0 ? 'orange' : 'gray'}
+                </span>
+                <span
+                  className="tsw-subtle-tag"
+                  data-tone={pendingSeats > 0 ? 'warn' : undefined}
                 >
                   暂缓席位 {pendingSeats}
-                </Badge>
+                </span>
               </Group>
             ) : null}
           </Group>
         </Paper>
 
-        <Alert color="blue" variant="light" py={7}>
-          <Text size="xs" style={{ lineHeight: 1.55 }}>
-            <b>自动流程说明：</b>含<b>取件 URL</b>的 4 段格式将<b>优先走邮箱验证码登录</b>（避开密码二验风控，开 2FA 自动补交 TOTP），入群后<b>自动授予「所有者 (Owner)」</b>；后续也可在「成员」窗口一键切换为所有者 / 管理员 / 普通成员。
-          </Text>
-        </Alert>
+        <div className="tsw-modal-hint-bar">
+          <strong>自动流程说明：</strong>含 <strong>取件 URL</strong> 的 4 段格式将
+          <strong>优先走邮箱验证码登录</strong>（避开密码二验风控，开 2FA 自动补交 TOTP），入群后
+          <strong>自动授予「所有者 (Owner)」</strong>；勾选下方开关还可复用同条代理顺带完成 Sub2 JSON 授权入库。
+        </div>
 
         {error ? (
           <Alert color="red" variant="light" py={7}>
@@ -257,6 +263,13 @@ export function InviteChildrenModal({
           />
         </Group>
 
+        <Switch
+          size="xs"
+          checked={autoSub2}
+          onChange={(e) => setAutoSub2(e.currentTarget.checked)}
+          label="成 Owner 后顺带自动完成 Sub2API OAuth 授权入库（复用同一条 Sticky 代理与热会话，免重登、零额外代理）"
+        />
+
         <Textarea
           label="粘贴本次需要邀请的子号列表（每行 1 个）"
           description="支持 账号----密码----2FA----取件URL（推荐，邮箱验证码登录） 或 账号----密码----2FA"
@@ -273,29 +286,27 @@ export function InviteChildrenModal({
 
         {preview.length > 0 ? (
           <Stack gap={6}>
-            <Group gap="xs">
-              <Badge color="teal" variant="light">
+            <Group gap={6} wrap="wrap">
+              <span className="tsw-subtle-tag" data-tone="ok">
                 有效子号 {validRows.length}
-              </Badge>
+              </span>
               {otpLoginCount > 0 ? (
-                <Badge color="blue" variant="light">
-                  邮箱验证码登录 {otpLoginCount}
-                </Badge>
+                <span className="tsw-subtle-tag">邮箱验证码登录 {otpLoginCount}</span>
               ) : null}
               {passwordLoginCount > 0 ? (
-                <Badge color="orange" variant="light">
+                <span className="tsw-subtle-tag" data-tone="warn">
                   密码+2FA登录 {passwordLoginCount}
-                </Badge>
+                </span>
               ) : null}
               {invalidCount > 0 ? (
-                <Badge color="red" variant="light">
+                <span className="tsw-subtle-tag" style={{ color: 'var(--tsw-cinnabar-text)' }}>
                   无效/重复 {invalidCount}
-                </Badge>
+                </span>
               ) : null}
             </Group>
 
             <Table.ScrollContainer minWidth={560} mah={170} style={{ overflowY: 'auto' }}>
-              <Table withTableBorder striped fz="xs">
+              <Table verticalSpacing={6} horizontalSpacing={10} fz="xs">
                 <Table.Thead>
                   <Table.Tr>
                     <Table.Th w={44}>行</Table.Th>
@@ -308,33 +319,31 @@ export function InviteChildrenModal({
                 <Table.Tbody>
                   {preview.slice(0, 12).map((row) => (
                     <Table.Tr key={row.line}>
-                      <Table.Td>{row.line}</Table.Td>
+                      <Table.Td c="dimmed" ff="monospace">
+                        {row.line}
+                      </Table.Td>
                       <Table.Td ff="monospace">{row.email}</Table.Td>
                       <Table.Td>
                         {row.hasPickupUrl ? (
-                          <Badge size="xs" color="teal" variant="light">
+                          <span className="tsw-subtle-tag" data-tone="ok">
                             邮箱OTP · {row.pickupHost}
-                          </Badge>
+                          </span>
                         ) : (
-                          <Badge size="xs" color="orange" variant="light">
+                          <span className="tsw-subtle-tag" data-tone="warn">
                             密码 + 2FA
-                          </Badge>
+                          </span>
                         )}
                       </Table.Td>
                       <Table.Td>
-                        <Badge size="xs" color={row.hasTotp ? 'teal' : 'gray'} variant="light">
+                        <span className="tsw-subtle-tag" data-tone={row.hasTotp ? 'ok' : undefined}>
                           {row.hasTotp ? '有 2FA' : '无'}
-                        </Badge>
+                        </span>
                       </Table.Td>
                       <Table.Td>
                         {row.valid ? (
-                          <Text size="xs" c="teal">
-                            就绪
-                          </Text>
+                          <span style={{ color: 'var(--tsw-bamboo-text)' }}>就绪</span>
                         ) : (
-                          <Text size="xs" c="red">
-                            {row.reason}
-                          </Text>
+                          <span style={{ color: 'var(--tsw-cinnabar-text)' }}>{row.reason}</span>
                         )}
                       </Table.Td>
                     </Table.Tr>

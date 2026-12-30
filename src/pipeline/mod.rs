@@ -12,8 +12,9 @@ use tokio::sync::{Notify, broadcast};
 use crate::db::{Database, now_iso};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AccountMaterial, AppSettings, AuthorizeChildrenSub2Response, SseEvent, StoredPersonalSession,
-    WorkspaceMemberSummary, WorkspaceRunView, WorkspaceSnapshotCache,
+    AccountMaterial, AppSettings, AuthorizeChildrenSub2Response, CheckChildrenHealthResponse,
+    SseEvent, StoredPersonalSession, WorkspaceMemberSummary, WorkspaceRunView,
+    WorkspaceSnapshotCache,
 };
 use crate::protocol::{
     AccountHttp, ProtocolError,
@@ -22,7 +23,9 @@ use crate::protocol::{
         revoke_workspace_invite, send_workspace_invitation, set_workspace_member_role,
     },
     login::{LoginPreference, login_personal},
-    oauth::authorize_codex_sub2,
+    oauth::{
+        authorize_codex_sub2, classify_sub2_error_code, inspect_account_health, refresh_codex_sub2,
+    },
     workspace::{
         DiscoveredWorkspace, WorkspaceAccess, discover_workspaces, exchange_workspace_token,
         read_workspace_members, read_workspace_snapshot,
@@ -47,6 +50,45 @@ pub struct PipelineEngine {
     active_sub2_children: Arc<Mutex<HashSet<String>>>,
     /// Sub2 批量授权取消代次：点击「停止授权」后递增，所有旧代次尚未开始的排队子号与重试立即安全退出。
     sub2_cancel_gen: Arc<AtomicU64>,
+    /// 正在执行 Sub2API OAuth 授权的母号集合。
+    active_sub2_mothers: Arc<Mutex<HashSet<String>>>,
+    /// 正在执行存活/封号/掉车体检的子号集合与取消代次。
+    active_health_children: Arc<Mutex<HashSet<String>>>,
+    health_cancel_gen: Arc<AtomicU64>,
+}
+
+/// RAII 子号体检并发槽位守卫。
+struct HealthChildGuard {
+    engine: PipelineEngine,
+    child_id: String,
+}
+
+impl Drop for HealthChildGuard {
+    fn drop(&mut self) {
+        self.engine
+            .active_health_children
+            .lock()
+            .unwrap()
+            .remove(&self.child_id);
+        let _ = self.engine.events.send(SseEvent::StatsChanged);
+    }
+}
+
+/// RAII 母号 Sub2 授权并发槽位守卫。
+struct Sub2MotherGuard {
+    engine: PipelineEngine,
+    mother_id: String,
+}
+
+impl Drop for Sub2MotherGuard {
+    fn drop(&mut self) {
+        self.engine
+            .active_sub2_mothers
+            .lock()
+            .unwrap()
+            .remove(&self.mother_id);
+        let _ = self.engine.events.send(SseEvent::StatsChanged);
+    }
 }
 
 /// RAII 子号 Sub2 授权并发槽位守卫。
@@ -101,7 +143,89 @@ impl PipelineEngine {
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             active_sub2_children: Arc::new(Mutex::new(HashSet::new())),
             sub2_cancel_gen: Arc::new(AtomicU64::new(0)),
+            active_sub2_mothers: Arc::new(Mutex::new(HashSet::new())),
+            active_health_children: Arc::new(Mutex::new(HashSet::new())),
+            health_cancel_gen: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn active_health_count(&self) -> usize {
+        self.active_health_children.lock().unwrap().len()
+    }
+
+    /// 后台守护维护协程：
+    /// 1. 按 `log_retention_days` 自动清理过期日志并执行 `PRAGMA optimize`；
+    /// 2. 按 `auto_backup_enabled` 每日自动执行一次 WAL 一致性 `VACUUM INTO` 热备份（滚动保留 7 份）；
+    /// 3. 按 `auto_refresh_sub2_enabled` 每小时巡检 48h 内临期 Sub2 子号并自动触发轻量 `refresh_token` 续期。
+    pub fn spawn_maintenance_loop(self, data_dir: std::path::PathBuf) {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(18)).await;
+            let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                interval.tick().await;
+                let Ok(settings) = self.db.get_settings().await else {
+                    continue;
+                };
+
+                // 1. 日志保留清理
+                if settings.log_retention_days > 0 {
+                    if let Ok(cleaned) = self.db.cleanup_old_logs(settings.log_retention_days).await
+                    {
+                        if cleaned > 0 {
+                            tracing::info!(
+                                cleaned,
+                                retention_days = settings.log_retention_days,
+                                "自动清理过期执行日志完成"
+                            );
+                        }
+                    }
+                }
+
+                // 2. 每日 SQLite 热备份（距上次自动热备超过 20 小时自动补一份）
+                if settings.auto_backup_enabled {
+                    let backups = Database::list_backups(&data_dir);
+                    let need_backup = backups
+                        .iter()
+                        .find(|b| b.filename.starts_with("teamseatwatch-"))
+                        .and_then(|b| chrono::DateTime::parse_from_rfc3339(&b.created_at).ok())
+                        .map(|dt| {
+                            chrono::Utc::now() - dt.with_timezone(&chrono::Utc)
+                                >= chrono::Duration::hours(20)
+                        })
+                        .unwrap_or(true);
+                    if need_backup {
+                        match self.db.create_hot_backup(&data_dir).await {
+                            Ok(file) => tracing::info!(
+                                filename = %file.filename,
+                                size_bytes = file.size_bytes,
+                                "每日自动 SQLite 热备份完成"
+                            ),
+                            Err(err) => tracing::warn!(error = %err, "自动热备份失败"),
+                        }
+                    }
+                }
+
+                // 3. 临期 48h Sub2 Token 自动轻量续期
+                if settings.auto_refresh_sub2_enabled {
+                    if let Ok(expiring_ids) = self.db.list_expiring_sub2_child_ids(48).await {
+                        if !expiring_ids.is_empty() {
+                            tracing::info!(
+                                count = expiring_ids.len(),
+                                "巡检到临期 Sub2 子号，自动启动轻量续期"
+                            );
+                            let _ = self
+                                .trigger_children_sub2_auth(
+                                    expiring_ids,
+                                    None,
+                                    None,
+                                    "auto".to_string(),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     pub fn is_paused(&self) -> bool {
@@ -864,6 +988,13 @@ impl PipelineEngine {
             .filter(|c| matches!(c.step.as_str(), "invited" | "accepting") && c.status != "failed")
             .collect();
 
+        // 若本任务（或全局设置）开启「成 Owner 后顺带自动 Sub2 授权」，则暂留子号刚入群的热 Sticky 代理与登录会话，
+        // 紧跟母号授予 Owner 成功后原链路秒级完成 Sub2 授权，零额外代理消耗、不换 IP、不重登。
+        let should_auto_sub2 = run.auto_sub2 || settings.auto_sub2_after_owner;
+        let hot_child_sessions: Arc<
+            Mutex<HashMap<String, (StickyLease, AccountHttp, StoredPersonalSession)>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
+
         if !to_accept.is_empty() {
             let child_conc = settings.child_concurrency.max(1) as usize;
             stream::iter(to_accept.into_iter().enumerate())
@@ -874,6 +1005,11 @@ impl PipelineEngine {
                     let m_id = mother_id.clone();
                     let m_email = mother_email.clone();
                     let cfg = settings.clone();
+                    let hot_map = if should_auto_sub2 {
+                        Some(hot_child_sessions.clone())
+                    } else {
+                        None
+                    };
                     async move {
                         // 并发子号自然错峰启动，避免同毫秒并发冲击同一空间的入群接口
                         if idx > 0 {
@@ -881,7 +1017,16 @@ impl PipelineEngine {
                             sleep_human_jitter(base, base + 650).await;
                         }
                         engine
-                            .run_child_accept_flow(&r_id, &m_id, &m_email, &ws_id, &child.child_id, &child.email, &cfg)
+                            .run_child_accept_flow(
+                                &r_id,
+                                &m_id,
+                                &m_email,
+                                &ws_id,
+                                &child.child_id,
+                                &child.email,
+                                &cfg,
+                                hot_map,
+                            )
                             .await;
                     }
                 })
@@ -1052,8 +1197,62 @@ impl PipelineEngine {
             self.broadcast_run(run_id);
         }
 
-        // ====== 汇总最终状态并回读最新席位占用（复用同一母号 Sticky IP，避免完成后席位仍显示邀请前旧数字） ======
+        // ====== 步骤 5b（可选一条龙）：成 Owner 后直接复用同代理热会话完成 Sub2API 授权入库 ======
         let final_children = self.db.list_run_children(run_id).await.unwrap_or_default();
+        if should_auto_sub2 {
+            let owner_children: Vec<_> = final_children
+                .iter()
+                .filter(|c| c.step == "owner" && c.status == "succeeded")
+                .cloned()
+                .collect();
+            let mut hot_tasks = Vec::new();
+            let mut fallback_ids = Vec::new();
+            {
+                let mut map = hot_child_sessions.lock().unwrap();
+                for oc in owner_children {
+                    if let Some((lease, http, sess)) = map.remove(&oc.child_id) {
+                        hot_tasks.push((oc.child_id, oc.email, lease, http, sess));
+                    } else if !oc.has_sub2_json {
+                        fallback_ids.push(oc.child_id);
+                    }
+                }
+                // 清理未成 Owner 的剩余热租约，立刻释放代理
+                map.clear();
+            }
+
+            if !hot_tasks.is_empty() {
+                let child_conc = settings.child_concurrency.clamp(1, 10) as usize;
+                stream::iter(hot_tasks)
+                    .for_each_concurrent(child_conc, |(cid, cemail, lease, http, sess)| {
+                        let eng = self.clone();
+                        let rid = run_id.to_string();
+                        let mid = mother_id.clone();
+                        let memail = mother_email.clone();
+                        let ws_id = workspace_id.clone();
+                        async move {
+                            eng.run_hot_child_sub2_after_owner(
+                                cid, cemail, rid, mid, memail, ws_id, lease, http, sess,
+                            )
+                            .await;
+                        }
+                    })
+                    .await;
+            }
+            if !fallback_ids.is_empty() {
+                let _ = self
+                    .trigger_children_sub2_auth(
+                        fallback_ids,
+                        Some(run_id.to_string()),
+                        Some(workspace_id.clone()),
+                        "auto".to_string(),
+                    )
+                    .await;
+            }
+        } else {
+            hot_child_sessions.lock().unwrap().clear();
+        }
+
+        // ====== 汇总最终状态并回读最新席位占用（复用同一母号 Sticky IP，避免完成后席位仍显示邀请前旧数字） ======
         let owner_cnt = final_children.iter().filter(|c| c.step == "owner").count();
         let total_cnt = final_children.len();
 
@@ -1148,13 +1347,25 @@ impl PipelineEngine {
         mutate_run_status: bool,
     ) -> Result<(StickyLease, AccountHttp, StoredPersonalSession), (String, String)> {
         let max_attempts = (settings.proxy_max_retries.max(0) as usize) + 1;
+        let bound_proxy = self
+            .db
+            .get_mother_bound_proxy(&material.id)
+            .await
+            .ok()
+            .flatten();
         let mut last_err = ("login_failed".to_string(), "母号登录失败".to_string());
 
         for attempt in 1..=max_attempts {
             let started = Instant::now();
             let lease = match self
                 .proxy
-                .acquire_for_account("mother", &material.email, Some(run_id))
+                .acquire_for_account_with_options(
+                    "mother",
+                    &material.email,
+                    Some(run_id),
+                    attempt - 1,
+                    bound_proxy.as_deref(),
+                )
                 .await
             {
                 Ok(l) => l,
@@ -1712,6 +1923,7 @@ impl PipelineEngine {
     }
 
     /// 单个子号入群子流程（独立按需 Sticky IP，登录 + /invites/request + /invites/accept，失败仅隔离此子号）。
+    /// 当 `hot_sessions` 为 `Some` 时，入群成功后暂留同一条 Sticky 代理与热会话供成 Owner 后原链路直出 Sub2 JSON。
     #[allow(clippy::too_many_arguments)]
     async fn run_child_accept_flow(
         &self,
@@ -1722,6 +1934,9 @@ impl PipelineEngine {
         child_id: &str,
         child_email: &str,
         settings: &AppSettings,
+        hot_sessions: Option<
+            Arc<Mutex<HashMap<String, (StickyLease, AccountHttp, StoredPersonalSession)>>>,
+        >,
     ) {
         let Ok(material) = self.db.get_child_material(child_id).await else {
             return;
@@ -1883,6 +2098,11 @@ impl PipelineEngine {
                         )
                         .await;
                     self.broadcast_run(run_id);
+                    if let Some(ref map) = hot_sessions {
+                        map.lock()
+                            .unwrap()
+                            .insert(child_id.to_string(), (lease, http, personal_session));
+                    }
                     return;
                 }
                 Err(ProtocolError::SessionExpired) if used_cached_session => {
@@ -1932,6 +2152,11 @@ impl PipelineEngine {
                                 )
                                 .await;
                             self.broadcast_run(run_id);
+                            if let Some(ref map) = hot_sessions {
+                                map.lock()
+                                    .unwrap()
+                                    .insert(child_id.to_string(), (lease, http, fresh.session));
+                            }
                             return;
                         }
                     }
@@ -2635,15 +2860,16 @@ impl PipelineEngine {
         }
     }
 
-    /// 触发单个或多个子号的纯协议 Sub2API OAuth 授权（支持首次获取与重新获取 JSON）：
+    /// 触发单个或多个子号的纯协议 Sub2API OAuth 授权（支持首次获取、轻量 refresh_token 秒级续期与强制完整重登）：
+    /// - `mode`: `"auto"`（默认，已有 refresh_token 先秒级续期，失效则自动回退完整 PKCE）| `"refresh_only"` | `"full"`；
     /// - 立即将状态置为 `authorizing / proxy` 并通过 SSE 推送实时进度；
-    /// - 后台按 `child_concurrency` 并发推进，每子号独享一条动态 IPv4 Sticky 代理链路；
-    /// - 优先复用数据库缓存的网页登录会话，过期或失效时自动重登并完成 Codex PKCE 授权入库。
+    /// - 后台按 `child_concurrency` 并发推进，每子号独享一条动态 IPv4 Sticky 代理链路。
     pub async fn trigger_children_sub2_auth(
         &self,
         child_ids: Vec<String>,
         override_run_id: Option<String>,
         override_workspace_id: Option<String>,
+        mode: String,
     ) -> AppResult<AuthorizeChildrenSub2Response> {
         let mut unique_ids = Vec::new();
         let mut seen = HashSet::new();
@@ -2659,6 +2885,12 @@ impl PipelineEngine {
                 "请至少选择一个子号进行 Sub2API 授权",
             ));
         }
+
+        let norm_mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "refresh_only" => "refresh_only".to_string(),
+            "full" => "full".to_string(),
+            _ => "auto".to_string(),
+        };
 
         let mut started_ids = Vec::new();
         let mut skipped_ids = Vec::new();
@@ -2687,7 +2919,7 @@ impl PipelineEngine {
         for cid in &started_ids {
             let _ = self
                 .db
-                .update_child_sub2_progress(cid, "authorizing", "proxy", None)
+                .update_child_sub2_progress(cid, "authorizing", "proxy", None, None)
                 .await;
         }
         if let Some(ref rid) = override_run_id {
@@ -2705,6 +2937,7 @@ impl PipelineEngine {
                     let s = settings.clone();
                     let rid_override = override_run_id.clone();
                     let ws_override = override_workspace_id.clone();
+                    let m = norm_mode.clone();
                     async move {
                         eng.run_single_child_sub2_auth(
                             child_id,
@@ -2712,6 +2945,7 @@ impl PipelineEngine {
                             ws_override,
                             &s,
                             cancel_gen,
+                            &m,
                         )
                         .await;
                     }
@@ -2737,6 +2971,156 @@ impl PipelineEngine {
         self.sub2_cancel_gen.load(Ordering::Acquire) != cancel_gen
     }
 
+    /// 成 Owner 后紧跟执行的同链路 Sub2 授权（复用入群热 Sticky 代理与登录会话，零额外代理与零重登）。
+    #[allow(clippy::too_many_arguments)]
+    async fn run_hot_child_sub2_after_owner(
+        &self,
+        child_id: String,
+        child_email: String,
+        run_id: String,
+        mother_id: String,
+        mother_email: String,
+        workspace_id: String,
+        lease: StickyLease,
+        http: AccountHttp,
+        personal_session: StoredPersonalSession,
+    ) {
+        {
+            let mut active = self.active_sub2_children.lock().unwrap();
+            if !active.insert(child_id.clone()) {
+                return;
+            }
+        }
+        let _guard = Sub2ChildGuard {
+            engine: self.clone(),
+            child_id: child_id.clone(),
+            run_id: Some(run_id.clone()),
+        };
+
+        let started = Instant::now();
+        let proxy_tag = lease.display_tag.clone();
+        self.set_sub2_stage(
+            &child_id,
+            Some(&run_id),
+            "authorizing",
+            "authorize",
+            None,
+            None,
+        )
+        .await;
+        self.emit_log(
+            Some(&run_id),
+            Some(&mother_id),
+            Some(mother_email.clone()),
+            Some(&child_id),
+            Some(child_email.clone()),
+            "child",
+            "sub2_auth",
+            "info",
+            Some(&proxy_tag),
+            None,
+            None,
+            None,
+            format!(
+                "子号 {child_email} 已成 Owner，直接复用同条 Sticky 代理与热会话顺带执行 Sub2API 授权"
+            ),
+        )
+        .await;
+
+        match self
+            .execute_codex_oauth_with_logs(
+                &http,
+                &personal_session,
+                &child_id,
+                &child_email,
+                Some(&run_id),
+                Some(&mother_id),
+                Some(mother_email.clone()),
+                Some(&workspace_id),
+                &proxy_tag,
+                started,
+            )
+            .await
+        {
+            Ok(result) => {
+                if let Err(save_err) = self
+                    .db
+                    .save_child_sub2_json(
+                        &child_id,
+                        &result.sub2_json,
+                        result.workspace_id.as_deref(),
+                        result.expires_at.as_deref(),
+                    )
+                    .await
+                {
+                    let msg = format!("保存 Sub2 JSON 失败: {save_err}");
+                    self.set_sub2_stage(
+                        &child_id,
+                        Some(&run_id),
+                        "failed",
+                        "failed",
+                        Some(&msg),
+                        Some("oauth_failed"),
+                    )
+                    .await;
+                    return;
+                }
+                let ws_label = result.workspace_id.as_deref().unwrap_or("默认空间");
+                let plan_label = result.plan_type.as_deref().unwrap_or("team");
+                self.emit_log(
+                    Some(&run_id),
+                    Some(&mother_id),
+                    Some(mother_email),
+                    Some(&child_id),
+                    Some(child_email),
+                    "child",
+                    "sub2_auth",
+                    "info",
+                    Some(&proxy_tag),
+                    Some(200),
+                    Some(started.elapsed().as_millis() as i64),
+                    None,
+                    format!(
+                        "一条龙直出成功：子号 {} Sub2API JSON 已加密入库（空间 {ws_label} · 套餐 {plan_label}，0 额外代理）",
+                        result.email
+                    ),
+                )
+                .await;
+                self.broadcast_run(&run_id);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let err_code = classify_sub2_error_code(&err);
+                self.emit_log(
+                    Some(&run_id),
+                    Some(&mother_id),
+                    Some(mother_email),
+                    Some(&child_id),
+                    Some(child_email.clone()),
+                    "child",
+                    "sub2_auth",
+                    "error",
+                    Some(&proxy_tag),
+                    err.http_status(),
+                    Some(started.elapsed().as_millis() as i64),
+                    Some(err_code),
+                    format!("子号 {child_email} 成 Owner 后顺带 Sub2 授权失败（可稍后单点重试）: {msg}"),
+                )
+                .await;
+                self.set_sub2_stage(
+                    &child_id,
+                    Some(&run_id),
+                    "failed",
+                    "failed",
+                    Some(&msg),
+                    Some(err_code),
+                )
+                .await;
+            }
+        }
+        drop(lease);
+    }
+
     async fn run_single_child_sub2_auth(
         &self,
         child_id: String,
@@ -2744,6 +3128,7 @@ impl PipelineEngine {
         override_workspace_id: Option<String>,
         settings: &AppSettings,
         cancel_gen: u64,
+        mode: &str,
     ) {
         let (ctx_run_id, ctx_mother_id, ctx_mother_email, ctx_ws_id) = self
             .db
@@ -2770,14 +3155,27 @@ impl PipelineEngine {
                 let err_msg = err.to_string();
                 let _ = self
                     .db
-                    .update_child_sub2_progress(&child_id, "failed", "failed", Some(&err_msg))
+                    .update_child_sub2_progress(
+                        &child_id,
+                        "failed",
+                        "failed",
+                        Some(&err_msg),
+                        Some("oauth_failed"),
+                    )
                     .await;
                 return;
             }
         };
 
+        let existing_sub2_json = if mode != "full" {
+            self.db.get_child_sub2_json(&child_id).await.ok().map(|(_, j)| j)
+        } else {
+            None
+        };
+
         let max_attempts = (settings.proxy_max_retries.max(0) as usize) + 1;
         let mut last_err = "Sub2API OAuth 授权失败".to_string();
+        let mut last_err_code = "oauth_failed".to_string();
 
         for attempt in 1..=max_attempts {
             if self.is_sub2_cancelled(cancel_gen) {
@@ -2785,8 +3183,15 @@ impl PipelineEngine {
                 return;
             }
             let started = Instant::now();
-            self.set_sub2_stage(&child_id, run_id.as_deref(), "authorizing", "proxy", None)
-                .await;
+            self.set_sub2_stage(
+                &child_id,
+                run_id.as_deref(),
+                "authorizing",
+                "proxy",
+                None,
+                None,
+            )
+            .await;
 
             let lease = match self
                 .proxy
@@ -2807,7 +3212,7 @@ impl PipelineEngine {
                         None,
                         None,
                         Some(started.elapsed().as_millis() as i64),
-                        Some("proxy_acquire_failed"),
+                        Some("proxy_network"),
                         format!(
                             "子号 {} 获取 Sub2 授权独立代理失败 ({attempt}/{max_attempts}): {err}",
                             material.email
@@ -2815,6 +3220,7 @@ impl PipelineEngine {
                     )
                     .await;
                     last_err = err.clone();
+                    last_err_code = "proxy_network".to_string();
                     if err.contains("认证") || err.contains("HTTP 407") {
                         break;
                     }
@@ -2828,6 +3234,7 @@ impl PipelineEngine {
                 Ok(h) => h,
                 Err(err) => {
                     last_err = err.to_string();
+                    last_err_code = "proxy_network".to_string();
                     continue;
                 }
             };
@@ -2837,8 +3244,173 @@ impl PipelineEngine {
                 return;
             }
 
-            self.set_sub2_stage(&child_id, run_id.as_deref(), "authorizing", "login", None)
+            // 0. 轻量秒级续期通道：当模式为 auto / refresh_only 且已有 Sub2 JSON 时，直接用 refresh_token 1~2 秒续期
+            if let Some(ref existing_json) = existing_sub2_json {
+                let eng = self.clone();
+                let cid = child_id.clone();
+                let cemail = material.email.clone();
+                let rid = run_id.clone();
+                let mid = ctx_mother_id.clone();
+                let memail = ctx_mother_email.clone();
+                let ptag = proxy_tag.clone();
+                let refresh_res = refresh_codex_sub2(
+                    &http,
+                    &material.email,
+                    existing_json,
+                    preferred_ws_id.as_deref(),
+                    |update| {
+                        let eng = eng.clone();
+                        let cid = cid.clone();
+                        let cemail = cemail.clone();
+                        let rid = rid.clone();
+                        let mid = mid.clone();
+                        let memail = memail.clone();
+                        let ptag = ptag.clone();
+                        async move {
+                            eng.set_sub2_stage(
+                                &cid,
+                                rid.as_deref(),
+                                "authorizing",
+                                update.step,
+                                None,
+                                None,
+                            )
+                            .await;
+                            eng.emit_log(
+                                rid.as_deref(),
+                                mid.as_deref(),
+                                memail,
+                                Some(&cid),
+                                Some(cemail),
+                                "child",
+                                "sub2_auth",
+                                "info",
+                                Some(&ptag),
+                                update.http_status,
+                                Some(started.elapsed().as_millis() as i64),
+                                None,
+                                update.message,
+                            )
+                            .await;
+                        }
+                    },
+                )
                 .await;
+
+                match refresh_res {
+                    Ok(result) => {
+                        if let Err(save_err) = self
+                            .db
+                            .save_child_sub2_json(
+                                &child_id,
+                                &result.sub2_json,
+                                result.workspace_id.as_deref(),
+                                result.expires_at.as_deref(),
+                            )
+                            .await
+                        {
+                            last_err = format!("保存续期后 Sub2 JSON 失败: {save_err}");
+                            last_err_code = "oauth_failed".to_string();
+                            break;
+                        }
+                        let ws_label = result.workspace_id.as_deref().unwrap_or("默认空间");
+                        let plan_label = result.plan_type.as_deref().unwrap_or("oauth");
+                        self.emit_log(
+                            run_id.as_deref(),
+                            ctx_mother_id.as_deref(),
+                            ctx_mother_email.clone(),
+                            Some(&child_id),
+                            Some(material.email.clone()),
+                            "child",
+                            "sub2_auth",
+                            "info",
+                            Some(&proxy_tag),
+                            Some(200),
+                            Some(started.elapsed().as_millis() as i64),
+                            None,
+                            format!(
+                                "子号 {} 通过 refresh_token 秒级续期成功并入库（空间 {ws_label} · 套餐 {plan_label}，免重登）",
+                                result.email
+                            ),
+                        )
+                        .await;
+                        if let Some(ref rid) = run_id {
+                            self.broadcast_run(rid);
+                        }
+                        let _ = self.events.send(SseEvent::StatsChanged);
+                        return;
+                    }
+                    Err(ref err) if mode == "refresh_only" => {
+                        let msg = err.to_string();
+                        let code = classify_sub2_error_code(err);
+                        let will_retry = err.should_rotate_proxy() && attempt < max_attempts;
+                        last_err = format!("仅续期模式失败: {msg}");
+                        last_err_code = code.to_string();
+                        if will_retry {
+                            sleep_retry_backoff(attempt, is_fixed_route).await;
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        if matches!(err, ProtocolError::PermissionDenied { .. }) {
+                            let msg = err.to_string();
+                            last_err = msg.clone();
+                            last_err_code = classify_sub2_error_code(&err).to_string();
+                            self.emit_log(
+                                run_id.as_deref(),
+                                ctx_mother_id.as_deref(),
+                                ctx_mother_email.clone(),
+                                Some(&child_id),
+                                Some(material.email.clone()),
+                                "child",
+                                "sub2_auth",
+                                "error",
+                                Some(&proxy_tag),
+                                err.http_status(),
+                                Some(started.elapsed().as_millis() as i64),
+                                Some(&last_err_code),
+                                format!("子号 {} refresh_token 校验发现账号受限: {msg}", material.email),
+                            )
+                            .await;
+                            break;
+                        }
+                        self.emit_log(
+                            run_id.as_deref(),
+                            ctx_mother_id.as_deref(),
+                            ctx_mother_email.clone(),
+                            Some(&child_id),
+                            Some(material.email.clone()),
+                            "child",
+                            "sub2_auth",
+                            "warn",
+                            Some(&proxy_tag),
+                            err.http_status(),
+                            Some(started.elapsed().as_millis() as i64),
+                            None,
+                            format!(
+                                "子号 {} 轻量续期未通过（{}），自动回退完整会话 + PKCE 授权",
+                                material.email, err
+                            ),
+                        )
+                        .await;
+                    }
+                }
+            } else if mode == "refresh_only" {
+                last_err = "该子号尚未获取过 Sub2 JSON，无法执行仅续期模式，请先执行完整授权".into();
+                last_err_code = "oauth_failed".into();
+                break;
+            }
+
+            self.set_sub2_stage(
+                &child_id,
+                run_id.as_deref(),
+                "authorizing",
+                "login",
+                None,
+                None,
+            )
+            .await;
 
             // 1. 优先复用数据库已保存的子号会话，未缓存时自动登录（含取件 URL 优先邮箱验证码）
             let cached_session = self.db.get_child_session(&child_id).await.ok().flatten();
@@ -2889,6 +3461,7 @@ impl PipelineEngine {
                     }
                     Err(err) => {
                         let msg = err.to_string();
+                        let diag_code = classify_sub2_error_code(&err);
                         let will_retry = err.should_rotate_proxy() && attempt < max_attempts;
                         self.emit_log(
                             run_id.as_deref(),
@@ -2902,7 +3475,7 @@ impl PipelineEngine {
                             Some(&proxy_tag),
                             err.http_status(),
                             Some(started.elapsed().as_millis() as i64),
-                            Some(err.code()),
+                            Some(diag_code),
                             if will_retry {
                                 format!(
                                     "子号 {} 登录遇 {msg}，更换 Sticky 出口重试 ({}/{max_attempts})",
@@ -2915,6 +3488,7 @@ impl PipelineEngine {
                         )
                         .await;
                         last_err = msg;
+                        last_err_code = diag_code.to_string();
                         if will_retry {
                             sleep_retry_backoff(attempt, is_fixed_route).await;
                             continue;
@@ -2948,8 +3522,15 @@ impl PipelineEngine {
             if matches!(auth_res, Err(ProtocolError::SessionExpired)) && used_cached {
                 used_cached = false;
                 let _ = self.db.clear_child_session(&child_id).await;
-                self.set_sub2_stage(&child_id, run_id.as_deref(), "authorizing", "login", None)
-                    .await;
+                self.set_sub2_stage(
+                    &child_id,
+                    run_id.as_deref(),
+                    "authorizing",
+                    "login",
+                    None,
+                    None,
+                )
+                .await;
                 self.emit_log(
                     run_id.as_deref(),
                     ctx_mother_id.as_deref(),
@@ -3005,6 +3586,7 @@ impl PipelineEngine {
                         .await
                     {
                         last_err = format!("保存 Sub2 JSON 至数据库失败: {save_err}");
+                        last_err_code = "oauth_failed".to_string();
                         break;
                     }
 
@@ -3041,6 +3623,7 @@ impl PipelineEngine {
                         return;
                     }
                     let msg = err.to_string();
+                    let diag_code = classify_sub2_error_code(&err);
                     let will_retry = err.should_rotate_proxy() && attempt < max_attempts;
                     self.emit_log(
                         run_id.as_deref(),
@@ -3054,7 +3637,7 @@ impl PipelineEngine {
                         Some(&proxy_tag),
                         err.http_status(),
                         Some(started.elapsed().as_millis() as i64),
-                        Some(err.code()),
+                        Some(diag_code),
                         if will_retry {
                             format!(
                                 "子号 {} Sub2 授权遇 {msg}，更换 Sticky 出口重试 ({}/{max_attempts})",
@@ -3067,6 +3650,7 @@ impl PipelineEngine {
                     )
                     .await;
                     last_err = msg;
+                    last_err_code = diag_code.to_string();
                     if will_retry {
                         sleep_retry_backoff(attempt, is_fixed_route).await;
                         continue;
@@ -3087,8 +3671,691 @@ impl PipelineEngine {
             "failed",
             "failed",
             Some(&last_err),
+            Some(&last_err_code),
         )
         .await;
+    }
+
+    /// 触发母号本人纯协议 Sub2API OAuth 授权（复用母号专属绑定代理或全局母号通道 + 缓存会话）。
+    pub async fn trigger_mother_sub2_auth(
+        &self,
+        mother_id: String,
+        workspace_id: Option<String>,
+        mode: String,
+    ) -> AppResult<()> {
+        {
+            let mut active = self.active_sub2_mothers.lock().unwrap();
+            if !active.insert(mother_id.clone()) {
+                return Err(AppError::conflict(
+                    "mother_sub2_running",
+                    "该母号正在执行 Sub2API 授权，请稍候",
+                ));
+            }
+        }
+
+        let _ = self
+            .db
+            .update_mother_sub2_progress(&mother_id, "authorizing", "proxy", None, None)
+            .await;
+        let _ = self.events.send(SseEvent::StatsChanged);
+
+        let engine = self.clone();
+        let norm_mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "refresh_only" => "refresh_only".to_string(),
+            "full" => "full".to_string(),
+            _ => "auto".to_string(),
+        };
+        tokio::spawn(async move {
+            engine
+                .run_mother_sub2_auth(mother_id, workspace_id, norm_mode)
+                .await;
+        });
+        Ok(())
+    }
+
+    async fn run_mother_sub2_auth(
+        &self,
+        mother_id: String,
+        workspace_id: Option<String>,
+        mode: String,
+    ) {
+        let _guard = Sub2MotherGuard {
+            engine: self.clone(),
+            mother_id: mother_id.clone(),
+        };
+
+        let material = match self.db.get_mother_material(&mother_id).await {
+            Ok(m) => m,
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = self
+                    .db
+                    .update_mother_sub2_progress(
+                        &mother_id,
+                        "failed",
+                        "failed",
+                        Some(&msg),
+                        Some("oauth_failed"),
+                    )
+                    .await;
+                return;
+            }
+        };
+
+        let settings = self.db.get_settings().await.unwrap_or_default();
+        let bound_proxy = self
+            .db
+            .get_mother_bound_proxy(&mother_id)
+            .await
+            .ok()
+            .flatten();
+        let preferred_ws_id = match workspace_id.filter(|s| !s.trim().is_empty()) {
+            Some(ws) => Some(ws),
+            None => self
+                .db
+                .get_mother_primary_workspace_id(&mother_id)
+                .await
+                .ok()
+                .flatten(),
+        };
+        let existing_sub2_json = if mode != "full" {
+            self.db.get_mother_sub2_json(&mother_id).await.ok().map(|(_, j)| j)
+        } else {
+            None
+        };
+
+        let max_attempts = (settings.proxy_max_retries.max(0) as usize) + 1;
+        let mut last_err = "母号 Sub2API OAuth 授权失败".to_string();
+        let mut last_err_code = "oauth_failed".to_string();
+
+        for attempt in 1..=max_attempts {
+            let started = Instant::now();
+            let _ = self
+                .db
+                .update_mother_sub2_progress(&mother_id, "authorizing", "proxy", None, None)
+                .await;
+            let _ = self.events.send(SseEvent::StatsChanged);
+
+            let lease = match self
+                .proxy
+                .acquire_for_account_with_options(
+                    "mother",
+                    &material.email,
+                    None,
+                    attempt - 1,
+                    bound_proxy.as_deref(),
+                )
+                .await
+            {
+                Ok(l) => l,
+                Err(err) => {
+                    last_err = err;
+                    last_err_code = "proxy_network".to_string();
+                    continue;
+                }
+            };
+            let proxy_tag = lease.display_tag.clone();
+            let is_fixed_route = matches!(lease.mode.as_str(), "direct" | "local_proxy" | "bound_proxy");
+            let http = match AccountHttp::new(&lease) {
+                Ok(h) => h,
+                Err(err) => {
+                    last_err = err.to_string();
+                    last_err_code = "proxy_network".to_string();
+                    continue;
+                }
+            };
+
+            // 1. 优先尝试 refresh_token 轻量续期
+            if let Some(ref existing_json) = existing_sub2_json {
+                let eng = self.clone();
+                let mid = mother_id.clone();
+                let memail = material.email.clone();
+                let ptag = proxy_tag.clone();
+                let refresh_res = refresh_codex_sub2(
+                    &http,
+                    &material.email,
+                    existing_json,
+                    preferred_ws_id.as_deref(),
+                    |update| {
+                        let eng = eng.clone();
+                        let mid = mid.clone();
+                        let memail = memail.clone();
+                        let ptag = ptag.clone();
+                        async move {
+                            let _ = eng
+                                .db
+                                .update_mother_sub2_progress(
+                                    &mid,
+                                    "authorizing",
+                                    update.step,
+                                    None,
+                                    None,
+                                )
+                                .await;
+                            let _ = eng.events.send(SseEvent::StatsChanged);
+                            eng.emit_log(
+                                None,
+                                Some(&mid),
+                                Some(memail),
+                                None,
+                                None,
+                                "mother",
+                                "sub2_auth",
+                                "info",
+                                Some(&ptag),
+                                update.http_status,
+                                Some(started.elapsed().as_millis() as i64),
+                                None,
+                                update.message,
+                            )
+                            .await;
+                        }
+                    },
+                )
+                .await;
+
+                if let Ok(result) = refresh_res {
+                    if self
+                        .db
+                        .save_mother_sub2_json(
+                            &mother_id,
+                            &result.sub2_json,
+                            result.workspace_id.as_deref(),
+                            result.expires_at.as_deref(),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        self.emit_log(
+                            None,
+                            Some(&mother_id),
+                            Some(material.email.clone()),
+                            None,
+                            None,
+                            "mother",
+                            "sub2_auth",
+                            "info",
+                            Some(&proxy_tag),
+                            Some(200),
+                            Some(started.elapsed().as_millis() as i64),
+                            None,
+                            format!(
+                                "母号 {} 通过 refresh_token 轻量续期成功并入库",
+                                result.email
+                            ),
+                        )
+                        .await;
+                        let _ = self.events.send(SseEvent::StatsChanged);
+                        return;
+                    }
+                } else if mode == "refresh_only" {
+                    last_err = "母号 refresh_token 续期失败，请执行完整授权".into();
+                    last_err_code = "oauth_failed".into();
+                    break;
+                }
+            }
+
+            let _ = self
+                .db
+                .update_mother_sub2_progress(&mother_id, "authorizing", "login", None, None)
+                .await;
+            let _ = self.events.send(SseEvent::StatsChanged);
+
+            let cached = self.db.get_mother_session(&mother_id).await.ok().flatten();
+            let used_cached = cached.is_some();
+            let mut session = match cached {
+                Some(s) => s,
+                None => match login_personal(
+                    &http,
+                    &material,
+                    LoginPreference::PasswordFirstWithEmailFallback,
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        let _ = self.db.save_mother_session(&mother_id, &outcome.session).await;
+                        outcome.session
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let code = classify_sub2_error_code(&err);
+                        let will_retry = err.should_rotate_proxy() && attempt < max_attempts;
+                        last_err = msg;
+                        last_err_code = code.to_string();
+                        if will_retry {
+                            sleep_retry_backoff(attempt, is_fixed_route).await;
+                            continue;
+                        }
+                        break;
+                    }
+                },
+            };
+
+            let eng = self.clone();
+            let mid = mother_id.clone();
+            let memail = material.email.clone();
+            let ptag = proxy_tag.clone();
+            let mut auth_res = authorize_codex_sub2(
+                &http,
+                &session,
+                &material.email,
+                preferred_ws_id.as_deref(),
+                |update| {
+                    let eng = eng.clone();
+                    let mid = mid.clone();
+                    let memail = memail.clone();
+                    let ptag = ptag.clone();
+                    async move {
+                        let _ = eng
+                            .db
+                            .update_mother_sub2_progress(
+                                &mid,
+                                "authorizing",
+                                update.step,
+                                None,
+                                None,
+                            )
+                            .await;
+                        let _ = eng.events.send(SseEvent::StatsChanged);
+                        eng.emit_log(
+                            None,
+                            Some(&mid),
+                            Some(memail),
+                            None,
+                            None,
+                            "mother",
+                            "sub2_auth",
+                            "info",
+                            Some(&ptag),
+                            update.http_status,
+                            Some(started.elapsed().as_millis() as i64),
+                            None,
+                            update.message,
+                        )
+                        .await;
+                    }
+                },
+            )
+            .await;
+
+            if matches!(auth_res, Err(ProtocolError::SessionExpired)) && used_cached {
+                let _ = self.db.clear_mother_session(&mother_id).await;
+                if let Ok(outcome) = login_personal(
+                    &http,
+                    &material,
+                    LoginPreference::PasswordFirstWithEmailFallback,
+                )
+                .await
+                {
+                    let _ = self.db.save_mother_session(&mother_id, &outcome.session).await;
+                    session = outcome.session;
+                    let eng2 = self.clone();
+                    let mid2 = mother_id.clone();
+                    let memail2 = material.email.clone();
+                    let ptag2 = proxy_tag.clone();
+                    auth_res = authorize_codex_sub2(
+                        &http,
+                        &session,
+                        &material.email,
+                        preferred_ws_id.as_deref(),
+                        |update| {
+                            let eng = eng2.clone();
+                            let mid = mid2.clone();
+                            let memail = memail2.clone();
+                            let ptag = ptag2.clone();
+                            async move {
+                                let _ = eng
+                                    .db
+                                    .update_mother_sub2_progress(
+                                        &mid,
+                                        "authorizing",
+                                        update.step,
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                let _ = eng.events.send(SseEvent::StatsChanged);
+                                eng.emit_log(
+                                    None,
+                                    Some(&mid),
+                                    Some(memail),
+                                    None,
+                                    None,
+                                    "mother",
+                                    "sub2_auth",
+                                    "info",
+                                    Some(&ptag),
+                                    update.http_status,
+                                    Some(started.elapsed().as_millis() as i64),
+                                    None,
+                                    update.message,
+                                )
+                                .await;
+                            }
+                        },
+                    )
+                    .await;
+                }
+            }
+
+            match auth_res {
+                Ok(result) => {
+                    if let Err(save_err) = self
+                        .db
+                        .save_mother_sub2_json(
+                            &mother_id,
+                            &result.sub2_json,
+                            result.workspace_id.as_deref(),
+                            result.expires_at.as_deref(),
+                        )
+                        .await
+                    {
+                        last_err = format!("保存母号 Sub2 JSON 失败: {save_err}");
+                        last_err_code = "oauth_failed".to_string();
+                        break;
+                    }
+                    self.emit_log(
+                        None,
+                        Some(&mother_id),
+                        Some(material.email.clone()),
+                        None,
+                        None,
+                        "mother",
+                        "sub2_auth",
+                        "info",
+                        Some(&proxy_tag),
+                        Some(200),
+                        Some(started.elapsed().as_millis() as i64),
+                        None,
+                        format!(
+                            "母号 {} Sub2API OAuth 授权成功并已加密存入数据库（空间 {} · 套餐 {}）",
+                            result.email,
+                            result.workspace_id.as_deref().unwrap_or("默认"),
+                            result.plan_type.as_deref().unwrap_or("team")
+                        ),
+                    )
+                    .await;
+                    let _ = self.events.send(SseEvent::StatsChanged);
+                    return;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let code = classify_sub2_error_code(&err);
+                    let will_retry = err.should_rotate_proxy() && attempt < max_attempts;
+                    self.emit_log(
+                        None,
+                        Some(&mother_id),
+                        Some(material.email.clone()),
+                        None,
+                        None,
+                        "mother",
+                        "sub2_auth",
+                        if will_retry { "warn" } else { "error" },
+                        Some(&proxy_tag),
+                        err.http_status(),
+                        Some(started.elapsed().as_millis() as i64),
+                        Some(code),
+                        format!("母号 {} Sub2 授权异常: {msg}", material.email),
+                    )
+                    .await;
+                    last_err = msg;
+                    last_err_code = code.to_string();
+                    if will_retry {
+                        sleep_retry_backoff(attempt, is_fixed_route).await;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+
+        let _ = self
+            .db
+            .update_mother_sub2_progress(
+                &mother_id,
+                "failed",
+                "failed",
+                Some(&last_err),
+                Some(&last_err_code),
+            )
+            .await;
+        let _ = self.events.send(SseEvent::StatsChanged);
+    }
+
+    /// 触发单个或多个子号的存活性 / 封号 / 掉车体检（并发执行，支持随时停止）。
+    pub async fn trigger_children_health_check(
+        &self,
+        child_ids: Vec<String>,
+    ) -> AppResult<CheckChildrenHealthResponse> {
+        let mut unique_ids = Vec::new();
+        let mut seen = HashSet::new();
+        for id in child_ids {
+            let trimmed = id.trim().to_string();
+            if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+                unique_ids.push(trimmed);
+            }
+        }
+        if unique_ids.is_empty() {
+            return Err(AppError::bad_request(
+                "empty_health_targets",
+                "请至少选择一个子号进行存活性体检",
+            ));
+        }
+
+        let mut started_ids = Vec::new();
+        let mut skipped_ids = Vec::new();
+        {
+            let mut active = self.active_health_children.lock().unwrap();
+            for id in unique_ids {
+                if active.contains(&id) {
+                    skipped_ids.push(id);
+                } else {
+                    active.insert(id.clone());
+                    started_ids.push(id);
+                }
+            }
+        }
+        if started_ids.is_empty() {
+            return Ok(CheckChildrenHealthResponse {
+                started_ids,
+                skipped_ids,
+            });
+        }
+
+        let settings = self.db.get_settings().await?;
+        let concurrency = settings.child_concurrency.clamp(1, 10) as usize;
+        let cancel_gen = self.health_cancel_gen.load(Ordering::Acquire);
+        let engine = self.clone();
+        let targets = started_ids.clone();
+
+        tokio::spawn(async move {
+            stream::iter(targets)
+                .for_each_concurrent(concurrency, |child_id| {
+                    let eng = engine.clone();
+                    let s = settings.clone();
+                    async move {
+                        eng.run_single_child_health_check(child_id, &s, cancel_gen)
+                            .await;
+                    }
+                })
+                .await;
+        });
+
+        Ok(CheckChildrenHealthResponse {
+            started_ids,
+            skipped_ids,
+        })
+    }
+
+    pub async fn stop_children_health_check(&self) -> usize {
+        self.health_cancel_gen.fetch_add(1, Ordering::AcqRel);
+        let active = self.active_health_children.lock().unwrap().len();
+        let _ = self.events.send(SseEvent::StatsChanged);
+        active
+    }
+
+    async fn run_single_child_health_check(
+        &self,
+        child_id: String,
+        settings: &AppSettings,
+        cancel_gen: u64,
+    ) {
+        let _guard = HealthChildGuard {
+            engine: self.clone(),
+            child_id: child_id.clone(),
+        };
+        if self.health_cancel_gen.load(Ordering::Acquire) != cancel_gen {
+            return;
+        }
+
+        let Ok(material) = self.db.get_child_material(&child_id).await else {
+            return;
+        };
+        let (ctx_run_id, ctx_mother_id, ctx_mother_email, ctx_ws_id) = self
+            .db
+            .get_child_workspace_context(&child_id)
+            .await
+            .unwrap_or((None, None, None, None));
+
+        let max_attempts = (settings.proxy_max_retries.clamp(0, 3) as usize) + 1;
+        let mut last_err = "存活性体检失败".to_string();
+
+        for attempt in 1..=max_attempts {
+            if self.health_cancel_gen.load(Ordering::Acquire) != cancel_gen {
+                return;
+            }
+            let started = Instant::now();
+            let lease = match self
+                .proxy
+                .acquire_for_account("child", &material.email, ctx_run_id.as_deref())
+                .await
+            {
+                Ok(l) => l,
+                Err(err) => {
+                    last_err = err;
+                    continue;
+                }
+            };
+            let proxy_tag = lease.display_tag.clone();
+            let is_fixed_route = lease.mode == "direct";
+            let http = match AccountHttp::new(&lease) {
+                Ok(h) => h,
+                Err(err) => {
+                    last_err = err.to_string();
+                    continue;
+                }
+            };
+
+            let cached = self.db.get_child_session(&child_id).await.ok().flatten();
+            let used_cached = cached.is_some();
+            let session = match cached {
+                Some(s) => s,
+                None => match login_personal(&http, &material, LoginPreference::EmailOtpFirst).await {
+                    Ok(outcome) => {
+                        let _ = self.db.save_child_session(&child_id, &outcome.session).await;
+                        outcome.session
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let diag = classify_sub2_error_code(&err);
+                        if err.should_rotate_proxy() && attempt < max_attempts {
+                            sleep_retry_backoff(attempt, is_fixed_route).await;
+                            continue;
+                        }
+                        let health = match diag {
+                            "account_banned" => "banned",
+                            "phone_required" => "phone_required",
+                            "invalid_credentials" => "invalid_cred",
+                            _ => "error",
+                        };
+                        let _ = self
+                            .db
+                            .update_child_health(&child_id, health, None, Some(&msg))
+                            .await;
+                        self.emit_log(
+                            ctx_run_id.as_deref(),
+                            ctx_mother_id.as_deref(),
+                            ctx_mother_email.clone(),
+                            Some(&child_id),
+                            Some(material.email.clone()),
+                            "child",
+                            "health_check",
+                            "warn",
+                            Some(&proxy_tag),
+                            err.http_status(),
+                            Some(started.elapsed().as_millis() as i64),
+                            Some(diag),
+                            format!("子号 {} 体检结果 [{health}]: {msg}", material.email),
+                        )
+                        .await;
+                        return;
+                    }
+                },
+            };
+
+            let mut report_res =
+                inspect_account_health(&http, &session, ctx_ws_id.as_deref()).await;
+            if matches!(report_res, Err(ProtocolError::SessionExpired)) && used_cached {
+                let _ = self.db.clear_child_session(&child_id).await;
+                if let Ok(outcome) =
+                    login_personal(&http, &material, LoginPreference::EmailOtpFirst).await
+                {
+                    let _ = self.db.save_child_session(&child_id, &outcome.session).await;
+                    report_res =
+                        inspect_account_health(&http, &outcome.session, ctx_ws_id.as_deref()).await;
+                }
+            }
+
+            match report_res {
+                Ok(report) => {
+                    let err_opt = if report.status == "healthy_team" {
+                        None
+                    } else {
+                        Some(report.detail.as_str())
+                    };
+                    let _ = self
+                        .db
+                        .update_child_health(
+                            &child_id,
+                            report.status,
+                            report.plan_type.as_deref(),
+                            err_opt,
+                        )
+                        .await;
+                    self.emit_log(
+                        ctx_run_id.as_deref(),
+                        ctx_mother_id.as_deref(),
+                        ctx_mother_email.clone(),
+                        Some(&child_id),
+                        Some(material.email.clone()),
+                        "child",
+                        "health_check",
+                        if report.status == "healthy_team" { "info" } else { "warn" },
+                        Some(&proxy_tag),
+                        Some(200),
+                        Some(started.elapsed().as_millis() as i64),
+                        None,
+                        format!("子号 {} 体检完成 [{}]: {}", material.email, report.status, report.detail),
+                    )
+                    .await;
+                    return;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if err.should_rotate_proxy() && attempt < max_attempts {
+                        sleep_retry_backoff(attempt, is_fixed_route).await;
+                        continue;
+                    }
+                    last_err = msg;
+                    break;
+                }
+            }
+        }
+
+        let _ = self
+            .db
+            .update_child_health(&child_id, "error", None, Some(&last_err))
+            .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3121,7 +4388,7 @@ impl PipelineEngine {
             let memail = mother_email.clone();
             let ptag = ptag.clone();
             async move {
-                eng.set_sub2_stage(&cid, rid.as_deref(), "authorizing", update.step, None)
+                eng.set_sub2_stage(&cid, rid.as_deref(), "authorizing", update.step, None, None)
                     .await;
                 eng.emit_log(
                     rid.as_deref(),
@@ -3151,10 +4418,11 @@ impl PipelineEngine {
         status: &str,
         step: &str,
         error: Option<&str>,
+        error_code: Option<&str>,
     ) {
         let _ = self
             .db
-            .update_child_sub2_progress(child_id, status, step, error)
+            .update_child_sub2_progress(child_id, status, step, error, error_code)
             .await;
         if let Some(rid) = run_id {
             self.broadcast_run(rid);

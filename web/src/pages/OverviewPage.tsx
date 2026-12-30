@@ -4,7 +4,12 @@ import { api } from '../api';
 import { Icon } from '../components/Icons';
 import { SeatProgressBar } from '../components/SeatProgressBar';
 import { ActivityTrendChart, InlineSparkline } from '../components/SparklineSvg';
-import { computeMotherMeta, formatDateOnly, formatRelativeTime } from '../shared/format';
+import {
+  computeMotherMeta,
+  daysUntilIso,
+  formatDateOnly,
+  formatRelativeTime,
+} from '../shared/format';
 import type {
   ActivityRange,
   ActivityTelemetryView,
@@ -41,6 +46,7 @@ export function OverviewPage({
   onOpenInviteModal,
   onOpenDetail,
   onGoMothers,
+  onGoChildren,
 }: {
   mothers: MotherAccountView[];
   stats: DashboardStats | null;
@@ -50,7 +56,8 @@ export function OverviewPage({
   onOpenStudio: (kind: BatchKind, motherIds: string[]) => void;
   onOpenInviteModal: (mother: MotherAccountView, runId?: string) => void;
   onOpenDetail: (mother: MotherAccountView) => void;
-  onGoMothers: () => void;
+  onGoMothers: (preset?: string) => void;
+  onGoChildren: (tab?: string) => void;
 }) {
   const [range, setRange] = useState<ActivityRange>('24h');
   const [focusedMotherId, setFocusedMotherId] = useState<string | null>(null);
@@ -215,10 +222,19 @@ export function OverviewPage({
             type="button"
             className="tsw-ghost-action"
             style={{ height: 29, padding: '0 10px' }}
-            onClick={onGoMothers}
+            onClick={() => onGoMothers()}
           >
             <Icon name="mothers" size={13} />
             <span>管理母号池</span>
+          </button>
+          <button
+            type="button"
+            className="tsw-ghost-action"
+            style={{ height: 29, padding: '0 10px' }}
+            onClick={() => onGoChildren()}
+          >
+            <Icon name="children" size={13} />
+            <span>子号授权池</span>
           </button>
           <Button
             size="xs"
@@ -230,11 +246,13 @@ export function OverviewPage({
         </Group>
       </div>
 
-      {/* Section 1: 4 格极简扁平 KPI 概览卡 */}
+      {/* Section 1: 4 格极简扁平 KPI 概览卡（含 Sub2 入库、48h 临期、存活异常与母号到期直达跳转） */}
       <div>
         <div className="tsw-section-title-row">
-          <span className="tsw-section-label">核心席位与负载</span>
-          <span className="tsw-section-hint">实时汇总 · {mothers.length} 个母号</span>
+          <span className="tsw-section-label">核心席位与授权资产</span>
+          <span className="tsw-section-hint">
+            实时汇总 · {mothers.length} 个母号 · {stats?.totalChildren ?? 0} 个子号
+          </span>
         </div>
 
         <div className="tsw-kpi-grid">
@@ -255,56 +273,114 @@ export function OverviewPage({
             </div>
             <div className="tsw-kpi-foot">
               <span className="tsw-kpi-foot-main">
-                在籍 {totals.totalOccupied} · 暂缓 {totals.totalPending}
+                在籍 {totals.totalOccupied} · 暂缓 {totals.totalPending} · 已发现{' '}
+                {totals.discoveredSpaces} 空间
               </span>
-              <span className="tsw-kpi-foot-sub">
-                已发现 {totals.discoveredSpaces} 个 Team 空间
-              </span>
+              {(stats?.expiringMothers ?? 0) > 0 ? (
+                <button
+                  type="button"
+                  className="tsw-kpi-jump"
+                  style={{ color: 'var(--tsw-amber-text)' }}
+                  onClick={() => onGoMothers('expiring')}
+                >
+                  <span>临期 / 订阅异常母号 {stats?.expiringMothers}</span>
+                  <Icon name="arrow-up-right" size={11} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="tsw-kpi-jump"
+                  onClick={() => onGoMothers('available')}
+                >
+                  <span>查看可分配空间</span>
+                  <Icon name="arrow-up-right" size={11} />
+                </button>
+              )}
             </div>
           </div>
 
           <div className="tsw-kpi-card">
             <div className="tsw-kpi-top">
-              <span className="tsw-kpi-label">已设 Owner 子号</span>
+              <span className="tsw-kpi-label">Sub2 授权入库</span>
               <InlineSparkline values={ownerSparkValues} width={64} height={18} />
             </div>
             <div className="tsw-kpi-value-row">
-              <span className="tsw-kpi-value">{stats?.ownerChildren ?? totals.totalOwners}</span>
-              <span className="tsw-kpi-unit">位</span>
+              <span className="tsw-kpi-value">{stats?.sub2ReadyChildren ?? 0}</span>
+              <span className="tsw-kpi-unit">/ {stats?.totalChildren ?? 0} 子号</span>
             </div>
             <div className="tsw-kpi-foot">
-              <span className="tsw-kpi-foot-main">已回读确认所有者权限</span>
-              <span className="tsw-kpi-foot-sub">
-                近 {rangeLabel} 新增授权 {telemetry?.ownerEvents ?? 0} 次
+              <span className="tsw-kpi-foot-main">
+                已设 Owner {stats?.ownerChildren ?? totals.totalOwners} 位
               </span>
+              {(stats?.sub2ExpiringChildren ?? 0) > 0 ? (
+                <button
+                  type="button"
+                  className="tsw-kpi-jump"
+                  style={{ color: 'var(--tsw-amber-text)' }}
+                  onClick={() => onGoChildren('sub2_expiring')}
+                >
+                  <span>48h 临期 / 过期 {stats?.sub2ExpiringChildren} → 立即续期</span>
+                  <Icon name="arrow-up-right" size={11} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="tsw-kpi-jump"
+                  onClick={() => onGoChildren('sub2_ready')}
+                >
+                  <span>进入子号 Sub2 授权池</span>
+                  <Icon name="arrow-up-right" size={11} />
+                </button>
+              )}
             </div>
           </div>
 
           <div className="tsw-kpi-card">
             <div className="tsw-kpi-top">
-              <span className="tsw-kpi-label">母号会话健康</span>
+              <span className="tsw-kpi-label">会话与账号存活性</span>
               <span
                 className="tsw-micro-dot"
                 data-tone={
-                  mothers.length === 0
-                    ? 'muted'
-                    : totals.validSessions === mothers.length
-                      ? 'ok'
-                      : totals.validSessions > 0
-                        ? 'warn'
-                        : 'muted'
+                  (stats?.healthWarnChildren ?? 0) > 0
+                    ? 'err'
+                    : mothers.length === 0
+                      ? 'muted'
+                      : totals.validSessions === mothers.length
+                        ? 'ok'
+                        : totals.validSessions > 0
+                          ? 'warn'
+                          : 'muted'
                 }
               />
             </div>
             <div className="tsw-kpi-value-row">
               <span className="tsw-kpi-value">{totals.validSessions}</span>
-              <span className="tsw-kpi-unit">/ {mothers.length} 有效</span>
+              <span className="tsw-kpi-unit">/ {mothers.length} 母号有效</span>
             </div>
             <div className="tsw-kpi-foot">
               <span className="tsw-kpi-foot-main">
                 2FA {totals.totpCount} · 取件 URL {totals.pickupCount}
               </span>
-              <span className="tsw-kpi-foot-sub">SQLite 加密复用 · 过期自动重登</span>
+              {(stats?.healthWarnChildren ?? 0) > 0 ? (
+                <button
+                  type="button"
+                  className="tsw-kpi-jump"
+                  style={{ color: 'var(--tsw-cinnabar-text)' }}
+                  onClick={() => onGoChildren('health_warn')}
+                >
+                  <span>存活异常子号 {stats?.healthWarnChildren} → 处理 / 踢出</span>
+                  <Icon name="arrow-up-right" size={11} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="tsw-kpi-jump"
+                  onClick={() => onGoChildren('all')}
+                >
+                  <span>子号体检全绿 · 过期自动重登</span>
+                  <Icon name="arrow-up-right" size={11} />
+                </button>
+              )}
             </div>
           </div>
 
@@ -324,7 +400,7 @@ export function OverviewPage({
                 运行中任务 {runningBatchCount} · 活跃代理 {stats?.activeProxyCount ?? 0}
               </span>
               <span className="tsw-kpi-foot-sub">
-                异常重试 {telemetry?.errorEvents ?? 0} 次
+                新增 Owner {telemetry?.ownerEvents ?? 0} · 异常重试 {telemetry?.errorEvents ?? 0}
               </span>
             </div>
           </div>
@@ -428,9 +504,33 @@ export function OverviewPage({
                             {activeUntil ? (
                               <>
                                 <span style={{ opacity: 0.45 }}>·</span>
-                                <span style={{ fontFamily: 'var(--tsw-font-mono)' }}>
-                                  至 {activeUntil}
-                                </span>
+                                {(() => {
+                                  const d = daysUntilIso(r.primaryWs?.activeUntil);
+                                  const isExpired = d !== null && d <= 0;
+                                  const isSoon = d !== null && d > 0 && d <= 3;
+                                  return (
+                                    <span
+                                      style={{
+                                        fontFamily: 'var(--tsw-font-mono)',
+                                        color: isExpired
+                                          ? 'var(--tsw-cinnabar-text)'
+                                          : isSoon
+                                            ? 'var(--tsw-amber-text)'
+                                            : undefined,
+                                        fontWeight: isExpired || isSoon ? 500 : undefined,
+                                      }}
+                                    >
+                                      至 {activeUntil}
+                                      {isExpired ? ' (已过期)' : isSoon ? ` (剩${d}天)` : ''}
+                                    </span>
+                                  );
+                                })()}
+                              </>
+                            ) : null}
+                            {r.item.hasSub2Json ? (
+                              <>
+                                <span style={{ opacity: 0.45 }}>·</span>
+                                <span style={{ color: 'var(--tsw-bamboo-text)' }}>Sub2✓</span>
                               </>
                             ) : null}
                           </div>

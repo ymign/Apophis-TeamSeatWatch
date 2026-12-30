@@ -1,6 +1,5 @@
 import {
   Alert,
-  Badge,
   Button,
   Group,
   Menu,
@@ -11,9 +10,10 @@ import {
   Stack,
   Table,
   Text,
+  TextInput,
 } from '@mantine/core';
-import { useState } from 'react';
-import { api } from '../api';
+import { useEffect, useState } from 'react';
+import { api, downloadFile } from '../api';
 import {
   copyToClipboard,
   formatDateOnly,
@@ -27,6 +27,8 @@ import { ChildSeatsPanel } from './ChildSeatsPanel';
 import type { EditMaterialTarget } from './EditMaterialModal';
 import { Icon } from './Icons';
 import type { LogTarget } from './LogDrawer';
+import { Sub2StatusCell } from './Sub2StatusCell';
+import { pushToast } from './ToastHost';
 
 const ROLE_OPTIONS: {
   value: 'owner' | 'admin' | 'member';
@@ -88,9 +90,7 @@ function WorkspaceSnapshotCard({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<PendingAdminAction | null>(null);
   const [actingKey, setActingKey] = useState<string | null>(null);
-  const [actionNotice, setActionNotice] = useState<{ tone: 'teal' | 'red'; text: string } | null>(
-    null,
-  );
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const snap = run.snapshot ?? null;
   const rem = snap ? snap.remainingDefaultSeats : workspaceRemainingSeats(run);
@@ -117,7 +117,7 @@ function WorkspaceSnapshotCard({
   ) {
     const key = `role-${member.email}`;
     setActingKey(key);
-    setActionNotice(null);
+    setActionError(null);
     try {
       await api.updateRunMemberRole(run.id, {
         memberId: member.memberId || '',
@@ -125,16 +125,13 @@ function WorkspaceSnapshotCard({
         role: nextRole,
       });
       const roleInfo = formatWorkspaceRole(nextRole);
-      setActionNotice({
-        tone: 'teal',
-        text: `已确认 ${member.email} 的空间角色为「${roleInfo.fullLabel}」，最新成员快照已同步`,
-      });
+      pushToast(
+        'ok',
+        `已确认 ${member.email} 的空间角色为「${roleInfo.fullLabel}」，最新成员快照已同步`,
+      );
       onMutated();
     } catch (err) {
-      setActionNotice({
-        tone: 'red',
-        text: err instanceof Error ? err.message : '修改成员角色失败',
-      });
+      setActionError(err instanceof Error ? err.message : '修改成员角色失败');
     } finally {
       setActingKey(null);
     }
@@ -144,7 +141,7 @@ function WorkspaceSnapshotCard({
     if (!confirmAction) return;
     const action = confirmAction;
     setConfirmAction(null);
-    setActionNotice(null);
+    setActionError(null);
 
     if (action.kind === 'remove_member') {
       const key = `rm-${action.member.email}`;
@@ -154,16 +151,10 @@ function WorkspaceSnapshotCard({
           memberId: action.member.memberId || '',
           email: action.member.email,
         });
-        setActionNotice({
-          tone: 'teal',
-          text: `已成功移除成员 ${action.member.email}，空间席位快照已实时更新`,
-        });
+        pushToast('ok', `已成功移除成员 ${action.member.email}，空间席位快照已实时更新`);
         onMutated();
       } catch (err) {
-        setActionNotice({
-          tone: 'red',
-          text: err instanceof Error ? err.message : '移除成员失败',
-        });
+        setActionError(err instanceof Error ? err.message : '移除成员失败');
       } finally {
         setActingKey(null);
       }
@@ -172,16 +163,10 @@ function WorkspaceSnapshotCard({
       setActingKey(key);
       try {
         await api.revokeRunInvite(run.id, { email: action.email });
-        setActionNotice({
-          tone: 'teal',
-          text: `已撤回暂缓邀请 ${action.email}，席位已释放并刷新快照`,
-        });
+        pushToast('ok', `已撤回暂缓邀请 ${action.email}，席位已释放并刷新快照`);
         onMutated();
       } catch (err) {
-        setActionNotice({
-          tone: 'red',
-          text: err instanceof Error ? err.message : '撤回暂缓邀请失败',
-        });
+        setActionError(err instanceof Error ? err.message : '撤回暂缓邀请失败');
       } finally {
         setActingKey(null);
       }
@@ -198,23 +183,30 @@ function WorkspaceSnapshotCard({
               {run.workspaceName || '尚未扫描到 Team 空间'}
             </Text>
             {run.motherRole ? (
-              <Badge
-                size="xs"
-                variant="light"
-                color={formatWorkspaceRole(run.motherRole).badgeColor}
+              <span
+                className="tsw-subtle-tag"
+                data-tone={run.motherRole === 'owner' ? 'ok' : undefined}
               >
                 母号：{formatWorkspaceRole(run.motherRole).label}
-              </Badge>
+              </span>
             ) : null}
             {snap ? (
-              <Badge size="xs" variant="light" color={snap.subscriptionActive ? 'teal' : 'red'}>
+              <span
+                className="tsw-subtle-tag"
+                data-tone={snap.subscriptionActive ? 'ok' : undefined}
+                style={
+                  !snap.subscriptionActive
+                    ? { color: 'var(--tsw-cinnabar-text)' }
+                    : undefined
+                }
+              >
                 {snap.subscriptionActive ? '订阅正常' : '订阅异常'}
-              </Badge>
+              </span>
             ) : null}
             {snap?.activeUntil ? (
-              <Badge size="xs" variant="outline" color="gray">
+              <span className="tsw-subtle-tag" style={{ fontFamily: 'var(--tsw-font-mono)' }}>
                 有效期至 {formatDateOnly(snap.activeUntil)}
-              </Badge>
+              </span>
             ) : null}
             <span className="tsw-status-dot" style={{ color: rMeta.colorVar, fontSize: 12 }}>
               {rMeta.label}
@@ -293,16 +285,16 @@ function WorkspaceSnapshotCard({
         </div>
       </div>
 
-      {actionNotice ? (
+      {actionError ? (
         <Alert
-          color={actionNotice.tone}
+          color="red"
           variant="light"
           py={6}
           my={8}
           withCloseButton
-          onClose={() => setActionNotice(null)}
+          onClose={() => setActionError(null)}
         >
-          <Text size="xs">{actionNotice.text}</Text>
+          <Text size="xs">{actionError}</Text>
         </Alert>
       ) : null}
 
@@ -438,9 +430,9 @@ function WorkspaceSnapshotCard({
                                           onClick={() => void handleChangeRole(mem, opt.value)}
                                           rightSection={
                                             isCurrent ? (
-                                              <Badge size="xs" variant="light" color={opt.color}>
+                                              <span className="tsw-subtle-tag" data-tone="ok">
                                                 当前
-                                              </Badge>
+                                              </span>
                                             ) : null
                                           }
                                         >
@@ -497,9 +489,9 @@ function WorkspaceSnapshotCard({
                             </Text>
                           </Table.Td>
                           <Table.Td w={100}>
-                            <Badge size="xs" variant="light" color="orange">
+                            <span className="tsw-subtle-tag" data-tone="warn">
                               暂缓席位
-                            </Badge>
+                            </span>
                           </Table.Td>
                           <Table.Td w={90}>
                             <Text size="xs" c="dimmed">
@@ -533,16 +525,16 @@ function WorkspaceSnapshotCard({
             ) : null}
           </Stack>
         ) : (
-          <Alert color="blue" variant="light" py={8}>
+          <div className="tsw-modal-hint-bar">
             <Group justify="space-between" align="center" wrap="wrap" gap={8}>
-              <Text size="xs">
+              <span>
                 当前空间已保存基本席位摘要（{run.seatUsed ?? '—'}/{run.seatLimit ?? '—'}），尚未缓存完整成员与暂缓席位清单；点击右侧同步一次即可永久保存。
-              </Text>
-              <Button size="compact-xs" variant="light" color="cyan" onClick={onSyncLatest}>
+              </span>
+              <Button size="compact-xs" variant="default" onClick={onSyncLatest}>
                 立即同步一次
               </Button>
             </Group>
-          </Alert>
+          </div>
         )
       ) : (
         <ChildSeatsPanel
@@ -627,9 +619,95 @@ export function MotherDetailModal({
   onOpenLogs: (target: LogTarget) => void;
   onEditMaterial: (target: EditMaterialTarget) => void;
 }) {
+  const [motherSub2Busy, setMotherSub2Busy] = useState<'auth' | 'push' | null>(null);
+  const [motherError, setMotherError] = useState<string | null>(null);
+  const [editingProxy, setEditingProxy] = useState(false);
+  const [boundProxyInput, setBoundProxyInput] = useState('');
+  const [savingProxy, setSavingProxy] = useState(false);
+
+  useEffect(() => {
+    setEditingProxy(false);
+    setBoundProxyInput('');
+    setMotherError(null);
+  }, [mother?.id]);
+
   if (!mother) return null;
 
   const motherRuns = runs.filter((r) => r.motherId === mother.id);
+  const primaryWsId =
+    motherRuns.find((r) => r.platformWorkspaceId && r.motherRole === 'owner')
+      ?.platformWorkspaceId ??
+    motherRuns.find((r) => r.platformWorkspaceId)?.platformWorkspaceId ??
+    undefined;
+
+  async function handleAuthorizeMotherSub2(mode: 'auto' | 'full' = 'auto') {
+    if (!mother) return;
+    setMotherSub2Busy('auth');
+    setMotherError(null);
+    try {
+      await api.authorizeMotherSub2(mother.id, { workspaceId: primaryWsId, mode });
+      pushToast('ok', '已启动母号纯协议 Sub2API OAuth 授权，进度与日志将实时更新');
+      onMutated();
+    } catch (err) {
+      setMotherError(err instanceof Error ? err.message : '启动母号 Sub2 授权失败');
+    } finally {
+      setMotherSub2Busy(null);
+    }
+  }
+
+  async function handleDownloadMotherSub2() {
+    if (!mother) return;
+    setMotherError(null);
+    try {
+      const safeEmail = mother.email.replace(/[^a-zA-Z0-9@._+-]/g, '_');
+      await downloadFile(
+        `/mothers/${encodeURIComponent(mother.id)}/sub2.json`,
+        `${safeEmail}-mother-sub2api-import-oauth.json`,
+      );
+      pushToast('ok', `已开始下载母号 ${mother.email} 的 Sub2API JSON`);
+    } catch (err) {
+      setMotherError(err instanceof Error ? err.message : '导出母号 Sub2 JSON 失败');
+    }
+  }
+
+  async function handlePushMotherSub2() {
+    if (!mother) return;
+    setMotherSub2Busy('push');
+    setMotherError(null);
+    try {
+      const res = await api.pushMotherSub2(mother.id);
+      pushToast('ok', `已直推 Sub2API：${res.message}`);
+      onMutated();
+    } catch (err) {
+      setMotherError(err instanceof Error ? err.message : '直推 Sub2API 失败');
+    } finally {
+      setMotherSub2Busy(null);
+    }
+  }
+
+  async function handleSaveBoundProxy(clear = false) {
+    if (!mother) return;
+    setSavingProxy(true);
+    setMotherError(null);
+    try {
+      await api.updateMother(mother.id, {
+        boundProxyUrl: clear ? undefined : boundProxyInput.trim(),
+        clearBoundProxy: clear,
+      });
+      setEditingProxy(false);
+      setBoundProxyInput('');
+      pushToast(
+        'ok',
+        clear ? '已解绑专属代理，恢复沿用全局母号通道' : '单母号专属固定代理已加密保存',
+      );
+      onMutated();
+    } catch (err) {
+      setMotherError(err instanceof Error ? err.message : '保存母号专属代理失败');
+    } finally {
+      setSavingProxy(false);
+    }
+  }
+
   const st = RUN_STATUS_META[mother.status] ?? {
     label: mother.status,
     colorVar: 'var(--tsw-muted)',
@@ -739,6 +817,139 @@ export function MotherDetailModal({
             </Button>
           </Group>
         </Group>
+
+        {/* 母号本人 Sub2 授权与专属代理绑定条 */}
+        <Paper withBorder radius={9} p="xs" bg="var(--tsw-surface-subtle)">
+          <Group justify="space-between" align="center" wrap="wrap" gap={10}>
+            <Group gap={10} wrap="wrap">
+              <Text size="xs" fw={500}>
+                母号 Sub2 JSON
+              </Text>
+              <Sub2StatusCell
+                status={mother.sub2Status}
+                step={mother.sub2Step}
+                hasJson={mother.hasSub2Json}
+                expiresAt={mother.sub2ExpiresAt}
+                updatedAt={mother.sub2UpdatedAt}
+                workspaceId={mother.sub2WorkspaceId}
+                error={mother.sub2Error}
+              />
+              {mother.sub2PushedAt ? (
+                <span className="tsw-subtle-tag" data-tone="ok">
+                  已推送 Sub2API
+                </span>
+              ) : null}
+              <Group gap={4}>
+                <button
+                  type="button"
+                  className={mother.hasSub2Json ? 'tsw-ghost-action' : 'tsw-soft-action'}
+                  disabled={mother.sub2Status === 'authorizing' || motherSub2Busy !== null}
+                  onClick={() => void handleAuthorizeMotherSub2('auto')}
+                >
+                  {mother.sub2Status === 'authorizing'
+                    ? '授权中...'
+                    : mother.hasSub2Json
+                      ? '续期 / 重获 JSON'
+                      : '授权母号 Sub2'}
+                </button>
+                {mother.hasSub2Json ? (
+                  <>
+                    <button
+                      type="button"
+                      className="tsw-soft-action"
+                      onClick={() => void handleDownloadMotherSub2()}
+                    >
+                      导出 JSON
+                    </button>
+                    <button
+                      type="button"
+                      className="tsw-ghost-action"
+                      disabled={motherSub2Busy === 'push'}
+                      onClick={() => void handlePushMotherSub2()}
+                    >
+                      {motherSub2Busy === 'push' ? '推送中...' : '直推 Sub2API'}
+                    </button>
+                  </>
+                ) : null}
+              </Group>
+            </Group>
+
+            {/* 单母号专属代理绑定 */}
+            <Group gap={6} wrap="wrap">
+              {!editingProxy ? (
+                <>
+                  <span className="tsw-meta-line">
+                    <span>专属代理：</span>
+                    <span style={{ fontFamily: 'var(--tsw-font-mono)' }}>
+                      {mother.hasBoundProxy
+                        ? (mother.boundProxyMasked ?? '已绑定')
+                        : '沿用全局母号通道'}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="tsw-ghost-action"
+                    onClick={() => {
+                      setBoundProxyInput('');
+                      setEditingProxy(true);
+                    }}
+                  >
+                    {mother.hasBoundProxy ? '更换代理' : '绑定固定 IP'}
+                  </button>
+                  {mother.hasBoundProxy ? (
+                    <button
+                      type="button"
+                      className="tsw-ghost-action"
+                      disabled={savingProxy}
+                      onClick={() => void handleSaveBoundProxy(true)}
+                    >
+                      解绑
+                    </button>
+                  ) : null}
+                </>
+              ) : (
+                <Group gap={4} wrap="nowrap">
+                  <TextInput
+                    size="xs"
+                    w={230}
+                    placeholder="http://127.0.0.1:10809 或 socks5h://..."
+                    value={boundProxyInput}
+                    onChange={(e) => setBoundProxyInput(e.currentTarget.value)}
+                    styles={{ input: { fontFamily: 'var(--tsw-font-mono)', fontSize: 11.5 } }}
+                  />
+                  <Button
+                    size="compact-xs"
+                    loading={savingProxy}
+                    disabled={!boundProxyInput.trim()}
+                    onClick={() => void handleSaveBoundProxy(false)}
+                  >
+                    保存
+                  </Button>
+                  <Button
+                    size="compact-xs"
+                    variant="default"
+                    disabled={savingProxy}
+                    onClick={() => setEditingProxy(false)}
+                  >
+                    取消
+                  </Button>
+                </Group>
+              )}
+            </Group>
+          </Group>
+        </Paper>
+
+        {motherError ? (
+          <Alert
+            color="red"
+            variant="light"
+            py={5}
+            withCloseButton
+            onClose={() => setMotherError(null)}
+          >
+            <Text size="xs">{motherError}</Text>
+          </Alert>
+        ) : null}
 
         <ScrollArea.Autosize mah="68vh" offsetScrollbars>
           {!motherRuns.length ? (
