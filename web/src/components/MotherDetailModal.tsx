@@ -340,14 +340,14 @@ function WorkspaceSnapshotCard({
           <Stack gap={10}>
             {snap.members.length > 0 ? (
               <div style={{ overflowX: 'auto' }}>
-                <Table className="tsw-centered-table" verticalSpacing={8} horizontalSpacing={12} highlightOnHover>
+                <Table className="tsw-data-table" verticalSpacing={8} horizontalSpacing={12} highlightOnHover>
                   <Table.Thead>
                     <Table.Tr>
                       <Table.Th>成员邮箱</Table.Th>
                       <Table.Th>身份归属</Table.Th>
                       <Table.Th>当前角色</Table.Th>
                       <Table.Th>席位 / 状态</Table.Th>
-                      <Table.Th>权限与操作</Table.Th>
+                      <Table.Th className="is-actions">权限与操作</Table.Th>
                     </Table.Tr>
                   </Table.Thead>
                   <Table.Tbody>
@@ -396,7 +396,7 @@ function WorkspaceSnapshotCard({
                             </span>
                           </Table.Td>
                           <Table.Td>
-                            <Group gap={6} justify="center" wrap="nowrap">
+                            <Group gap={6} justify="flex-start" wrap="nowrap">
                               <Text size="xs" c="dimmed" ff="monospace">
                                 {mem.seatType}
                               </Text>
@@ -405,13 +405,13 @@ function WorkspaceSnapshotCard({
                               </Text>
                             </Group>
                           </Table.Td>
-                          <Table.Td>
+                          <Table.Td className="is-actions">
                             {isMother ? (
                               <Text size="xs" c="dimmed">
                                 母号本人（不可变更）
                               </Text>
                             ) : (
-                              <Group gap={6} justify="center" wrap="nowrap">
+                              <Group gap={6} justify="flex-end" wrap="nowrap">
                                 <Menu shadow="md" width={276} position="bottom-end" zIndex={340}>
                                   <Menu.Target>
                                     <Button

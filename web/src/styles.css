@@ -1668,44 +1668,84 @@ table th {
   font-family: var(--tsw-font-mono);
 }
 
-/* 母号管理全居中自适应表格（完整邮箱 + 居中对齐 + 舒展行高 + 零噪点） */
-.tsw-centered-table {
+/* 母号管理 & 成员详情统一左对齐自适应表格（数据左对齐、操作右对齐、完整邮箱不挤压、垂直一条线对齐） */
+.tsw-data-table {
   width: 100%;
   table-layout: auto;
 }
 
-.tsw-centered-table thead th {
-  text-align: center !important;
+.tsw-data-table thead th {
+  text-align: left !important;
   vertical-align: middle;
   white-space: nowrap;
-  padding: 9px 10px !important;
+  padding: 10px 14px !important;
+  letter-spacing: 0.01em;
 }
 
-.tsw-centered-table tbody td {
-  text-align: center !important;
+.tsw-data-table tbody td {
+  text-align: left !important;
   vertical-align: middle;
   white-space: nowrap;
-  padding: 11px 10px !important;
+  padding: 11px 14px !important;
 }
 
-.tsw-centered-table .tsw-ws-stack {
-  align-items: center;
+.tsw-data-table th.is-check,
+.tsw-data-table td.is-check {
+  text-align: center !important;
+  width: 42px;
+  padding-left: 10px !important;
+  padding-right: 6px !important;
 }
 
-.tsw-centered-table .tsw-ws-row-btn {
+.tsw-data-table th.is-actions,
+.tsw-data-table td.is-actions {
+  text-align: right !important;
+  padding-right: 14px !important;
+}
+
+.tsw-data-table .tsw-ws-stack {
+  align-items: flex-start;
+}
+
+.tsw-data-table .tsw-ws-row-btn {
   display: inline-flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
   gap: 3px;
   white-space: nowrap;
-  text-align: center;
+  text-align: left;
+  padding: 3px 6px;
+  margin: -3px -6px;
 }
 
-.tsw-centered-table .tsw-child-summary-btn {
-  justify-content: center;
+.tsw-data-table .tsw-child-summary-btn {
+  justify-content: flex-start;
   flex-wrap: nowrap;
   white-space: nowrap;
+}
+
+.tsw-data-table .tsw-email-copy-btn {
+  justify-content: flex-start;
+  text-align: left;
+}
+
+.tsw-data-table .tsw-meta-line {
+  justify-content: flex-start;
+}
+
+.tsw-data-table .tsw-remark-editor {
+  justify-content: flex-start;
+}
+
+.tsw-data-table .tsw-sort-th-btn {
+  margin-left: -6px;
+}
+
+.tsw-data-table .tsw-seat-bar-num {
+  display: inline-block;
+  min-width: 28px;
+  font-variant-numeric: tabular-nums;
 }
 
 /* 母号备注：无多余虚线框，悬停时轻盈显现 */

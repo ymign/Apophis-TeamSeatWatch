@@ -752,10 +752,10 @@ export function MothersPage({
       <div className="tsw-table-card">
         <div className="tsw-table-scroll">
           {pageItems.length > 0 ? (
-            <Table className="tsw-centered-table" highlightOnHover verticalSpacing={9} horizontalSpacing={12}>
+            <Table className="tsw-data-table" highlightOnHover verticalSpacing={9} horizontalSpacing={14}>
               <Table.Thead>
                 <Table.Tr>
-                  <Table.Th w={44}>
+                  <Table.Th className="is-check">
                     <Group justify="center">
                       <Checkbox
                         checked={pageAllSelected}
@@ -795,7 +795,7 @@ export function MothersPage({
                       </span>
                     </button>
                   </Table.Th>
-                  <Table.Th>操作</Table.Th>
+                  <Table.Th className="is-actions">操作</Table.Th>
                 </Table.Tr>
               </Table.Thead>
               <Table.Tbody>
@@ -810,7 +810,7 @@ export function MothersPage({
 
                   return (
                     <Table.Tr key={m.id}>
-                      <Table.Td>
+                      <Table.Td className="is-check">
                         <Group justify="center">
                           <Checkbox
                             checked={selected.has(m.id)}
@@ -901,7 +901,7 @@ export function MothersPage({
                       </Table.Td>
 
                       <Table.Td>
-                        <Stack gap={4} align="center">
+                        <Stack gap={3} align="flex-start">
                           <button
                             type="button"
                             className="tsw-email-copy-btn"
@@ -1050,7 +1050,7 @@ export function MothersPage({
 
                       <Table.Td>
                         {m.workspaces && m.workspaces.length > 0 ? (
-                          <Stack gap={4} align="center">
+                          <Stack gap={4} align="flex-start">
                             {m.workspaces.map((ws) => {
                               const rem = workspaceRemainingSeats(ws);
                               const pending = ws.pendingInvitesCount ?? 0;
@@ -1068,11 +1068,14 @@ export function MothersPage({
                                     occupied={members}
                                     pending={pending}
                                     limit={limit}
-                                    width={52}
+                                    width={56}
                                   />
                                   <span
                                     style={{
+                                      display: 'inline-block',
+                                      minWidth: 28,
                                       fontFamily: 'var(--tsw-font-mono)',
+                                      fontVariantNumeric: 'tabular-nums',
                                       fontSize: 11.5,
                                       fontWeight: rem != null && rem > 0 ? 500 : 400,
                                       color:
@@ -1087,6 +1090,7 @@ export function MothersPage({
                                     <span
                                       style={{
                                         fontFamily: 'var(--tsw-font-mono)',
+                                        fontVariantNumeric: 'tabular-nums',
                                         fontSize: 11.5,
                                         color: 'var(--tsw-amber-text)',
                                       }}
@@ -1106,7 +1110,7 @@ export function MothersPage({
                       </Table.Td>
 
                       <Table.Td>
-                        <Stack gap={2} align="center">
+                        <Stack gap={2} align="flex-start">
                           <span className="tsw-status-dot" style={{ color: st.colorVar }}>
                             {st.label}
                           </span>
@@ -1130,10 +1134,11 @@ export function MothersPage({
                       </Table.Td>
 
                       <Table.Td>
-                        <Stack gap={2} align="center" title={`精确导入时间：${formatFullDateTime(m.createdAt)}`}>
+                        <Stack gap={2} align="flex-start" title={`精确导入时间：${formatFullDateTime(m.createdAt)}`}>
                           <span
                             style={{
                               fontFamily: 'var(--tsw-font-mono)',
+                              fontVariantNumeric: 'tabular-nums',
                               fontSize: 12,
                               color: 'var(--tsw-text-secondary)',
                             }}
@@ -1146,8 +1151,8 @@ export function MothersPage({
                         </Stack>
                       </Table.Td>
 
-                      <Table.Td>
-                        <Group gap={2} justify="center" wrap="nowrap">
+                      <Table.Td className="is-actions">
+                        <Group gap={2} justify="flex-end" wrap="nowrap">
                           {m.workspaces && m.workspaces.length > 0 ? (
                             <>
                               <Tooltip label="查看空间状态、其他席位账号、移除成员或撤回暂缓邀请">
