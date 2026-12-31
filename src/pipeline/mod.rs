@@ -2088,9 +2088,9 @@ impl PipelineEngine {
                 },
             };
 
-            // 2. 用子号同一条 Sticky IP 执行 /invites/request + /invites/accept
+            // 2. 用子号同一条 Sticky IP 直接执行 /invites/accept 接受正式邀请（避免 /invites/request 触发待审批状态）
             match accept_workspace_invitation(&http, &personal_session, workspace_id).await {
-                Ok((req_code, acc_code)) => {
+                Ok(acc_code) => {
                     self.emit_log(
                         Some(run_id),
                         Some(mother_id),
@@ -2105,8 +2105,8 @@ impl PipelineEngine {
                         Some(started.elapsed().as_millis() as i64),
                         None,
                         format!(
-                            "子号 {}（登录：{}）已完成申请(HTTP {})并接受邀请(HTTP {})，等待母号成员表核对",
-                            child_email, login_method, req_code, acc_code
+                            "子号 {}（登录：{}）已接受邀请(HTTP {})，等待母号成员表核对",
+                            child_email, login_method, acc_code
                         ),
                     )
                     .await;
@@ -2142,7 +2142,7 @@ impl PipelineEngine {
                         login_personal(&http, &material, LoginPreference::EmailOtpFirst).await
                     {
                         let _ = self.db.save_child_session(child_id, &fresh.session).await;
-                        if let Ok((req_code, acc_code)) =
+                        if let Ok(acc_code) =
                             accept_workspace_invitation(&http, &fresh.session, workspace_id).await
                         {
                             self.emit_log(
@@ -2159,8 +2159,8 @@ impl PipelineEngine {
                                 Some(started.elapsed().as_millis() as i64),
                                 None,
                                 format!(
-                                    "子号 {}（重登：{}）已完成申请(HTTP {})并接受邀请(HTTP {})",
-                                    child_email, fresh.method_label, req_code, acc_code
+                                    "子号 {}（重登：{}）已接受邀请(HTTP {})，等待母号成员表核对",
+                                    child_email, fresh.method_label, acc_code
                                 ),
                             )
                             .await;

@@ -127,25 +127,17 @@ pub async fn send_workspace_invitation(
     })
 }
 
-/// 步骤 4：子号使用自身专属 Sticky 代理与 Personal Session，顺序调用
-/// `/invites/request` 与 `/invites/accept` 接受目标 Team 空间邀请。
+/// 步骤 4：子号使用自身专属 Sticky 代理与 Personal Session，直接注入 `_accept_account_id` Cookie
+/// 并调用 `POST /backend-api/accounts/{workspace}/invites/accept` 接受目标 Team 空间正式邀请。
+/// 注意：不可先调用 `/invites/request`（OpenAI 2026-12 起对已获邀账号调 `/invites/request` 会新建待审批申请，
+/// 导致紧接着的 `/invites/accept` 被拒 HTTP 400 `workspace_join_request_pending`）。
 pub async fn accept_workspace_invitation(
     http: &AccountHttp,
     session: &StoredPersonalSession,
     workspace_id: &str,
-) -> Result<(u16, u16), ProtocolError> {
+) -> Result<u16, ProtocolError> {
     http.seed_session_cookies(session);
-
-    // 4.1 发起加入申请 POST /backend-api/accounts/{workspace}/invites/request
-    let req_status = child_invite_stage(http, session, workspace_id, "/invites/request", false).await?;
-
-    // 自然操作间隔，避免毫秒级双连发触发风控
-    tokio::time::sleep(Duration::from_millis(550)).await;
-
-    // 4.2 注入 _accept_account_id Cookie 并发起接受 POST /backend-api/accounts/{workspace}/invites/accept
-    let acc_status = child_invite_stage(http, session, workspace_id, "/invites/accept", true).await?;
-
-    Ok((req_status, acc_status))
+    child_invite_stage(http, session, workspace_id, "/invites/accept", true).await
 }
 
 async fn child_invite_stage(
@@ -201,7 +193,7 @@ async fn child_invite_stage(
                 code: "workspace_join_request_pending",
                 http_status: Some(status),
                 message: format!(
-                    "空间实际可用席位为 0（存在平台暂缓席位 held），子号入群被转入等待所有者审批 (HTTP {status} {up_code})"
+                    "该账号在目标空间存在待所有者审批的加入请求，或空间可用席位不足 (HTTP {status} {up_code})"
                 ),
             });
         }
