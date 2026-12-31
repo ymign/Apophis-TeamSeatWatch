@@ -868,6 +868,20 @@ impl PipelineEngine {
                 continue;
             }
 
+            // 兜底防护：
+            // 1. 若历史记录已是「已成 Owner」但现在已不在空间成员表（说明此前被手动移出或封禁），绝不自动重发邀请，直接标记为已移除；
+            // 2. 若历史子号本轮处于 failed 状态（未被点击单号重试复位为 pending），同样跳过不误发邀请。
+            if child.step == "owner" && child.status == "succeeded" {
+                let _ = self
+                    .db
+                    .mark_run_child_removed_by_email(run_id, &child.email)
+                    .await;
+                continue;
+            }
+            if child.status == "failed" {
+                continue;
+            }
+
             if snapshot.has_pending_invite(&child.email) || child.step == "invited" {
                 let _ = self
                     .db

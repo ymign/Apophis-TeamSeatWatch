@@ -4182,6 +4182,23 @@ impl Database {
             }
         };
 
+        // 读取当前空间最近一次同步快照中的在籍成员邮箱，用于精准区分「仍在空间的已成 Owner 历史子号」与「历史失败 / 已被移出空间的子号」
+        let active_snapshot_emails: Option<HashSet<String>> = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT snapshot_json FROM workspace_runs WHERE id = ?",
+        )
+        .bind(&target_run_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<WorkspaceSnapshotCache>(&raw).ok())
+        .map(|snap| {
+            snap.members
+                .into_iter()
+                .filter(|m| m.status == "listed")
+                .map(|m| m.email.trim().to_ascii_lowercase())
+                .collect()
+        });
+
         let mut seen_in_input: HashSet<String> = HashSet::new();
         let mut imported = 0usize;
         let mut duplicate = 0usize;
@@ -4338,7 +4355,10 @@ impl Database {
                 let link_id: String = link.get("id");
                 let prev_step: String = link.get("step");
                 let prev_status: String = link.get("status");
-                if prev_status == "replaced" || prev_step != "owner" {
+                let still_in_snapshot = active_snapshot_emails
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&item.email));
+                if prev_status == "replaced" || prev_step != "owner" || !still_in_snapshot {
                     sqlx::query(
                         r#"
                         UPDATE workspace_run_children
@@ -4393,6 +4413,58 @@ impl Database {
                 "no_valid_invite_children",
                 format!("没有可邀请的有效子号：{first_reason}"),
             ));
+        }
+
+        // 发起新一轮定向邀请时，自动归档本空间此前「未完成 / 已失败 / 已不在空间成员表」的历史绑定子号（status='replaced'），
+        // 绝不再把以前失败或已被移出的旧子号顺带重新邀请（同时完整保留其 child_accounts 档案、Sub2 JSON 与日志）。
+        let newly_imported_set: HashSet<&str> = imported_ids.iter().map(String::as_str).collect();
+        let prev_links = sqlx::query(
+            r#"
+            SELECT rc.id, rc.child_id, rc.step, rc.status, c.email, c.pool_status
+            FROM workspace_run_children rc
+            JOIN child_accounts c ON c.id = rc.child_id
+            WHERE rc.run_id = ? AND rc.status != 'replaced'
+            "#,
+        )
+        .bind(&target_run_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for link in prev_links {
+            let cid: String = link.get("child_id");
+            if newly_imported_set.contains(cid.as_str()) {
+                continue;
+            }
+            let step: String = link.get("step");
+            let status: String = link.get("status");
+            let email_lc = link.get::<String, _>("email").trim().to_ascii_lowercase();
+            let still_active_owner = step == "owner"
+                && status == "succeeded"
+                && active_snapshot_emails
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&email_lc));
+
+            if !still_active_owner {
+                let link_id: String = link.get("id");
+                sqlx::query(
+                    "UPDATE workspace_run_children SET status = 'replaced', updated_at = ? WHERE id = ?",
+                )
+                .bind(&now)
+                .bind(&link_id)
+                .execute(&mut *tx)
+                .await?;
+
+                let pool_status: String = link.get("pool_status");
+                if pool_status == "assigned" {
+                    sqlx::query(
+                        "UPDATE child_accounts SET pool_status = 'idle', updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&now)
+                    .bind(&cid)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
         }
 
         let total_active_children: i64 = sqlx::query_scalar(
@@ -5663,6 +5735,110 @@ mod tests {
             .await
             .unwrap();
         assert!(exported.contains(pickup));
+    }
+
+    #[tokio::test]
+    async fn direct_invite_retires_previous_failed_and_removed_children() {
+        let vault = Vault::from_bytes([43u8; 32]);
+        let db = Database::connect_memory(vault).await;
+
+        let m = db
+            .import_mothers("mother-clean@example.com----Pass123!----JBSWY3DPEHPK3PXP")
+            .await
+            .unwrap();
+        let settings = db.get_settings().await.unwrap();
+
+        // 第一轮导入 3 个子号：A(后续失败)、B(已成 Owner 且仍在空间)、C(曾成 Owner 但后续在外部被移出空间)
+        let round1 = db
+            .create_direct_invite_batch(
+                &m.imported_ids[0],
+                DirectInviteChildrenRequest {
+                    content: "old-failed@example.com----P1----JBSWY3DPEHPK3PXP\nstill-owner@example.com----P2----JBSWY3DPEHPK3PXP\nremoved-owner@example.com----P3----JBSWY3DPEHPK3PXP".into(),
+                    run_id: None,
+                    child_concurrency: Some(2),
+                    auto_sub2: false,
+                },
+                &settings,
+            )
+            .await
+            .unwrap();
+        let run_id = round1.batch.items[0].run.id.clone();
+        let c_failed = &round1.import_result.imported_ids[0];
+        let c_still = &round1.import_result.imported_ids[1];
+        let c_removed = &round1.import_result.imported_ids[2];
+
+        db.update_run_child(&run_id, c_failed, "assigned", "failed", None, None, None, Some("err"), Some("boom"))
+            .await
+            .unwrap();
+        db.update_run_child(&run_id, c_still, "owner", "succeeded", Some("mem-1"), Some("owner"), None, None, None)
+            .await
+            .unwrap();
+        db.update_run_child(&run_id, c_removed, "owner", "succeeded", Some("mem-2"), Some("owner"), None, None, None)
+            .await
+            .unwrap();
+        db.update_run_progress(&run_id, "done", "partial", None, None, None, true)
+            .await
+            .unwrap();
+        db.save_run_snapshot(
+            &run_id,
+            &WorkspaceSnapshotCache {
+                synced_at: now_iso(),
+                subscription_active: true,
+                active_until: None,
+                seat_limit: 5,
+                seat_used: 2,
+                held_seats_default: 0,
+                pending_invites_default: 0,
+                remaining_default_seats: 3,
+                members: vec![
+                    WorkspaceMemberSummary {
+                        member_id: "mem-m".into(),
+                        email: "mother-clean@example.com".into(),
+                        role: "owner".into(),
+                        seat_type: "default".into(),
+                        status: "listed".into(),
+                    },
+                    WorkspaceMemberSummary {
+                        member_id: "mem-1".into(),
+                        email: "still-owner@example.com".into(),
+                        role: "owner".into(),
+                        seat_type: "default".into(),
+                        status: "listed".into(),
+                    },
+                ],
+                invites: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+        // 第二轮定向导入 1 个新子号 D
+        let round2 = db
+            .create_direct_invite_batch(
+                &m.imported_ids[0],
+                DirectInviteChildrenRequest {
+                    content: "brand-new@example.com----P4----JBSWY3DPEHPK3PXP".into(),
+                    run_id: Some(run_id.clone()),
+                    child_concurrency: Some(2),
+                    auto_sub2: false,
+                },
+                &settings,
+            )
+            .await
+            .unwrap();
+
+        let active_emails: Vec<String> = round2.batch.items[0]
+            .run
+            .children
+            .iter()
+            .map(|c| c.email.clone())
+            .collect();
+        // 旧失败子号 old-failed 与已被移出的 removed-owner 均被自动归档剔除；仅保留仍在空间的 still-owner + 本轮新导入的 brand-new
+        assert!(!active_emails.contains(&"old-failed@example.com".to_string()));
+        assert!(!active_emails.contains(&"removed-owner@example.com".to_string()));
+        assert!(active_emails.contains(&"still-owner@example.com".to_string()));
+        assert!(active_emails.contains(&"brand-new@example.com".to_string()));
+        assert_eq!(active_emails.len(), 2);
     }
 
     #[tokio::test]
